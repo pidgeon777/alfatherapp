@@ -4,6 +4,7 @@ import app.hermesandroid.AppGraph
 import app.hermesandroid.HermesApp
 import app.hermesandroid.chat.ChatDestination
 import app.hermesandroid.chat.ChatOwner
+import app.hermesandroid.chat.ComposerSlot
 import app.hermesandroid.chat.DeviceChatMemory
 import app.hermesandroid.chat.DraftFile
 import app.hermesandroid.chat.LocalComposer
@@ -125,9 +126,10 @@ class ConnectionIdentityTest {
         val memory = DeviceChatMemory(context)
         val ownerA = ChatOwner(a, "default")
         val destination = ChatDestination("same-id", "A only", "default")
+        val slot = ComposerSlot.Stored(requireNotNull(destination.id))
         val draft = LocalComposer("only A", files = listOf(DraftFile("content://fixture/a", "a.txt", "text/plain", 5)))
         memory.remember(ownerA, destination)
-        memory.save(ownerA, destination.id, draft)
+        memory.save(ownerA, slot, draft)
         val graph = AppGraph(context, store)
         graph.editDashboard(a)
         graph.commitLogin(login("https://hub.test:8443/tenant-b"))
@@ -135,13 +137,13 @@ class ConnectionIdentityTest {
         val b = graph.activeDashboard
         val ownerB = ChatOwner(b, "default")
         assertNull("B must not restore A's last chat", memory.last(ownerB))
-        assertNull(memory.load(ownerB, destination.id))
+        assertNull(memory.load(ownerB, slot))
         assertEquals(DeviceLook(), looks.get(b))
         assertEquals(listOf("", "", ""), listOf(store.cookies, store.customHeaders, store.cfAccess))
         assertEquals(listOf(a, b), store.dashboards().map { it.id })
         assertEquals(b, store.activeId)
         memory.remember(ownerB, destination.copy(title = "B only"))
-        memory.save(ownerB, destination.id, LocalComposer("only B"))
+        memory.save(ownerB, slot, LocalComposer("only B"))
 
         val reopened = Store(context, false)
         reopened.activeId = a // The original local ID, including any previously issued intents, still means A.
@@ -149,6 +151,6 @@ class ConnectionIdentityTest {
         assertEquals(listOf("alice", "one", "sid=a", "X-Test: A", "id\nkey"),
             listOf(reopened.username, reopened.password, reopened.cookies, reopened.customHeaders, reopened.cfAccess))
         assertEquals(look, looks.get(a))
-        assertEquals(destination, memory.last(ownerA)); assertEquals(draft, memory.load(ownerA, destination.id))
+        assertEquals(destination, memory.last(ownerA)); assertEquals(draft, memory.load(ownerA, slot))
     }
 }
