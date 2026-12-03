@@ -48,7 +48,7 @@ class ManualPhoneCaptureTest {
         d.stopComposer("A")
         a.triggerOnEndOfSpeech() // provider acknowledges that it is no longer capturing
         assertTrue(begin("B")); main.idle()
-        d.stopComposer("A"); d.cancelAssistant(); d.stop()
+        d.stopComposer("A"); d.cancelAssistant()
         a.triggerOnResults(words("three four"))
         assertEquals(listOf("A:one two three four"), final)
         assertEquals("B", d.composerRecordingId)

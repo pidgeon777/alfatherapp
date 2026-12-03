@@ -74,7 +74,11 @@ internal class PhoneCapture(private val context: Context, private val language: 
                     text(results).takeIf { it.isNotBlank() }?.let { partial = it; events.partial(joinDictation(buffered, it)) }
                 }
                 override fun onResults(results: Bundle?) {
-                    if (recognizer === r) endSegment(text(results).ifBlank { partial })
+                    if (recognizer !== r) return
+                    val final = text(results)
+                    // A provider can report success with an empty result. Never certify a manual hypothesis.
+                    if (!once && stopped && final.isBlank() && partial.isNotBlank()) fail(tr(R.string.dictation_not_heard))
+                    else endSegment(if (once) final.ifBlank { partial } else final)
                 }
                 override fun onError(error: Int) {
                     if (recognizer !== r) return

@@ -175,10 +175,13 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private var sending by mutableStateOf<LocalComposer?>(null)
     private val memory = DeviceChatMemory(context)
     internal val dictationDelivery by lazy { DictationDelivery(this, memory) }
+    internal val composerDictation by lazy { ComposerDictation(this, graph.dictation, dictationDelivery) }
+    internal fun composerAddress() = if (isOpen && boundOwner == activeOwner())
+        threadOwner?.let { owner -> composerSlot?.let { DictationAddress(owner, it) } } else null
     internal fun showing(a: DictationAddress) = isOpen && threadOwner == a.owner && composerSlot == a.slot
 
     /** Read only public catalog metadata; never keep passwords, OAuth tokens or socket tickets in a job. */
-    private fun dictationAccount(): DictationAccount? {
+    internal fun dictationAccount(): DictationAccount? {
         val id = graph.activeDashboard
         if (id.isBlank() || id != graph.store.activeId) return null
         val entry = graph.dashboards.singleOrNull { it.id == id } ?: return null
@@ -655,7 +658,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (text.isEmpty() && attachments.isEmpty()) return
         if (workerChat) { addSystem(tr(R.string.chatstate_worker_no_messages, agentName)); return }
         if (!client.connected.value) return // Still editable; reconnect alone is not consent to send.
-        if (!isOpen || boundOwner != activeOwner() || pendingSend != null || sending != null || dictationDelivery.transmittingHere()) return
+        if (!isOpen || boundOwner != activeOwner() || pendingSend != null || sending != null || dictationDelivery.isPendingHere()) return
         if (runtimeId == null && composerSlot == ComposerSlot.PendingBot) return // no send target yet
         if (attachments.isEmpty() && text.lowercase() in setOf("/new", "/reset")) { draft = ""; openNew(); return }
         val original = LocalComposer.capture(draftField, attachments, draftCwd)

@@ -1,0 +1,25 @@
+<resources>
+    <string name="dictation_review_saved">Dettature salvate</string>
+    <string name="dictation_review_conflict">La bozza è stata modificata. Entrambe le versioni sono state conservate.</string>
+    <string name="dictation_review_unknown">Invio non confermato. Controlla la chat di origine prima di inviare di nuovo.</string>
+    <string name="dictation_review_check">Testo non inviato. Controlla la chat di origine prima di inviare.</string>
+    <string name="dictation_review_local">Testo conservato nella bozza di origine.</string>
+    <string name="dictation_review_copy">Copia testo</string>
+    <string name="dictation_review_open">Apri la chat di origine</string>
+    <string name="dictation_review_dismiss">Rimuovi il risultato salvato</string>
+    <string name="dictation_review_close">Chiudi i risultati salvati</string>
+    <string name="manual_mic_busy">Il microfono è occupato.</string>
+    <string name="manual_mic_interrupted">La registrazione è stata interrotta. Riprova.</string>
+    <string name="manual_target_changed">Il dispositivo di origine non è più attivo o connesso. Registra di nuovo su quel dispositivo.</string>
+    <string name="manual_spool_full">Spazio insufficiente per registrare. Prova con una registrazione più breve.</string>
+    <string name="composer_mic_needed">Per dettare, consenti l’accesso al microfono.</string>
+    <string name="dictation_no_recognizer">Il telefono non supporta il riconoscimento vocale. Seleziona Hermes in Impostazioni → Voce.</string>
+    <string name="dictation_not_heard">Non ho sentito nulla. Tocca il microfono e riprova.</string>
+    <string name="dictation_no_mic_permission">Manca il permesso per il microfono.</string>
+    <string name="dictation_needs_network">Il riconoscimento richiede una connessione. Seleziona Hermes in Impostazioni → Voce.</string>
+    <string name="dictation_failed">Dettatura non riuscita (%1$d).</string>
+    <string name="dictation_mic_failed">Impossibile aprire il microfono.</string>
+    <string name="dictation_too_short">La registrazione è troppo breve.</string>
+    <string name="dictation_no_transcript">Hermes non ha restituito una trascrizione.</string>
+    <string name="dictation_transcribe_failed">Trascrizione non riuscita: %1$s</string>
+</resources>

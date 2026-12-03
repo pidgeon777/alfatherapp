@@ -90,7 +90,7 @@ import app.hermesandroid.tr
 
 @Composable
 internal fun Composer(s: ChatState, profile: String, onModel: () -> Unit, onContext: () -> Unit, onAgents: () -> Unit,
-    voice: ComposerVoiceBinding? = null,
+    voice: ComposerVoiceBinding,
 ) {
     val c = C.colors
     val ctx = LocalContext.current
@@ -127,20 +127,20 @@ internal fun Composer(s: ChatState, profile: String, onModel: () -> Unit, onCont
                     Text("$working", style = CType.data.semibold(), color = c.accent)
                 }
                 ContextRing(s.contextPercent, onContext)
-                key(s.opened, s.graph.activeDashboard, voice?.ownerKey, voice?.recordingId,
-                    voice?.isTranscribingHere, voice?.isRecordingElsewhere) {
+                key(s.opened, s.graph.activeDashboard, voice.ownerKey, voice.recordingId,
+                    voice.isTranscribingHere, voice.isRecordingElsewhere, voice.canStart) {
                     val gate = rememberVoiceGate(s, voice)
                     DictateButton(s, voice, gate)
-                    if (voice?.recordingId != null) {
+                    if (voice.recordingId != null) {
                         ToolCircle(AF.ArrowUpward, stringResource(R.string.composer_stop_send), main = true) {
                             gate.once { voice.stopSend(voice.recordingId) }
                         }
-                    } else MainButton(s, gate, transcribing = voice?.isTranscribingHere == true)
+                    } else MainButton(s, gate, transcribing = voice.isTranscribingHere)
                 }
             }
         }
     }
-    if (fullEditor) FullEditor(s, profile, voice?.isRecordingHere != true && voice?.isTranscribingHere != true) { fullEditor = false }
+    if (fullEditor) FullEditor(s, profile, !voice.isRecordingHere && !voice.isTranscribingHere) { fullEditor = false }
 }
 
 /** The bar's height: its round tools, the model pill and the main button. */
@@ -196,11 +196,11 @@ private class VoiceGate(val matchesChat: () -> Boolean) {
 }
 
 @Composable
-private fun rememberVoiceGate(s: ChatState, voice: ComposerVoiceBinding?): VoiceGate {
+private fun rememberVoiceGate(s: ChatState, voice: ComposerVoiceBinding): VoiceGate {
     val opened = s.opened
     val dashboard = s.graph.activeDashboard
     val profile = s.graph.profile
-    val gate = remember(opened, dashboard, profile, voice?.ownerKey) {
+    val gate = remember(opened, dashboard, profile, voice.ownerKey) {
         VoiceGate { opened == s.opened && dashboard == s.graph.activeDashboard && profile == s.graph.profile }
     }
     DisposableEffect(gate) { onDispose { gate.mounted = false } }
@@ -208,7 +208,7 @@ private fun rememberVoiceGate(s: ChatState, voice: ComposerVoiceBinding?): Voice
 }
 
 @Composable
-private fun DictateButton(s: ChatState, voice: ComposerVoiceBinding?, gate: VoiceGate) {
+private fun DictateButton(s: ChatState, voice: ComposerVoiceBinding, gate: VoiceGate) {
     val c = C.colors
     val ctx = LocalContext.current
     // Keep the initiating closure, not the latest composition's start/toggle function.
@@ -219,9 +219,9 @@ private fun DictateButton(s: ChatState, voice: ComposerVoiceBinding?, gate: Voic
             if (ok) requested() else s.graph.notify(tr(R.string.composer_mic_needed))
         }
     }
-    val id = voice?.recordingId
-    val processing = voice?.isTranscribingHere == true
-    val elsewhere = voice?.isRecordingElsewhere == true
+    val id = voice.recordingId
+    val processing = voice.isTranscribingHere
+    val elsewhere = voice.isRecordingElsewhere
     val label = stringResource(when {
         id != null -> R.string.composer_stop_dictation
         elsewhere -> R.string.composer_return_recording
@@ -236,10 +236,10 @@ private fun DictateButton(s: ChatState, voice: ComposerVoiceBinding?, gate: Voic
             }.clip(CircleShape).background(c.accent.copy(alpha = 0.18f)))
         }
         ToolCircle(if (id != null) AF.Stop else if (elsewhere) AF.ArrowBack else AF.Mic, label,
-            enabled = voice != null && (elsewhere || !processing) && pending == null,
+            enabled = (id != null || elsewhere || voice.canStart && !processing) && pending == null,
             status = if (elsewhere && processing) stringResource(R.string.dictation_processing) else null,
             tint = if (id != null || processing) c.accent else c.text) {
-            if (!gate.current() || voice == null || pending != null) return@ToolCircle
+            if (!gate.current() || pending != null) return@ToolCircle
             when {
                 id != null -> gate.once { voice.stopDraft(id) }
                 elsewhere -> voice.returnToRecording()

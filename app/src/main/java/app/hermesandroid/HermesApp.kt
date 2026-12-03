@@ -165,6 +165,7 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
 
     /** Answers a call from Hermes: its dashboard and profile, then a Live call that starts with why it called. */
     fun answerIncoming(call: app.hermesandroid.voice.IncomingCall) {
+        if (dictation.micReserved || (!liveCall.active && liveCall.phoneMicReserved)) { notify(tr(R.string.manual_mic_busy)); return }
         if (!enterAddressedTarget(call.dashboard)) return
         if (store.pendingCall == app.hermesandroid.voice.HermesCalls.encode(call)) {
             store.pendingCall = ""
@@ -189,6 +190,7 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
      *  connection and Gemini Live's status come first. */
     /** `show` = false: the call is drawn elsewhere (the assistant's window), not as the app's call screen. */
     fun talkWhenReady(show: Boolean = true, onProblem: (String) -> Unit) {
+        if (dictation.micReserved && !liveCall.active) return onProblem(tr(R.string.manual_mic_busy))
         if (!signedIn) return onProblem(tr(R.string.hermesapp_sign_in_first))
         if (show) enterTarget() else client.start()
         if (liveCall.active) { if (show) showCall = true; return }
@@ -203,6 +205,7 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
 
     /** The voice button: a Gemini Live call when the host offers one, else why not. */
     fun startVoice(show: Boolean = true): String? {
+        if (!liveCall.active && (dictation.micReserved || liveCall.phoneMicReserved)) return tr(R.string.manual_mic_busy)
         if (!live.available) return live.statusText()
         if (!live.enabled) return tr(R.string.hermesapp_live_off)
         if (show) showCall = true

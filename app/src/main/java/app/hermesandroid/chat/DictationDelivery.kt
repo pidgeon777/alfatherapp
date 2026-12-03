@@ -48,7 +48,7 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
     fun dismiss(jobId: String) { if (saved.removeAll { it.jobId == jobId && chat.sameDictationAccount(it.origin) }) memory.dismiss(jobId) }
     fun openRecovery(jobId: String): Boolean = recoveries.firstOrNull { it.jobId == jobId }?.let { chat.openDictationOrigin(it.origin) } ?: false
     fun isPendingHere(): Boolean = jobs.values.any { chat.showing(it.address) } || transmitting.keys.any(chat::showing)
-    internal fun transmittingHere() = transmitting.keys.any(chat::showing)
+    internal fun origin(id: String) = jobs[id]?.origin
     fun start(): String? {
         val origin = chat.captureDictation() ?: return null
         if (origin.address in transmitting || jobs.values.any { it.address == origin.address }) return null

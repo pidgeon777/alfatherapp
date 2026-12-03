@@ -7,14 +7,15 @@ package app.hermesandroid.chat
  */
 internal data class ComposerVoiceBinding(
     val ownerKey: Any,
-    val recordingId: Long?,
+    val recordingId: String?,
     val isRecordingElsewhere: Boolean,
     val isTranscribingHere: Boolean,
     val level: () -> Float,
     val start: () -> Unit,
-    val stopDraft: (Long) -> Unit,
-    val stopSend: (Long) -> Unit,
+    val stopDraft: (String) -> Unit,
+    val stopSend: (String) -> Unit,
     val returnToRecording: () -> Unit,
+    val canStart: Boolean = true,
 ) {
     val isRecordingHere get() = recordingId != null
 }

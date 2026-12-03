@@ -1,0 +1,11 @@
+<resources>
+    <string name="dictation_review_saved">Saved dictations</string>
+    <string name="dictation_review_conflict">The draft was edited. Both versions were kept.</string>
+    <string name="dictation_review_unknown">Delivery is unconfirmed. Check the original chat before sending again.</string>
+    <string name="dictation_review_check">Not sent. Review the original chat before sending.</string>
+    <string name="dictation_review_local">Saved in the original draft.</string>
+    <string name="dictation_review_copy">Copy text</string>
+    <string name="dictation_review_open">Open original chat</string>
+    <string name="dictation_review_dismiss">Dismiss saved result</string>
+    <string name="dictation_review_close">Close saved results</string>
+</resources>

@@ -272,7 +272,8 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                 Column(Modifier.navigationBarsPadding().imePadding().animateContentSize(Motion.enter()).onSizeChanged { onComposer(with(density) { it.height.toDp() }) }) {
                     s.requests.forEach { RequestCard(s, it) }
                     graph.phone.changes.open.forEach { PhoneChangeCard(graph, it) }
-                    Composer(s, s.chatProfile ?: graph.profile, onModel = { sheet = Sheet.Model }, onContext = { sheet = Sheet.Context }, onAgents = { sheet = Sheet.Agents })
+                    DictationRecoveries(s.dictationDelivery)
+                    Composer(s, s.chatProfile ?: graph.profile, onModel = { sheet = Sheet.Model }, onContext = { sheet = Sheet.Context }, onAgents = { sheet = Sheet.Agents }, voice = s.composerDictation.binding())
                 }
             }
         }

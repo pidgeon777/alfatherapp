@@ -30,6 +30,7 @@ import app.hermesandroid.net.str
 import app.hermesandroid.tr
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -192,7 +193,10 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
     private val queued = mutableListOf<String>()
     private var reconnects = 0
     private var freshAfterLost = false
-    private var mic: Job? = null
+    // Keep the worker until its finally has released AudioRecord, even after hangUp() changes state.
+    private var mic by mutableStateOf<Job?>(null)
+    internal val phoneMicReserved get() = (active && remote == null) || mic != null
+    private var previousSpeaker: Boolean? = null
     private var track: AudioTrack? = null
     /**
      * Gemini's speech waiting for the AudioTrack, written on its own thread: a blocking write on the socket's thread
@@ -222,6 +226,9 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
 
     fun start(call: IncomingCall? = null, remote: RemoteAudio? = null) {
         if (active) return
+        if (remote == null && (graph.dictation.micReserved || mic != null)) {
+            graph.notify(tr(R.string.manual_mic_busy)); return
+        }
         incoming = call
         this.remote = remote
         lines.clear(); jobs.clear(); error = null; muted = false; endAfterTurn = false; startedAt = System.currentTimeMillis()
@@ -361,9 +368,18 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
         remote?.let { r -> r.open { pcm -> sendAudio(pcm) }; return }
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         // On the speaker unless a headset or Bluetooth device is connected.
-        val devices = audioManager.availableCommunicationDevices
-        val headset = devices.firstOrNull { it.type in setOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET) }
-        (headset ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER })?.let { audioManager.setCommunicationDevice(it) }
+        val headsetTypes = setOf(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET)
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            val devices = audioManager.availableCommunicationDevices
+            (devices.firstOrNull { it.type in headsetTypes || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+                ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER })?.let { audioManager.setCommunicationDevice(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            previousSpeaker = audioManager.isSpeakerphoneOn
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).none { it.type in headsetTypes }
+        }
         val outRate = 24_000
         track = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
@@ -377,20 +393,33 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
         }
         val inRate = 16_000
         val chunk = inRate / 25 // 40 ms
-        val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, inRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-            maxOf(AudioRecord.getMinBufferSize(inRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), chunk * 2) * 2)
-        if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.enabled = true
-        if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.enabled = true
-        mic = graph.scope.launch(Dispatchers.IO) {
-            val buf = ByteArray(chunk * 2)
-            rec.startRecording()
+        // async retains a recorder exception for the main-looper completion handler rather than
+        // reporting it as an uncaught root launch from the IO thread.
+        val worker = graph.scope.async(Dispatchers.IO) {
+            val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, inRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(AudioRecord.getMinBufferSize(inRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), chunk * 2) * 2)
             try {
+                if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.enabled = true
+                if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.enabled = true
+                val buf = ByteArray(chunk * 2)
+                rec.startRecording()
                 while (isActive) {
                     val n = rec.read(buf, 0, buf.size)
+                    check(n >= 0) { tr(R.string.manual_mic_interrupted) }
                     if (n > 0) { if (!muted && state != State.Speaking) meter(buf, n); sendAudio(buf.copyOf(n)) }
                 }
-            } finally { rec.stop(); rec.release() }
+            } finally {
+                try { if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop() } finally { rec.release() }
+            }
         }
+        mic = worker
+        worker.invokeOnCompletion { cause -> graph.scope.launch {
+            if (mic !== worker) return@launch
+            mic = null
+            if (active && remote == null && cause != null && cause !is kotlinx.coroutines.CancellationException) {
+                fail(tr(R.string.manual_mic_interrupted))
+            }
+        } }
     }
 
     /** Loudness of what's said or heard right now (0..1), read every frame by the call screen's rings. */
@@ -408,10 +437,15 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
     private fun stopAudio() {
         level = 0f
         remote?.let { it.close(); remote = null; return }
-        mic?.cancel(); mic = null
+        mic?.cancel()
         speech?.close(); speech = null; speaker?.cancel(); speaker = null; unplayed.set(0)
         track?.runCatching { pause(); flush(); release() }; track = null
-        audioManager.clearCommunicationDevice()
+        if (android.os.Build.VERSION.SDK_INT >= 31) audioManager.clearCommunicationDevice()
+        else previousSpeaker?.let {
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = it
+            previousSpeaker = null
+        }
         audioManager.mode = AudioManager.MODE_NORMAL
     }
 
@@ -467,10 +501,15 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
             if (r != null) r.play(pcm) else speech?.let { unplayed.incrementAndGet(); if (it.trySend(pcm).isFailure) unplayed.decrementAndGet() }
         }
         graph.scope.launch {
+            if (!active || from !== socket) return@launch
             m.handle?.let { handle = it }
             if (m.setupComplete) {
                 ready = true; reconnects = 0
-                if (state == State.Connecting) { state = State.Listening; startAudio(); watchIdle(); presence(150); incoming?.let { greetIncoming(it) } }
+                if (state == State.Connecting) {
+                    state = State.Listening
+                    try { startAudio() } catch (_: Exception) { fail(tr(R.string.manual_mic_interrupted)); return@launch }
+                    watchIdle(); presence(150); incoming?.let { greetIncoming(it) }
+                }
                 else { state = State.Listening; android.util.Log.i("LiveCall", "resumed") }
                 flushQueued()
             }

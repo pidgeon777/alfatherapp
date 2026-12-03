@@ -42,7 +42,7 @@ internal fun hasOnDeviceRecognizer(context: Context): Boolean =
 
 /** All admissions, transitions and callbacks are serialized on the main looper. */
 class Dictation(private val graph: AppGraph, private val context: Context) {
-    private enum class Kind { Composer, Legacy, Assistant }
+    private enum class Kind { Composer, Assistant }
     private class Session(val id: String, val kind: Kind, val failure: (String) -> Unit) {
         var capture: Capture? = null
         var focus: AudioFocusRequest? = null
@@ -68,15 +68,7 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
     fun stopComposer(jobId: String) { pending[jobId]?.takeIf { it.kind == Kind.Composer }?.let(::stop) }
     fun cancelComposer(jobId: String) { pending[jobId]?.takeIf { it.kind == Kind.Composer }?.let(::cancel) }
 
-    // Compatibility for the old composer and one-shot assistant. No unkeyed operation can stop a manual job.
-    fun toggle(base: String, onText: (String) -> Unit) {
-        if (owner?.kind == Kind.Legacy) stop() else start(base, onText)
-    }
-    fun start(base: String, onText: (String) -> Unit) {
-        val update: (String) -> Unit = { onText(joinDictation(base, it)) }
-        admit("legacy", Kind.Legacy, update, update) { error = it }
-    }
-    fun stop() { owner?.takeIf { it.kind == Kind.Legacy }?.let(::stop) }
+    // The assistant is one-shot. Its controls cannot cancel a manual job.
     fun cancelAssistant() { pending["assistant"]?.takeIf { it.kind == Kind.Assistant }?.let(::cancel) }
     fun listenOnce(onText: (String) -> Unit, onFinal: (String) -> Unit) {
         if (!admit("assistant", Kind.Assistant, onText, onFinal) { error = it; onFinal("") }) onFinal("")
@@ -105,7 +97,7 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
 
     private fun admit(id: String, kind: Kind, partial: (String) -> Unit, final: (String) -> Unit,
                       failure: (String) -> Unit): Boolean {
-        if (id.isBlank() || owner != null || id in pending || graph.liveCall.active) return false
+        if (id.isBlank() || owner != null || id in pending || graph.liveCall.phoneMicReserved) return false
         val s = Session(id, kind, failure); pending[id] = s; owner = s; error = null
         fun current() = pending[id] === s && !s.cancelled
         val events = CaptureEvents(
@@ -129,7 +121,7 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
             graph.wake.yieldMic {
                 if (!current() || owner !== s) return@yieldMic
                 try {
-                    check(!graph.liveCall.active) { tr(R.string.manual_mic_busy) }
+                    check(!graph.liveCall.phoneMicReserved) { tr(R.string.manual_mic_busy) }
                     val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                         .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())

@@ -55,7 +55,7 @@ class ComposerControlsUiTest {
     private val calls = mutableListOf<String>()
     private var voice by mutableStateOf(binding("A"))
     private fun binding(owner: String, id: Long? = null, elsewhere: Boolean = false, processing: Boolean = false) =
-        ComposerVoiceBinding(owner, id, elsewhere, processing, { 0.6f }, { calls += "start:$owner" },
+        ComposerVoiceBinding(owner, id?.toString(), elsewhere, processing, { 0.6f }, { calls += "start:$owner" },
             { calls += "draft:$owner:$it" }, { calls += "send:$owner:$it" }, { calls += "return:$owner" })
     @Composable private fun composer() = Composer(graph.chat, "test", {}, { details++ }, {}, voice)
 

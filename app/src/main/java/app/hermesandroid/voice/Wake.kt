@@ -98,7 +98,7 @@ class Wake(private val graph: AppGraph, private val context: Context) {
     fun hidden() { visible = false; disarm() }
 
     /** Voice is free: no call, no dictation, no reading aloud. */
-    private fun idle() = !graph.liveCall.active && !graph.dictation.micReserved
+    private fun idle() = !graph.liveCall.active && !graph.liveCall.phoneMicReserved && !graph.dictation.micReserved
 
     // disarm() requests cancellation; the IO worker actually releases AudioRecord in finally.
     private var feedJob: Job? = null

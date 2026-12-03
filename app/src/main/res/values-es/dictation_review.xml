@@ -1,0 +1,12 @@
+<resources>
+    <string name="dictation_review_saved">Dictados guardados</string>
+    <string name="dictation_review_conflict">Se editó el borrador. Se conservaron ambas versiones.</string>
+    <string name="dictation_review_unknown">Envío sin confirmar. Revisa el chat original antes de volver a enviar.</string>
+    <string name="dictation_review_check">No enviado. Revisa el chat original antes de enviar.</string>
+    <string name="dictation_review_local">Guardado en el borrador original.</string>
+    <string name="dictation_review_copy">Copiar texto</string>
+    <string name="dictation_review_open">Abrir el chat original</string>
+    <string name="dictation_review_dismiss">Descartar el resultado guardado</string>
+    <string name="dictation_review_close">Cerrar los resultados guardados</string>
+    <string name="dictation_delivery_recovery">Dictado guardado para el chat original. Revísalo antes de enviar.</string>
+</resources>
