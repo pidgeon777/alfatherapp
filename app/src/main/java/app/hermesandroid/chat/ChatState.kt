@@ -22,6 +22,12 @@ import app.hermesandroid.net.obj
 import app.hermesandroid.net.str
 import java.io.File
 import java.net.URLEncoder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -158,7 +164,37 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private var current = -1 // index of the assistant message receiving deltas
     private var turnHadText = false
     private var nextKey = 0L
-    private val drafts = mutableMapOf<String, String>()
+    private var viewJob = SupervisorJob(graph.scope.coroutineContext[Job])
+    private val viewScope get() = CoroutineScope(graph.scope.coroutineContext + viewJob)
+    private val cacheIO = Dispatchers.IO.limitedParallelism(1)
+    private var creating = false
+    private var resuming = false
+    private var sending: LocalComposer? = null
+    private val memory = DeviceChatMemory(context)
+    private fun activeOwner() = ChatOwner(graph.store.activeId, graph.profile)
+    private var boundOwner: ChatOwner? = null // fixed before opening; never derived from newly switched graph on close
+    private val threadOwner get() = boundOwner?.let { ChatOwner(it.dashboard, chatProfile ?: it.profile) }
+    private var draftCwd: String? = null
+    private fun remember() {
+        val owner = boundOwner ?: return
+        memory.remember(owner, ChatDestination(storedId, title, chatProfile ?: owner.profile))
+    }
+    private fun saveComposer() {
+        threadOwner?.let { memory.save(it, storedId, snapshot()) }
+    }
+    private fun snapshot(): LocalComposer {
+        val current = LocalComposer.capture(draftField, attachments, draftCwd)
+        val unsent = sending ?: return current
+        if (current.text.isEmpty() && current.files.isEmpty()) return unsent
+        return current.copy(text = listOf(unsent.text, current.text).filter(String::isNotEmpty).joinToString("\n"), files = unsent.files + current.files)
+    }
+    private fun restoreComposer() {
+        val snapshot = threadOwner?.let { memory.load(it, storedId) } ?: LocalComposer()
+        draftField = snapshot.field()
+        attachments.clear()
+        attachments.addAll(snapshot.attachments())
+        draftCwd = snapshot.cwd
+    }
 
     /** Profile this chat lives in: a Bot Chat belongs to its bot's profile, everything else to the active one. */
     var chatProfile by mutableStateOf<String?>(null)
@@ -167,9 +203,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     val agentName get() = app.hermesandroid.ui.shell.profileTitle(chatProfile ?: graph.profile)
 
     private suspend fun rpc(method: String, params: JsonObject? = null, timeoutMs: Long = 30_000): JsonElement {
+        currentCoroutineContext().ensureActive()
+        val generation = opened
+        check(isOpen && boundOwner == activeOwner())
         val p = chatProfile
         val scopedParams = if (p != null && params?.containsKey("profile") != true) JsonObject((params ?: JsonObject(emptyMap())) + ("profile" to JsonPrimitive(p))) else params
-        return client.call(method, scopedParams, timeoutMs)
+        val result = client.call(method, scopedParams, timeoutMs)
+        if (generation != opened || boundOwner != activeOwner()) throw kotlinx.coroutines.CancellationException("Chat changed")
+        return result
     }
 
     private fun scoped(path: String) = client.withProfile(path, chatProfile ?: graph.profile)
@@ -182,8 +223,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         graph.scope.launch {
             snapshotFlow { graph.connectedEpoch }.collect { epoch ->
                 if (epoch == 0 || !isOpen) return@collect
-                // A new chat whose session.create died with the old socket is created again; anything else resumes.
-                storedId?.let { id -> resume(id) } ?: unsentCreate?.let { if (runtimeId == null) create(it) }
+                viewScope.launch {
+                    storedId?.let { resume(it) } ?: unsentCreate?.let { if (runtimeId == null) create(it) }
+                }
             }
         }
     }
@@ -198,14 +240,18 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         graph.page = null // the chat is the home screen: whatever page was over it goes
         storedId = stored
         this.title = title
-        draft = drafts[stored].orEmpty()
+        boundOwner = activeOwner()
+        restoreComposer()
+        remember()
         graph.chats.markSeen(stored)
-        graph.scope.launch {
+        val file = cacheFile(stored)
+        val generation = opened
+        viewScope.launch {
             // Saved chats open at once (read-only until the server answers); the file is read off the main thread.
-            withContext(Dispatchers.IO) { readCache(stored) }?.takeIf { storedId == stored && messages.isEmpty() }
+            withContext(cacheIO) { readCache(file) }?.takeIf { generation == opened && storedId == stored && messages.isEmpty() }
                 ?.let { cached -> messages.addAll(cached); nextKey = (cached.maxOfOrNull { it.key } ?: 0) + 1; offline = true }
-            runCatching { loadHistory(stored, older = false) }.onFailure { if (messages.isEmpty()) addSystem(tr(R.string.chatstate_history_failed, it.message.toString()), error = true) }
-            if (client.connected.value) resume(stored) // otherwise the connect hook resumes it
+            runCatching { loadHistory(stored, older = false) }.onFailure { if (isActive && messages.isEmpty()) addSystem(tr(R.string.chatstate_history_failed, it.message.toString()), error = true) }
+            if (isActive && client.connected.value && runtimeId == null) resume(stored) // otherwise the connect hook resumes it
         }
     }
 
@@ -215,15 +261,19 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         isOpen = true
         graph.page = null
         chatProfile = profile.takeIf { it != graph.profile }
+        boundOwner = activeOwner()
         title = label
-        graph.scope.launch {
+        viewScope.launch {
             val existing = runCatching {
                 val r = rpc("session.list", buildJsonObject { put("profile", profile); put("title", BOT_CHAT_TITLE); put("limit", 200); put("include_hidden", true) })
                 val rows = (r.obj()?.get("sessions") as? JsonArray ?: r as? JsonArray).orEmpty().mapNotNull { it.obj() }
                 rows.firstOrNull { it.str("title") == BOT_CHAT_TITLE }?.let { it.str("id") ?: it.str("session_id") }
             }.getOrNull()
+            if (!isActive) return@launch
             if (existing != null) {
                 storedId = existing
+                restoreComposer()
+                remember()
                 runCatching { loadHistory(existing, older = false) }
                 if (client.connected.value) resume(existing)
             } else {
@@ -235,37 +285,72 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
     }
 
-    fun openNew(cwd: String? = null) {
+    fun openNew(cwd: String? = null) = prepareLocalDraft(cwd)
+
+    fun prepareLocalDraft(cwd: String? = null) {
         close()
         isOpen = true
+        boundOwner = activeOwner()
         graph.page = null
         title = tr(R.string.chatstate_new_chat)
-        graph.scope.launch { create(buildJsonObject { put("cols", 96); put("source", "desktop"); cwd?.let { put("cwd", it) } }) }
+        restoreComposer()
+        if (cwd != null) draftCwd = cwd
+        remember()
     }
 
-    /** A new chat's session.create that hasn't succeeded yet, retried when the connection comes back. */
+    fun restoreDeviceChat() {
+        val owner = activeOwner()
+        if (isOpen && boundOwner == owner) return
+        val last = memory.last(owner)
+        if (last?.id != null) open(last.id, last.title, last.profile) else prepareLocalDraft()
+    }
+
+    fun leaveDevice() = close()
+
+    // Only explicit bot/branch creation can wait for an initial connection. Ordinary composers never enqueue create.
     private var unsentCreate: JsonObject? = null
 
     private suspend fun create(params: JsonObject) {
-        unsentCreate = params
-        // Not connected yet (the app just started): it waits, and the connect hook creates it.
-        if (!client.connected.value) return
+        if (creating || runtimeId != null) return
+        if (!client.connected.value) { if (pendingSend == null) unsentCreate = params else cancelPendingSend(); return }
+        val generation = opened
+        creating = true
+        unsentCreate = null
         try {
             val r = rpc("session.create", params).obj()
-            unsentCreate = null
-            runtimeId = r?.str("session_id")
-            storedId = r?.str("stored_session_id")
-            applyInfo(r?.get("info").obj())
+            runtimeId = requireNotNull(r?.str("session_id")) { "Missing runtime session id" }
+            storedId = r.str("stored_session_id")
+            if (storedId != null && pendingSend != null) threadOwner?.let { memory.save(it, null, LocalComposer()) }
+            remember(); saveComposer()
+            applyInfo(r["info"].obj())
             afterAttach()
         } catch (e: Exception) {
-            addSystem(tr(R.string.chatstate_create_failed, e.message.toString()), error = true)
+            if (generation == opened) { cancelPendingSend(); addSystem(tr(R.string.chatstate_create_failed, e.message.toString()), error = true) }
+        } finally {
+            if (generation == opened) creating = false
         }
     }
 
     fun close() {
         // Leaving a chat: what came in while it was on screen was read.
-        storedId?.let { id -> if (draft.isNotBlank()) drafts[id] = draft else drafts.remove(id); writeCache(id); graph.chats.markSeen(id) }
+        if (!isOpen) return
+        saveComposer()
+        remember()
+        storedId?.let { id -> writeCache(id); if (boundOwner == activeOwner()) graph.chats.markSeen(id) }
+        boundOwner = null
+        draftCwd = null
         opened++
+        viewJob.cancel()
+        viewJob = SupervisorJob(graph.scope.coroutineContext[Job])
+        creating = false
+        resuming = false
+        sending = null
+        title = ""
+        fast = false
+        yolo = false
+        showModelPicker = false
+        busyAction = BusyAction.Queue
+        controlSteps = 0
         asked = false
         chatProfile = null
         isOpen = false
@@ -296,6 +381,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     }
 
     private suspend fun resume(stored: String) {
+        if (resuming || storedId != stored) return
+        val generation = opened
+        resuming = true
         try {
             val r = rpc(
                 "session.resume",
@@ -314,11 +402,15 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             graph.adoptOpenRequests(r["open_requests"] as? JsonArray)
             afterAttach()
         } catch (e: RpcException) {
+            if (generation != opened) return
+            cancelPendingSend()
             // 4132: a Kanban worker's transcript. Hermes never lets it continue outside the board, so it's read-only here.
             if (e.code == 4132) { workerChat = true; offline = false; statusText = tr(R.string.chatstate_worker_chat) }
             else addSystem(tr(R.string.chatstate_open_failed, e.message.toString()), error = true)
         } catch (e: Exception) {
-            addSystem(tr(R.string.chatstate_open_failed, e.message.toString()), error = true)
+            if (generation == opened) { cancelPendingSend(); addSystem(tr(R.string.chatstate_open_failed, e.message.toString()), error = true) }
+        } finally {
+            if (generation == opened) resuming = false
         }
     }
 
@@ -328,10 +420,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     /** Runs once a runtime session exists: flush a pending send, load per-session catalogs. */
     private suspend fun afterAttach() {
-        pendingSend?.let { text ->
-            pendingSend = null
-            submit(text)
-        }
+        if (pendingSend != null) { pendingSend = null; sending?.let { dispatch(it, null) } }
         loadSlashCatalog()
         loadBusyMode()
         // Seed the composer ring; session.usage events keep it current afterwards.
@@ -354,7 +443,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     fun loadOlder() {
         val stored = storedId ?: return
         if (loadingOlder || !hasOlder) return
-        graph.scope.launch { runCatching { loadHistory(stored, older = true) } }
+        viewScope.launch { runCatching { loadHistory(stored, older = true) } }
     }
 
     private suspend fun loadHistory(stored: String, older: Boolean) {
@@ -435,29 +524,57 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val text = draft.trim()
         if (text.isEmpty() && attachments.isEmpty()) return
         if (workerChat) { addSystem(tr(R.string.chatstate_worker_no_messages, agentName)); return }
+        if (!client.connected.value) return // Still editable; reconnect alone is not consent to send.
+        if (!isOpen || boundOwner != activeOwner() || pendingSend != null || sending != null) return
+        if (attachments.isEmpty() && text.lowercase() in setOf("/new", "/reset")) { draft = ""; prepareLocalDraft(); return }
+        val original = LocalComposer.capture(draftField, attachments, draftCwd)
+        sending = original
         draft = ""
+        attachments.clear()
+        if (runtimeId == null) {
+            pendingSend = text
+            if (storedId == null) viewScope.launch {
+                if (pendingSend != null) create(buildJsonObject { put("cols", 96); put("source", "desktop"); original.cwd?.let { put("cwd", it) } })
+            } else viewScope.launch { storedId?.let { resume(it) } }
+        } else dispatch(original, action)
+    }
+
+    private fun dispatch(original: LocalComposer, action: BusyAction?) {
+        val text = original.text.trim()
+        val files = original.attachments()
         asked = true
-        // Fresh phone context for the turn about to start (spaced 30 s).
         graph.phone.sync("message")
         graph.location.onMessage()
-        if (text.startsWith("/") && attachments.isEmpty()) {
-            graph.scope.launch { runSlash(text) }
+        if (text.startsWith("/") && files.isEmpty()) {
+            sending = null
+            viewScope.launch { runSlash(text) }
             return
         }
-        if (runtimeId == null) {
-            // Type while reconnecting: it goes out once the chat is attached.
-            pendingSend = text
-            return
-        }
-        graph.scope.launch {
-            val withRefs = uploadAttachments(text) ?: return@launch
-            if (running) busySend(withRefs, action ?: busyAction) else submit(withRefs)
+        viewScope.launch {
+            var accepted = false
+            try {
+                val withRefs = uploadAttachments(text, files) ?: return@launch
+                accepted = if (running) busySend(withRefs, action ?: busyAction) else submit(withRefs)
+            } finally {
+                if (isActive) {
+                    if (!accepted) restoreUnsent() else sending = null
+                    saveComposer()
+                }
+            }
         }
     }
 
+    private fun restoreUnsent() {
+        if (sending == null) return
+        val retry = snapshot()
+        sending = null
+        draftField = retry.field()
+        attachments.clear()
+        attachments.addAll(retry.attachments())
+    }
+
     fun cancelPendingSend() {
-        pendingSend?.let { draft = it }
-        pendingSend = null
+        if (pendingSend != null) { pendingSend = null; restoreUnsent(); saveComposer() }
     }
 
     /** Steps of phone control taken since the user's own last message (see control/PhoneAgent). */
@@ -468,8 +585,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (!app.hermesandroid.control.PhoneAgent.available) { answered++; return }
         val reply = app.hermesandroid.control.parseReply(messages.lastOrNull { it.role == Role.Assistant }?.text ?: return)
         if (reply.actions.isEmpty()) { controlSteps = 0; app.hermesandroid.control.PhoneAgent.finished(reply.say); answered++; return }
-        graph.scope.launch {
-            val step = app.hermesandroid.control.PhoneAgent.run(reply.actions, controlSteps, progress = { statusText = it }) ?: return@launch
+        viewScope.launch {
+            val step = app.hermesandroid.control.PhoneAgent.run(reply.actions, controlSteps, progress = { if (isActive) statusText = it }) ?: return@launch
+            if (!isActive) return@launch
             controlSteps = step.steps
             statusText = null
             submit(step.text, control = true, image = step.shot)
@@ -477,8 +595,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     }
 
     /** `control`: a follow-up of phone control (not the user's words): it keeps the step count; `image`, its capture. */
-    private suspend fun submit(text: String, queued: Boolean = false, control: Boolean = false, image: ByteArray? = null) {
-        val sid = runtimeId ?: return
+    private suspend fun submit(text: String, queued: Boolean = false, control: Boolean = false, image: ByteArray? = null): Boolean {
+        val generation = opened
+        val sid = runtimeId ?: return false
         if (!control) controlSteps = 0
         // With phone control on, the user's words go with the rules and the screen; the bubble shows only the words.
         // Hermes' titler skips a leading <system-reminder> block, so a new chat is named after the words, not the rules.
@@ -490,9 +609,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
         val wire = if (rules.isEmpty()) text else "<system-reminder>\n" + rules.joinToString("\n") + "\n</system-reminder>\n" + text
         // A control follow-up (result + new screen) isn't the user's: no bubble, and stored hidden so a reload skips it too.
+        if (generation != opened) return false
         if (!control) messages += msg(Role.User, text).copy(time = System.currentTimeMillis())
         if (!queued) startTurn()
-        if (!queued) graph.scope.launch {
+        if (!queued) viewScope.launch {
             app.hermesandroid.push.Progress.begin(context, graph.push, listOfNotNull(sid, storedId), title, storedId, chatProfile ?: graph.profile, app.hermesandroid.push.dashboardUuid(graph.store.activeId))
         }
         try {
@@ -502,8 +622,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 buildJsonObject { put("session_id", sid); put("text", wire); if (queued) put("queued", true); if (control) put("display_kind", "hidden") },
                 timeoutMs = 180_000,
             )
-            reportSurface(text)
+            viewScope.launch { reportSurface(text) }
+            return true
         } catch (e: RpcException) {
+            if (generation != opened) return false
             running = false
             if (e.message?.contains("SESSION_NOT_OWNED") == true || e.message?.contains("not owned", true) == true) {
                 takeoverOffered = true
@@ -511,25 +633,24 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             } else {
                 addSystem(tr(R.string.chatstate_not_sent, e.message.toString()), error = true)
             }
-        } catch (e: java.io.IOException) {
-            running = false
-            // The socket died under the send: it goes out again once the chat is attached.
-            messages.removeAt(messages.indexOfLast { it.role == Role.User && it.text == text }.takeIf { it >= 0 } ?: return)
-            pendingSend = text
         } catch (e: Exception) {
+            if (generation != opened) return false
             running = false
+            // An unanswered RPC may already have reached the server. Keep the composer, never auto-replay it.
             addSystem(tr(R.string.chatstate_not_sent, e.message.toString()), error = true)
         }
+        if (!control) messages.indexOfLast { it.role == Role.User && it.text == text }.takeIf { it >= 0 }?.let(messages::removeAt)
+        return false
     }
 
-    private suspend fun busySend(text: String, action: BusyAction) {
-        val sid = runtimeId ?: return
+    private suspend fun busySend(text: String, action: BusyAction): Boolean {
+        val sid = runtimeId ?: return false
         try {
             when (action) {
-                BusyAction.Queue -> submit(text, queued = true)
+                BusyAction.Queue -> return submit(text, queued = true)
                 BusyAction.Steer -> {
                     val r = rpc("session.steer", buildJsonObject { put("session_id", sid); put("text", text) }).obj()
-                    if (r?.str("status") == "rejected") addSystem(tr(R.string.chatstate_steer_rejected, agentName), error = true)
+                    if (r?.str("status") == "rejected") { addSystem(tr(R.string.chatstate_steer_rejected, agentName), error = true); return false }
                     else messages += msg(Role.User, text).copy(time = System.currentTimeMillis(), toolName = STEER_MARK)
                 }
                 BusyAction.Interrupt -> {
@@ -538,8 +659,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 }
             }
         } catch (e: Exception) {
-            addSystem(tr(R.string.chatstate_not_sent, e.message.toString()), error = true)
+            if (currentCoroutineContext().isActive) addSystem(tr(R.string.chatstate_not_sent, e.message.toString()), error = true)
+            return false
         }
+        return true
     }
 
     // The notifier plugin records where a turn came from; harmless 404 without the plugin.
@@ -556,13 +679,13 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     fun stop() {
         val sid = runtimeId ?: return
-        graph.scope.launch { runCatching { rpc("session.interrupt", buildJsonObject { put("session_id", sid) }) } }
+        viewScope.launch { runCatching { rpc("session.interrupt", buildJsonObject { put("session_id", sid) }) } }
     }
 
     fun takeOver() {
         val stored = storedId ?: return
         takeoverOffered = false
-        graph.scope.launch {
+        viewScope.launch {
             try {
                 val r = client.rest("POST", scoped("/api/plugins/conduit_push/sessions/takeover"), buildJsonObject { put("session_ids", buildJsonArray { add(JsonPrimitive(stored)) }) }).obj()
                 addSystem(tr(when (r?.str("status")) {
@@ -572,7 +695,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 }))
                 resume(stored)
             } catch (e: Exception) {
-                addSystem(tr(R.string.chatstate_takeover_needs_plugin, e.message.toString()), error = true)
+                if (isActive) addSystem(tr(R.string.chatstate_takeover_needs_plugin, e.message.toString()), error = true)
             }
         }
     }
@@ -595,19 +718,21 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 addSystem(tr(R.string.chatstate_too_big, name, limit / 1_048_576), error = true)
                 return@forEach
             }
+            // Some providers (e.g. the app camera) expose only transient grants; do not reject those.
+            try { cr.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: SecurityException) { }
             attachments += Attachment(uri, name, cr.getType(uri) ?: "application/octet-stream", size)
         }
     }
 
     /** Stages each attachment: images via image.attach_bytes, other files via file.attach (prompt carries its @file: ref). */
-    private suspend fun uploadAttachments(text: String): String? {
-        if (attachments.isEmpty()) return text
+    private suspend fun uploadAttachments(text: String, files: List<Attachment>): String? {
+        if (files.isEmpty()) return text
         val sid = runtimeId ?: return null
         val refs = mutableListOf<String>()
         statusText = tr(R.string.chatstate_uploading)
         try {
-            for (a in attachments.toList()) {
-                val bytes = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(a.uri)?.use { it.readBytes() } } ?: continue
+            for (a in files) {
+                val bytes = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(a.uri)?.use { it.readBytes() } } ?: throw java.io.FileNotFoundException(a.name)
                 val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
                 if (a.isImage) {
                     rpc("image.attach_bytes", buildJsonObject { put("session_id", sid); put("content_base64", b64); put("filename", a.name) }, timeoutMs = 120_000)
@@ -618,12 +743,11 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     (r?.str("ref_text")?.takeIf { it.startsWith("@file:") } ?: r?.str("path")?.let { "@file:$it" })?.let(refs::add)
                 }
             }
-            attachments.clear()
         } catch (e: Exception) {
-            addSystem(tr(R.string.chatstate_upload_failed, e.message.toString()), error = true)
+            if (currentCoroutineContext().isActive) addSystem(tr(R.string.chatstate_upload_failed, e.message.toString()), error = true)
             return null
         } finally {
-            statusText = null
+            if (currentCoroutineContext().isActive) statusText = null
         }
         return (listOf(text) + refs).filter { it.isNotBlank() }.joinToString("\n")
     }
@@ -642,7 +766,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             BUILTIN_SLASH.forEach { out.putIfAbsent(it.name, it) }
             slashCommands.clear()
             slashCommands.addAll(out.values.sortedBy { it.name })
-        }.onFailure { if (slashCommands.isEmpty()) slashCommands.addAll(BUILTIN_SLASH) }
+        }.onFailure { if (currentCoroutineContext().isActive && slashCommands.isEmpty()) slashCommands.addAll(BUILTIN_SLASH) }
     }
 
     private fun slashOf(e: JsonElement, category: String?): SlashCommand? {
@@ -670,7 +794,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 runCatching {
                     rpc(if (name == "btw") "prompt.btw" else "prompt.background", buildJsonObject { put("session_id", sid); put("text", arg) })
                     addSystem(tr(if (name == "btw") R.string.chatstate_btw_started else R.string.chatstate_background_started), label = NOTE_COMMAND)
-                }.onFailure { addSystem(tr(R.string.chatstate_command_failed, it.message.toString()), error = true) }
+                }.onFailure { if (currentCoroutineContext().isActive) addSystem(tr(R.string.chatstate_command_failed, it.message.toString()), error = true) }
                 return
             }
         }
@@ -683,7 +807,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             }
             handleSlashResult(result.obj() ?: return, arg, depth = 0)
         } catch (e: Exception) {
-            addSystem(tr(R.string.chatstate_command_failed, e.message.toString()), error = true)
+            if (currentCoroutineContext().isActive) addSystem(tr(R.string.chatstate_command_failed, e.message.toString()), error = true)
         }
     }
 
@@ -720,14 +844,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     fun compress(focus: String = "") {
         val sid = runtimeId ?: return
         statusText = tr(R.string.chatstate_compressing)
-        graph.scope.launch {
+        viewScope.launch {
             try {
                 rpc("session.compress", buildJsonObject { put("session_id", sid); if (focus.isNotBlank()) put("focus_topic", focus) }, timeoutMs = 600_000)
                 addSystem(tr(R.string.chatstate_compressed), label = NOTE_COMMAND)
             } catch (e: Exception) {
-                addSystem(tr(R.string.chatstate_compress_failed, e.message.toString()), error = true)
+                if (isActive) addSystem(tr(R.string.chatstate_compress_failed, e.message.toString()), error = true)
             } finally {
-                statusText = null
+                if (isActive) statusText = null
             }
         }
     }
@@ -772,7 +896,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     fun react(m: ChatMsg, emoji: String?) {
         val sid = runtimeId ?: return
         val next = if (m.reaction == emoji) null else emoji
-        graph.scope.launch {
+        viewScope.launch {
             runCatching {
                 rpc("message.react", buildJsonObject {
                     put("session_id", sid); put("author", USER_AUTHOR)
@@ -781,7 +905,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 })
                 val i = messages.indexOfFirst { it.key == m.key }
                 if (i >= 0) messages[i] = messages[i].copy(reaction = next)
-            }.onFailure { addSystem(tr(R.string.chatstate_react_failed, it.message.toString()), error = true) }
+            }.onFailure { if (isActive) addSystem(tr(R.string.chatstate_react_failed, it.message.toString()), error = true) }
         }
     }
 
@@ -791,11 +915,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val idx = messages.indexOfFirst { it.key == m.key }.takeIf { it >= 0 } ?: return
         val seed = messages.take(idx + 1).filter { (it.role == Role.User || it.role == Role.Assistant) && it.text.isNotBlank() }
         val branchTitle = tr(R.string.chatstate_branch_title, title.take(60))
+        val branchProfile = chatProfile
         close()
         isOpen = true
+        boundOwner = activeOwner()
+        chatProfile = branchProfile
         title = branchTitle
         messages.addAll(seed)
-        graph.scope.launch {
+        viewScope.launch {
             create(buildJsonObject {
                 put("cols", 96); put("source", "desktop"); put("parent_session_id", parent); put("title", branchTitle)
                 put("messages", buildJsonArray { seed.forEach { add(buildJsonObject { put("role", if (it.role == Role.User) "user" else "assistant"); put("content", it.text) }) } })
@@ -807,7 +934,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     fun refreshSubagents() {
         val sid = runtimeId ?: return
-        graph.scope.launch {
+        viewScope.launch {
             runCatching {
                 val rows = (rpc("subagent.list", buildJsonObject { put("session_id", sid) }).obj()?.get("subagents") as? JsonArray).orEmpty().mapNotNull { it.obj() }
                 val known = subagents.associateBy { it.id }
@@ -827,12 +954,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     fun steerSubagent(id: String, text: String) {
         val sid = runtimeId ?: return
-        graph.scope.launch { runCatching { rpc("subagent.steer", buildJsonObject { put("session_id", sid); put("subagent_id", id); put("text", text) }) } }
+        viewScope.launch { runCatching { rpc("subagent.steer", buildJsonObject { put("session_id", sid); put("subagent_id", id); put("text", text) }) } }
     }
 
     fun interruptSubagent(id: String) {
         val sid = runtimeId ?: return
-        graph.scope.launch { runCatching { rpc("subagent.interrupt", buildJsonObject { put("session_id", sid); put("subagent_id", id) }) }; refreshSubagents() }
+        viewScope.launch { runCatching { rpc("subagent.interrupt", buildJsonObject { put("session_id", sid); put("subagent_id", id) }) }; refreshSubagents() }
     }
 
     suspend fun delegationPaused(): Boolean? = runCatching { client.call("delegation.status", scoped = false).obj()?.bool("paused") }.getOrNull()
@@ -853,10 +980,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             graph.answer(r, buildJsonObject { put("answer", answers.values.firstOrNull().orEmpty()) })
             return
         }
-        graph.scope.launch {
+        viewScope.launch {
             for ((qid, answer) in answers) {
                 runCatching { rpc("clarify.lock", buildJsonObject { put("request_id", r.id); put("question_id", qid); put("answer", answer) }) }
-                    .onFailure { addSystem(tr(R.string.chatstate_answer_failed, it.message.toString()), error = true); return@launch }
+                    .onFailure { if (isActive) addSystem(tr(R.string.chatstate_answer_failed, it.message.toString()), error = true); return@launch }
             }
             graph.requests.remove(r)
         }
@@ -873,7 +1000,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     private fun onEvent(e: HermesEvent) {
         val p = e.payload
-        if (e.type == "session.title" && p.str("session_id") == storedId) p.str("title")?.takeIf { it != BOT_CHAT_TITLE }?.let { title = app.hermesandroid.sessions.ChatsState.readablePreview(it) }
+        if (!isOpen || boundOwner != activeOwner()) return
+        if (storedId != null && e.type == "session.title" && p.str("session_id") == storedId) p.str("title")?.takeIf { it != BOT_CHAT_TITLE }?.let { title = app.hermesandroid.sessions.ChatsState.readablePreview(it) }
         if (!isOpen || e.sessionId.isEmpty() || e.sessionId != runtimeId) return
         when (e.type) {
             "message.start" -> if (!running) startTurn() else { turnHadText = false; current = -1 }
@@ -899,7 +1027,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             }
             "message.complete" -> {
                 running = false
-                storedId?.let { sid -> graph.scope.launch { app.hermesandroid.push.Progress.endFor(context, graph.push, sid) } }
+                storedId?.let { sid -> viewScope.launch { app.hermesandroid.push.Progress.endFor(context, graph.push, sid) } }
                 when (p.str("status")) {
                     "error" -> addSystem(p.str("error") ?: tr(R.string.chatstate_hermes_error), error = true)
                     "interrupted" -> addSystem(tr(R.string.chatstate_stopped))
@@ -962,18 +1090,19 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     // ---- offline cache: last messages of recently opened chats ----
 
-    private fun cacheFile(stored: String) = File(context.filesDir, "chat-cache/${graph.profile}/${stored.hashCode().toUInt()}.json")
+    private fun cacheFile(stored: String) = File(context.filesDir, "chat-cache-v2/${checkNotNull(threadOwner).threadKey(stored)}.json")
 
     private fun writeCache(stored: String) {
         val snapshot = messages.filter { it.role != Role.Error }.takeLast(CACHE_MESSAGES)
         if (snapshot.isEmpty()) return
-        graph.scope.launch(Dispatchers.IO) {
-            runCatching { cacheFile(stored).apply { parentFile?.mkdirs() }.writeText(json.encodeToString(ListSerializer(ChatMsg.serializer()), snapshot)) }
+        val file = cacheFile(stored)
+        graph.scope.launch(cacheIO) {
+            runCatching { file.apply { parentFile?.mkdirs() }.writeText(json.encodeToString(ListSerializer(ChatMsg.serializer()), snapshot)) }
         }
     }
 
-    private fun readCache(stored: String): List<ChatMsg>? =
-        runCatching { json.decodeFromString(ListSerializer(ChatMsg.serializer()), cacheFile(stored).readText()) }.getOrNull()
+    private fun readCache(file: File): List<ChatMsg>? =
+        runCatching { json.decodeFromString(ListSerializer(ChatMsg.serializer()), file.readText()) }.getOrNull()
 
     companion object {
         const val PAGE = 120
