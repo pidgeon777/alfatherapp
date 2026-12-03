@@ -1,0 +1,25 @@
+<resources>
+    <string name="devices_appearance_title">Aspetto dispositivo</string>
+    <string name="devices_appearance_name">Nome visualizzato</string>
+    <string name="devices_appearance_choose">Scegli immagine locale</string>
+    <string name="devices_appearance_remove_image">Rimuovi immagine</string>
+    <string name="devices_appearance_local">Solo su questo telefono. Nessuna immagine viene inviata al server.</string>
+    <string name="devices_appearance_scope">Dove mostrarla</string>
+    <string name="devices_appearance_card">Solo scheda</string>
+    <string name="devices_appearance_chat">Scheda e chat</string>
+    <string name="devices_appearance_device">Tutte le pagine del dispositivo</string>
+    <string name="devices_appearance_preview_card">Anteprima scheda</string>
+    <string name="devices_appearance_preview_chat">Anteprima chat</string>
+    <string name="devices_appearance_message">Anteprima messaggio</string>
+    <string name="devices_appearance_focus">Punto focale</string>
+    <string name="devices_appearance_horizontal">Orizzontale</string>
+    <string name="devices_appearance_vertical">Verticale</string>
+    <string name="devices_appearance_center">Ricentra</string>
+    <string name="devices_appearance_save">Salva</string>
+    <string name="devices_appearance_cancel">Annulla</string>
+    <string name="devices_appearance_connection">Impostazioni connessione</string>
+    <string name="devices_appearance_remove_device">Rimuovi dispositivo…</string>
+    <string name="devices_appearance_error">Impossibile importare questa immagine. Scegli una foto locale fino a 20 MiB e 48 megapixel.</string>
+    <string name="devices_appearance_busy">Preparazione immagine…</string>
+    <string name="devices_appearance_generic">Dispositivo</string>
+</resources>

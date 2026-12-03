@@ -61,12 +61,9 @@ import dev.chrisbanes.haze.blur.HazeBlurStyle
 import dev.chrisbanes.haze.blur.HazeColorEffect
 import dev.chrisbanes.haze.blur.hazeBlur
 
-/** The app canvas: plain matte graphite (no glows, no grid; the user turned both down). */
+/** The shared matte canvas, optionally displaying this device's scoped local artwork. */
 @Composable
-fun Backdrop(modifier: Modifier = Modifier) {
-    val c = C.colors
-    Box(modifier.drawBehind { drawRect(c.canvas) })
-}
+fun Backdrop(modifier: Modifier = Modifier) = app.hermesandroid.devices.DeviceCanvas(modifier)
 
 /** Flips each time the app leaves and comes back: a key for things to read again on return (the clock, system settings). */
 @Composable

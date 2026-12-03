@@ -1,0 +1,25 @@
+<resources>
+    <string name="devices_appearance_title">Device appearance</string>
+    <string name="devices_appearance_name">Display name</string>
+    <string name="devices_appearance_choose">Choose local image</string>
+    <string name="devices_appearance_remove_image">Remove image</string>
+    <string name="devices_appearance_local">Only on this phone. No image is sent to the server.</string>
+    <string name="devices_appearance_scope">Where to show it</string>
+    <string name="devices_appearance_card">Card only</string>
+    <string name="devices_appearance_chat">Card and chat</string>
+    <string name="devices_appearance_device">All device pages</string>
+    <string name="devices_appearance_preview_card">Card preview</string>
+    <string name="devices_appearance_preview_chat">Chat preview</string>
+    <string name="devices_appearance_message">Message preview</string>
+    <string name="devices_appearance_focus">Focal point</string>
+    <string name="devices_appearance_horizontal">Horizontal</string>
+    <string name="devices_appearance_vertical">Vertical</string>
+    <string name="devices_appearance_center">Recenter</string>
+    <string name="devices_appearance_save">Save</string>
+    <string name="devices_appearance_cancel">Cancel</string>
+    <string name="devices_appearance_connection">Connection settings</string>
+    <string name="devices_appearance_remove_device">Remove device…</string>
+    <string name="devices_appearance_error">Cannot import this image. Choose a local still image, up to 20 MiB and 48 megapixels.</string>
+    <string name="devices_appearance_busy">Preparing image…</string>
+    <string name="devices_appearance_generic">Device</string>
+</resources>
