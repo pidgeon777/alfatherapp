@@ -37,6 +37,26 @@ class Store(context: Context, private val encrypted: Boolean = true) {
                 putString("active", id)
             }.apply()
         }
+        // First login in 1.1 could write under the empty slot before addDashboard was ever
+        // called. Adopt the encrypted bytes (not plaintext), including background channel keys.
+        if (prefs.contains(":url")) {
+            val id = "d-first"
+            if (id !in ids) {
+                settings.edit().apply {
+                    for (key in listOf("profile", "defaultName")) settings.getString("$key:", null)?.let { putString("$key:$id", it) }
+                }.apply()
+                prefs.edit().apply {
+                    for ((key, value) in prefs.all) if (value is String) {
+                        when {
+                            key.startsWith(":") -> { putString(id + key, value); remove(key) }
+                            key.startsWith("share::") -> { putString("share:$id:" + key.removePrefix("share::"), value); remove(key) }
+                        }
+                    }
+                    putString("ids", (listOf(id) + ids).joinToString(","))
+                    if (activeId.isEmpty()) putString("active", id)
+                }.apply()
+            }
+        }
     }
 
     var activeId: String
@@ -46,8 +66,26 @@ class Store(context: Context, private val encrypted: Boolean = true) {
     private val ids: List<String> get() = prefs.getString("ids", "").orEmpty().split(',').filter { it.isNotEmpty() }
 
     fun dashboards(): List<DashboardInfo> = ids.map { id ->
-        DashboardInfo(id, read("$id:url").orEmpty(), read("$id:user").orEmpty(), read("$id:oauth") != null)
+        DashboardInfo(id, read("$id:url").orEmpty(), read("$id:user").orEmpty(), prefs.contains("$id:oauth"))
     }.filter { it.url.isNotEmpty() }
+
+
+    /** Single preference transaction. A rejected or cancelled login never reaches this method. */
+    fun commitConnection(id: String?, value: app.hermesandroid.login.VerifiedConnection, activate: Boolean): String {
+        require(id == null || id in ids)
+        val target = id ?: ("d" + UUID.randomUUID())
+        val fields = mapOf("url" to value.url, "user" to value.user, "pass" to value.pass,
+            "headers" to value.headers, "cf" to value.cf, "cookies" to value.cookies, "oauth" to value.oauth)
+        prefs.edit().apply {
+            if (id == null) putString("ids", (ids + target).joinToString(","))
+            for ((key, text) in fields) {
+                if (text.isEmpty()) remove("$target:$key")
+                else putString("$target:$key", if (encrypted) encrypt(text) else text)
+            }
+            if (activate) putString("active", target)
+        }.apply()
+        return target
+    }
 
     /** A fresh dashboard slot, made active. */
     fun addDashboard(): String {
@@ -89,7 +127,9 @@ class Store(context: Context, private val encrypted: Boolean = true) {
         get() = read(k("oauth")).orEmpty()
         set(v) = if (v.isEmpty()) prefs.edit().remove(k("oauth")).apply() else write(k("oauth"), v)
 
-    val hasCredentials get() = baseUrl.isNotEmpty() && (oauthTokens.isNotEmpty() || (username.isNotEmpty() && password.isNotEmpty()))
+    val hasCredentials get() = hasCredentials(activeId)
+    fun hasCredentials(id: String) = !read("$id:url").isNullOrEmpty() &&
+        (!read("$id:oauth").isNullOrEmpty() || (!read("$id:user").isNullOrEmpty() && !read("$id:pass").isNullOrEmpty()))
 
     /** Signing out of the active dashboard keeps its address and username, drops secrets and session. */
     fun signOutActive() {
@@ -102,6 +142,12 @@ class Store(context: Context, private val encrypted: Boolean = true) {
     var profile: String
         get() = settings.getString("profile:$activeId", "default") ?: "default"
         set(v) = settings.edit().putString("profile:$activeId", v).apply()
+    var homeLayout: app.hermesandroid.route.HomeLayout
+        get() = app.hermesandroid.route.HomeLayout.entries.firstOrNull { it.name == settings.getString("home.layout", null) } ?: app.hermesandroid.route.HomeLayout.Porto
+        set(v) = settings.edit().putString("home.layout", v.name).apply()
+    var homeDestination: app.hermesandroid.route.HomeDestination
+        get() = app.hermesandroid.route.HomeDestination.entries.firstOrNull { it.name == settings.getString("home.destination", null) } ?: app.hermesandroid.route.HomeDestination.List
+        set(v) = settings.edit().putString("home.destination", v.name).apply()
     var chatScale: Float
         get() = settings.getFloat("chatScale", 1f)
         set(v) = settings.edit().putFloat("chatScale", v).apply()
@@ -166,6 +212,7 @@ class Store(context: Context, private val encrypted: Boolean = true) {
 
     /** Phone / location / health sharing with this dashboard (share/ShareChannel, JSON), encrypted: it holds the channel keys. */
     fun share(channel: String) = read("share:$activeId:$channel") ?: ""
+    fun hasSharingChoice(channel: String) = prefs.contains("share:$activeId:$channel-prefs")
     fun setShare(channel: String, v: String) = write("share:$activeId:$channel", v)
 
     private fun read(key: String) = prefs.getString(key, null)?.let { if (encrypted) decrypt(it) else it }
@@ -204,19 +251,27 @@ class Store(context: Context, private val encrypted: Boolean = true) {
 class PersistentCookieJar(private val store: Store) : CookieJar {
     private val cookies = mutableMapOf<String, Cookie>()
 
-    init { reload() }
+    // Creating the graph for the device home must not open the credential vault.
+    private var loaded = false
+    private var origin: HttpUrl? = null
+    private fun owns(url: HttpUrl) = origin?.let { it.scheme == url.scheme && it.host == url.host && it.port == url.port } == true
+
 
     /** Re-reads the active dashboard's cookies (after switching dashboards). */
     @Synchronized
     fun reload() {
         cookies.clear()
-        store.baseUrl.toHttpUrlOrNull()?.let { url ->
+        loaded = true
+        origin = store.baseUrl.toHttpUrlOrNull()
+        origin?.let { url ->
             store.cookies.lineSequence().mapNotNull { Cookie.parse(url, it) }.forEach { cookies[keyOf(it)] = it }
         }
     }
 
     @Synchronized
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+        if (!loaded) reload()
+        if (!owns(url)) return
         cookies.forEach { this.cookies[keyOf(it)] = it }
         val now = System.currentTimeMillis()
         this.cookies.values.removeAll { it.expiresAt < now }
@@ -226,6 +281,8 @@ class PersistentCookieJar(private val store: Store) : CookieJar {
     @Synchronized
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         val now = System.currentTimeMillis()
+        if (!loaded) reload()
+        if (!owns(url)) return emptyList()
         return cookies.values.filter { it.expiresAt >= now && it.matches(url) }
     }
 

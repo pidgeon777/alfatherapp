@@ -1,6 +1,7 @@
 package app.hermesandroid
 
 import android.app.Application
+import app.hermesandroid.route.*
 import android.content.Context
 import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
@@ -87,15 +88,22 @@ class Notices(private val scope: CoroutineScope) {
  * Process-wide app state, split by feature. Screens read Compose state from here and
  * from the feature states it owns; it outlives activities, so nothing is lost on rotation.
  */
-class AppGraph(private val context: Context) {
+class AppGraph(private val context: Context, val store: Store = Store(context), val modules: DeviceModules = deviceModules) {
     val scope = MainScope()
     val notices = Notices(scope)
     fun notify(text: String, commit: (suspend () -> Unit)? = null, undo: (() -> Unit)? = null) = notices.notify(text, commit, undo)
-    val store = Store(context)
+    val route = RootRoute()
+    var homeLayout by mutableStateOf(store.homeLayout)
+        private set
+    var homeDestination by mutableStateOf(store.homeDestination)
+        private set
+    fun chooseLayout(layout: HomeLayout) { store.homeLayout = layout; homeLayout = layout }
+    fun chooseDestination(destination: HomeDestination) { store.homeDestination = destination; homeDestination = destination }
+    private var connectWork: kotlinx.coroutines.Job? = null
     val client = HermesClient(store, scope)
 
-    var signedIn by mutableStateOf(store.hasCredentials)
-        private set
+    private var knownSignIn by mutableStateOf<Boolean?>(null)
+    val signedIn: Boolean get() = knownSignIn ?: store.hasCredentials.also { knownSignIn = it }
     val profiles = mutableStateListOf("default")
     var profile by mutableStateOf(client.profile)
         private set
@@ -112,9 +120,7 @@ class AppGraph(private val context: Context) {
     val dashboards = mutableStateListOf<app.hermesandroid.net.DashboardInfo>().apply { addAll(store.dashboards()) }
     var activeDashboard by mutableStateOf(store.activeId)
         private set
-    /** Login screen shows "add a dashboard" (back to the previous one on cancel). */
-    var addingFrom by mutableStateOf<String?>(null)
-        private set
+
     /** Profile avatars (profiles.get_asset) as PNG bytes, per profile name. */
     val avatars = androidx.compose.runtime.mutableStateMapOf<String, ByteArray>()
     var locked by mutableStateOf(store.biometricLock)
@@ -122,8 +128,10 @@ class AppGraph(private val context: Context) {
     private val listeners = CopyOnWriteArrayList<(HermesEvent) -> Unit>()
 
     val login by lazy { LoginState(this) }
-    val chats by lazy { ChatsState(this, context) }
-    val chat by lazy { ChatState(this, context) }
+    private val chatsLoaded = lazy { ChatsState(this, context) }
+    val chats by chatsLoaded
+    private val chatLoaded = lazy { ChatState(this, context) }
+    val chat by chatLoaded
     val tasks by lazy { app.hermesandroid.tasks.TasksState(this) }
     val bots by lazy { app.hermesandroid.bots.BotsState(this, context) }
     val hostConfig by lazy { app.hermesandroid.settings.HostConfig(this) }
@@ -155,8 +163,8 @@ class AppGraph(private val context: Context) {
     fun answerIncoming(call: app.hermesandroid.voice.IncomingCall) {
         store.pendingCall = ""
         val target = dashboards.firstOrNull { it.id == call.dashboard || app.hermesandroid.push.dashboardUuid(it.id) == call.dashboard }?.id
-        if (target != null && target != store.activeId) switchDashboard(target)
-        if (!signedIn) return
+        if (target != null) bind(target)
+        if (!enterTarget()) return
         call.profile?.let { p -> if (p == "default" || p in profiles) switchProfile(p) }
         showCall = true
         liveCall.start(call)
@@ -177,6 +185,7 @@ class AppGraph(private val context: Context) {
     /** `show` = false: the call is drawn elsewhere (the assistant's window), not as the app's call screen. */
     fun talkWhenReady(show: Boolean = true, onProblem: (String) -> Unit) {
         if (!signedIn) return onProblem(tr(R.string.hermesapp_sign_in_first))
+        if (show) enterTarget() else client.start()
         if (liveCall.active) { if (show) showCall = true; return }
         scope.launch {
             if (!live.available) {
@@ -205,21 +214,29 @@ class AppGraph(private val context: Context) {
             if (call == null || System.currentTimeMillis() - call.at >= app.hermesandroid.voice.HermesCalls.RING_MS) app.hermesandroid.voice.HermesCalls.dismiss(context)
         }
         // Proactive notices schedule their own passes; a process start (reboot, push, update) renews the alarm.
-        alerts.check("start")
-        scope.launch { runCatching { app.hermesandroid.phone.PhoneJobs.schedule(context) } }
+        if (store.hasSharingChoice("alerts")) alerts.check("start")
+        if (store.hasSharingChoice("phone") || store.hasSharingChoice("health")) {
+            scope.launch { runCatching { app.hermesandroid.phone.PhoneJobs.schedule(context) } }
+        }
         client.onConnected = {
-            connectedEpoch++
-            loadProfiles()
-            hostPlugin.refresh()
-            if (hostPlugin.reports("pulse")) scope.launch { pulse.load() }
-            loadDefaultName()
-            reportMissedCall()
-            push.sync()
-            live.refresh()
-            phone.sync("connected", force = true)
-            location.onAppOpen()
-            health.sync("connected")
-            watch.pushStatus()
+            connectWork?.cancel()
+            connectWork = scope.launch {
+                // QuickChat/watch also bind their runtime ids to this socket generation.
+                connectedEpoch++
+                if (route.page == RootPage.Chat || (chatLoaded.isInitialized() && chat.running)) {
+                    loadProfiles()
+                    hostPlugin.refresh()
+                    if (hostPlugin.reports("pulse")) pulse.load()
+                    loadDefaultName()
+                }
+                reportMissedCall()
+                push.sync()
+                live.refresh()
+                phone.sync("connected", force = true)
+                location.onAppOpen()
+                health.sync("connected")
+                watch.pushStatus()
+            }
         }
         scope.launch {
             for (item in client.inbox) when (item) {
@@ -227,88 +244,115 @@ class AppGraph(private val context: Context) {
                 is ServerRequest -> onServerRequest(item)
             }
         }
-        if (signedIn) client.start()
     }
 
     fun listen(listener: (HermesEvent) -> Unit) {
         listeners += listener
     }
 
-    suspend fun signIn(url: String, username: String, password: String) {
-        client.login(url, username, password)
-        afterSignIn()
+    private fun reloadCatalog() { dashboards.clear(); dashboards.addAll(store.dashboards()) }
+
+    fun openDevice(id: String, destination: HomeDestination = homeDestination) {
+        if (dashboards.none { it.id == id }) return
+        if (route.page == RootPage.Login) login.cancel()
+        if (!(if (id == activeDashboard) signedIn else store.hasCredentials(id))) { editDashboard(id, destination); return }
+        bind(id)
+        knownSignIn = true
+        enterDevice(destination)
     }
 
-    suspend fun signInOAuth(url: String, code: String, verifier: String) {
-        client.completeOAuth(url, code, verifier)
-        afterSignIn()
-    }
-
-    private fun afterSignIn() {
-        addingFrom = null
-        dashboards.clear()
-        dashboards.addAll(store.dashboards())
-        activeDashboard = store.activeId
-        resetSession()
-        signedIn = true
+    private fun enterDevice(destination: HomeDestination) {
+        route.enterChat(drawer = destination == HomeDestination.List)
+        if (destination == HomeDestination.Draft) modules.prepareDraft(this)
+        else if (!chat.isOpen) modules.restoreChat(this)
         client.start()
     }
 
-    /** Signs out of the active dashboard; it stays in the saved list. */
-    fun signOut() {
-        client.logout()
-        resetSession()
-        signedIn = false
+    /** Targeted notification/service/shortcut: no default drawer, no replacement of its session. */
+    private fun enterTarget(): Boolean {
+        if (!signedIn) return false
+        if (route.page == RootPage.Login) login.cancel()
+        route.enterChat(drawer = false)
+        client.start()
+        return true
     }
 
-    /** Opens the login screen for a new dashboard, keeping the current one to return to. */
-    fun beginAddDashboard() {
-        val from = store.activeId
-        client.switchDashboard()
-        store.addDashboard()
-        addingFrom = from
-        resetSession()
-        login.reset()
-        signedIn = false
+    fun openShortcutDraft() {
+        if (signedIn) enterDevice(HomeDestination.Draft)
+        else beginLogin(activeDashboard.takeIf { it.isNotEmpty() }, HomeDestination.Draft)
     }
 
-    fun cancelAddDashboard() {
-        val from = addingFrom ?: return
-        store.removeDashboard(store.activeId)
-        switchDashboard(from)
+    fun goHome() {
+        if (route.page == RootPage.Login) login.cancel()
+        route.backToHome(); page = null; showCall = false
+        if (chatLoaded.isInitialized() && !chat.running && !liveCall.active) { connectWork?.cancel(); client.stop() }
     }
 
-    fun switchDashboard(id: String) {
-        addingFrom = null
-        store.activeId = id
-        activeDashboard = id
-        client.switchDashboard()
-        resetSession()
-        login.reset()
-        signedIn = store.hasCredentials
-        if (signedIn) client.start()
+    fun beginAddDashboard() = beginLogin(null, homeDestination)
+    fun editDashboard(id: String, destination: HomeDestination? = null) {
+        if (dashboards.any { it.id == id }) beginLogin(id, destination)
+    }
+    var editingId by mutableStateOf<String?>(null)
+        private set
+    private var loginDestination: HomeDestination? = null
+    private fun beginLogin(id: String?, destination: HomeDestination?) {
+        login.cancel(); editingId = id; loginDestination = destination
+        val info = dashboards.firstOrNull { it.id == id }
+        // Existing secrets remain intact in the vault until successful authentication. Edited
+        // proxy identities, OAuth providers and passwords cannot inherit another binding's keys.
+        login.begin(info?.url.orEmpty(), info?.username.orEmpty())
+        route.enterLogin()
+    }
+    fun cancelAddDashboard() { goHome() }
+
+    /** A receiver may explicitly acquire the connection without navigating into chat. */
+    fun connectForBackgroundAction() { if (signedIn) client.start() }
+
+    fun foregroundSharing() {
+        if (store.hasSharingChoice("phone")) phone.sync("foreground")
+        if (store.hasSharingChoice("location")) location.onAppOpen()
+        if (store.hasSharingChoice("health")) health.sync("foreground")
+    }
+
+    fun commitLogin(value: app.hermesandroid.login.VerifiedConnection) {
+        if (route.page != RootPage.Login) return
+        val destination = loginDestination
+        val bind = editingId == activeDashboard || destination != null
+        if (bind) leaveBinding()
+        val id = store.commitConnection(editingId, value, activate = bind)
+        if (bind) { activeDashboard = id; client.switchDashboard(); refreshBinding() }
+        reloadCatalog(); login.cancel()
+        if (destination != null) enterDevice(destination) else route.backToHome()
+    }
+
+    fun signOut() { leaveBinding(); client.logout(); refreshBinding(); goHome() }
+    fun switchDashboard(id: String) = openDevice(id)
+    private fun bind(id: String) {
+        if (id == activeDashboard) return
+        leaveBinding() // Persist chat against the old dashboard id.
+        store.activeId = id; activeDashboard = id
+        client.switchDashboard(); refreshBinding()
     }
 
     fun removeDashboard(id: String) {
-        if (id == store.activeId) client.logout()
-        store.removeDashboard(id)
-        dashboards.clear()
-        dashboards.addAll(store.dashboards())
-        if (store.activeId.isEmpty() || id == activeDashboard) {
-            store.dashboards().firstOrNull()?.let { switchDashboard(it.id) } ?: run { resetSession(); signedIn = false }
-        }
+        if (dashboards.none { it.id == id }) return
+        val active = id == activeDashboard
+        if (active) leaveBinding()
+        store.removeDashboard(id); reloadCatalog()
+        if (active) { activeDashboard = store.activeId; client.switchDashboard(); refreshBinding(); goHome() }
     }
 
-    private fun resetSession() {
-        requests.clear()
-        chat.close()
-        chats.clear()
-        avatars.clear()
-        profiles.clear()
-        profiles.add("default")
+    private fun leaveBinding() {
+        client.stop(); connectWork?.cancel(); connectWork = null
+        if (chatLoaded.isInitialized()) modules.leaveDevice(this)
+        if (chatsLoaded.isInitialized()) chats.clear()
+        requests.clear(); avatars.clear(); profiles.clear(); profiles.add("default")
+        page = null; showCall = false
+    }
+    private fun refreshBinding() {
+        knownSignIn = null
         profile = client.profile
         app.hermesandroid.ui.shell.defaultProfileTitle = store.defaultName.ifBlank { "AllFather" }
-        page = null
     }
 
     fun unlock() { locked = false }
@@ -320,10 +364,10 @@ class AppGraph(private val context: Context) {
     /** Puts a shared draft in its chat's composer (a new chat unless one was picked in the share sheet). Nothing is sent. */
     fun openShared() {
         val d = sharedDraft ?: return
-        if (!signedIn) return
         sharedDraft = null
         openFromPush(d.dashboard, d.profile, d.chat, d.title)
-        if (d.chat == null) chat.openNew()
+        if (route.page != RootPage.Chat) return
+        if (d.chat == null) modules.prepareDraft(this)
         chat.draft = if (chat.draft.isBlank()) d.text else chat.draft + "\n" + d.text
         chat.attachments.addAll(d.files)
     }
@@ -332,8 +376,8 @@ class AppGraph(private val context: Context) {
     fun openFromPush(dashboard: String?, profileName: String?, session: String?, title: String?, pulse: Boolean = false) {
         // A push names its dashboard by our id (E2E record) or by the UUID the relay knows it as.
         val target = dashboards.firstOrNull { it.id == dashboard || app.hermesandroid.push.dashboardUuid(it.id) == dashboard }?.id
-        if (target != null && target != store.activeId) switchDashboard(target)
-        if (!signedIn) return
+        if (target != null) bind(target)
+        if (!enterTarget()) return
         if (pulse) {
             if (profileName != null && (profileName == "default" || profileName in profiles)) switchProfile(profileName)
             // Already on screen, the page wouldn't reload by itself: fetch the cards this push announced.
@@ -364,10 +408,11 @@ class AppGraph(private val context: Context) {
 
     fun switchProfile(name: String) {
         if (name == profile) return
+        if (chatLoaded.isInitialized()) modules.leaveDevice(this)
         client.profile = name
         profile = name
-        chat.close()
         chats.profileChanged()
+        if (route.page == RootPage.Chat) modules.restoreChat(this)
     }
 
     fun setChatScale(v: Float) { store.chatScale = v; app.hermesandroid.ui.theme.DisplayPrefs.chatScale = v }

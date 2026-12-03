@@ -3,6 +3,9 @@ package app.hermesandroid
 import app.hermesandroid.ui.components.NoticeBar
 import androidx.compose.foundation.layout.imePadding
 import android.content.Intent
+import app.hermesandroid.route.RootPage
+import app.hermesandroid.route.HomeOptionsSheet
+import androidx.compose.runtime.saveable.rememberSaveable
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.activity.compose.setContent
@@ -75,16 +78,21 @@ import app.hermesandroid.ui.icons.AF
 // FragmentActivity: BiometricPrompt needs one.
 class MainActivity : FragmentActivity() {
     private var stoppedAt = 0L
+    private var pendingLaunch by mutableStateOf<Intent?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (savedInstanceState == null) handleLink(intent)
+        if (savedInstanceState == null || savedInstanceState.getBoolean("pendingLaunch")) pendingLaunch = intent
+        if (intent?.hasExtra(app.hermesandroid.voice.HermesCalls.EXTRA_CALL) == true) { setShowWhenLocked(true); setTurnScreenOn(true) }
         val graph = graph
         setContent {
             AfTheme {
-                if (graph.locked && graph.store.biometricLock) LockScreen(::authenticate) else Root(graph)
+                if (graph.locked && graph.store.biometricLock) LockScreen(::authenticate) else {
+                    LaunchedEffect(pendingLaunch) { pendingLaunch?.let { handleLink(it); pendingLaunch = null } }
+                    Root(graph, onExit = ::finishAffinity)
+                }
             }
         }
     }
@@ -99,14 +107,16 @@ class MainActivity : FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
-        app.hermesandroid.push.AppVisibility.foreground = true
-        app.hermesandroid.push.Progress.appShown(this, graph.store)
+        if (stoppedAt > 0 && SystemClock.elapsedRealtime() - stoppedAt > 5 * 60_000 && graph.store.biometricLock) {
+            graph.locked = true
+            graph.goHome()
+        }
+        val visible = graph.route.page == RootPage.Chat && !(graph.locked && graph.store.biometricLock)
+        app.hermesandroid.push.AppVisibility.foreground = visible
+        if (visible) app.hermesandroid.push.Progress.appShown(this, graph.store)
         graph.wake.shown()
-        graph.phone.sync("foreground")
-        graph.location.onAppOpen()
-        graph.health.sync("foreground")
-        // Lock again after five minutes away.
-        if (stoppedAt > 0 && SystemClock.elapsedRealtime() - stoppedAt > 5 * 60_000) graph.locked = true
+        graph.foregroundSharing()
+
     }
 
     private fun authenticate() {
@@ -123,7 +133,14 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleLink(intent)
+        if (intent.hasExtra(app.hermesandroid.voice.HermesCalls.EXTRA_CALL)) { setShowWhenLocked(true); setTurnScreenOn(true) }
+        setIntent(intent)
+        pendingLaunch = intent
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("pendingLaunch", pendingLaunch != null)
+        super.onSaveInstanceState(outState)
     }
 
     /** allfather:// (or conduit://, hermes://) connect?url=…&username=…&password=…. Only prefills a new dashboard. */
@@ -143,7 +160,7 @@ class MainActivity : FragmentActivity() {
         when (intent?.getStringExtra(app.hermesandroid.launcher.EXTRA_LAUNCH)) {
             app.hermesandroid.launcher.LAUNCH_NEW_CHAT -> {
                 intent.removeExtra(app.hermesandroid.launcher.EXTRA_LAUNCH)
-                if (graph.signedIn) graph.chat.openNew()
+                graph.openShortcutDraft()
                 return
             }
             app.hermesandroid.launcher.LAUNCH_TALK -> { intent.removeExtra(app.hermesandroid.launcher.EXTRA_LAUNCH); talk(); return }
@@ -169,10 +186,15 @@ class MainActivity : FragmentActivity() {
             intent.removeExtra(app.hermesandroid.push.EXTRA_PULSE)
             return
         }
-        val uri = intent?.data ?: return
+        val uri = intent?.data ?: run {
+            if (intent?.action == Intent.ACTION_MAIN) graph.goHome()
+            else if (graph.liveCall.active) graph.talkWhenReady { graph.notify(it) }
+            return
+        }
         if (uri.host != "connect") return
-        if (graph.signedIn) graph.beginAddDashboard()
+        graph.beginAddDashboard()
         graph.login.prefill(uri.toString())
+        intent.data = null
     }
 }
 
@@ -199,16 +221,40 @@ private fun LockScreen(onUnlock: () -> Unit) {
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Root(graph: AppGraph) {
-    if (!graph.signedIn) {
-        LoginScreen(graph)
-        return
+private fun Root(graph: AppGraph, onExit: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    androidx.compose.runtime.DisposableEffect(graph.route.page) {
+        val visible = graph.route.page == RootPage.Chat
+        app.hermesandroid.push.AppVisibility.foreground = visible
+        if (visible) app.hermesandroid.push.Progress.appShown(context, graph.store)
+        else app.hermesandroid.push.Progress.appHidden(context, graph.store)
+        onDispose { app.hermesandroid.push.AppVisibility.foreground = false }
     }
+    when (graph.route.page) {
+        RootPage.Home -> {
+            BackHandler(onBack = onExit)
+            var options by rememberSaveable { mutableStateOf(false) }
+            graph.modules.Home(graph) { options = true }
+            if (options) HomeOptionsSheet(graph) { options = false }
+            return
+        }
+        RootPage.Login -> {
+            BackHandler(enabled = !WindowInsets.isImeVisible, onBack = graph::cancelAddDashboard)
+            LoginScreen(graph)
+            return
+        }
+        RootPage.Chat -> Unit
+    }
+    androidx.compose.runtime.key(graph.route.entry) { ChatRoot(graph) }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChatRoot(graph: AppGraph) {
     val chat = graph.chat
-    val drawer = rememberDrawerState(DrawerValue.Closed)
+    val initialDrawer = remember { if (graph.route.takeDrawer()) DrawerValue.Open else DrawerValue.Closed }
+    val drawer = rememberDrawerState(initialDrawer)
     val scope = rememberCoroutineScope()
-    // Home always holds a chat: a fresh one when none is open (first start, after a profile switch).
-    LaunchedEffect(chat.isOpen) { if (!chat.isOpen) chat.openNew() }
     // Whatever covers the chat (a page, the sidebar, a bot room, a call) takes the composer's keyboard with it.
     val focus = LocalFocusManager.current
     // targetValue: the keyboard goes as the sidebar starts opening, not after (isOpen flips only once it has settled).
@@ -217,7 +263,8 @@ private fun Root(graph: AppGraph) {
     LaunchedEffect(covered) { if (covered) focus.clearFocus() }
     // Back with the keyboard up closes the keyboard first. Android hands back to the newest handler, and the chat's
     // or a page's (registered after the keyboard's) used to win: the chat reset or the page closed under the keyboard.
-    if (WindowInsets.isImeVisible) BackHandler { focus.clearFocus() }
+    val imeOpen = WindowInsets.isImeVisible
+    BackHandler(enabled = !imeOpen && !covered && graph.notices.sheets == 0, onBack = graph::goHome)
     // What the sidebar's frosted glass blurs: the chat, or a page just picked in the sidebar as it closes over it.
     val haze = rememberHazeState()
     // The notice sits over everything, the sidebar included (an archive there shows its Undo above the scrim). An open
@@ -307,4 +354,5 @@ private fun Root(graph: AppGraph) {
     )
     }
     }
+    if (imeOpen) BackHandler { focus.clearFocus() }
 }

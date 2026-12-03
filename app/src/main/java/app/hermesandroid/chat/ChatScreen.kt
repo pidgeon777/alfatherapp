@@ -18,7 +18,7 @@ import app.hermesandroid.ui.theme.reducedMotion
 import app.hermesandroid.ui.theme.Motion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.activity.compose.BackHandler
+
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -91,7 +91,7 @@ import app.hermesandroid.ui.components.SettingsButton
 import app.hermesandroid.ui.components.StatusLine
 import app.hermesandroid.ui.shell.Avatar
 import app.hermesandroid.ui.shell.profileTitle
-import app.hermesandroid.ui.theme.Backdrop
+
 import app.hermesandroid.ui.theme.C
 import app.hermesandroid.ui.theme.CType
 import app.hermesandroid.ui.theme.AfColors
@@ -143,8 +143,7 @@ private enum class Sheet { Model, Context, Agents, Gateway }
 fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {}) {
     val s = graph.chat
     val c = C.colors
-    // Home is a fresh chat: Back from a conversation returns there, from a fresh one it leaves the app.
-    BackHandler(enabled = s.messages.isNotEmpty()) { s.openNew() }
+
     val connected by graph.client.connected.collectAsStateWithLifecycle()
     // A fresh scroll state per chat: one shared across chats opened the next chat at the last one's position, and its
     // "scrolled back" stopped the jump to the end.
@@ -206,7 +205,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     val opensTurn by remember(s) { derivedStateOf { s.messages.filterIndexed { i, _ -> i == 0 || s.messages[i - 1].role == Role.User }.mapTo(HashSet()) { it.key } } }
     CompositionLocalProvider(LocalGatewayFiles provides files, LocalAvatars provides graph.avatars) {
         Box(Modifier.fillMaxSize()) {
-            Backdrop(Modifier.fillMaxSize())
+            graph.modules.ChatBackdrop(graph, Modifier.fillMaxSize())
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
                 ChatTopBar(s, s.chatProfile ?: graph.profile, connected, graph.client.lastError.collectAsStateWithLifecycle().value, graph.tasks.unread.isNotEmpty(), onMenu, onAgents = { sheet = Sheet.Agents }, onContext = { sheet = Sheet.Context }, onGateway = { sheet = Sheet.Gateway })
                 Divider(inset = 0.dp)

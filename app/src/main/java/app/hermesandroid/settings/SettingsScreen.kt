@@ -44,7 +44,7 @@ import app.hermesandroid.ui.theme.Motion
 // Settings home and its pushed pages. Voice, notifications and
 // phone data arrive with their phases.
 
-private enum class SettingsSheet { Gateway, Dashboards, Profiles }
+private enum class SettingsSheet { Gateway, HomeOptions, Profiles }
 
 enum class SettingsPageId(@StringRes val title: Int) {
     Workspace(R.string.settingsscreen_page_workspace), Model(R.string.settingsscreen_page_model), Chat(R.string.settingsscreen_page_chat),
@@ -161,7 +161,8 @@ private fun SettingsHome(graph: AppGraph, bottomInset: Dp, onBack: () -> Unit, o
                 SettingsRow(AF.FolderOpen, stringResource(R.string.settingsscreen_page_files), detail = stringResource(R.string.settingsscreen_files_detail)) { open(SettingsPageId.Files) }
             }
             SettingsGroup("App", AF.Tune) {
-                SettingsRow(AF.Person, stringResource(R.string.settingsscreen_profiles), detail = stringResource(R.string.settingsscreen_profiles_detail, graph.profiles.size), first = true) { sheet = SettingsSheet.Profiles }
+                SettingsRow(AF.Tune, stringResource(R.string.device_route_options), first = true) { sheet = SettingsSheet.HomeOptions }
+                SettingsRow(AF.Person, stringResource(R.string.settingsscreen_profiles), detail = stringResource(R.string.settingsscreen_profiles_detail, graph.profiles.size)) { sheet = SettingsSheet.Profiles }
                 SettingsRow(
                     AF.Notifications, stringResource(R.string.settingsscreen_page_notifications),
                     detail = if (graph.push.registered) stringResource(R.string.settingsscreen_notifications_on, graph.push.relayUrl.substringAfter("://")) else stringResource(R.string.settingsscreen_notifications_off),
@@ -169,7 +170,7 @@ private fun SettingsHome(graph: AppGraph, bottomInset: Dp, onBack: () -> Unit, o
                 SettingsRow(AF.Fingerprint, stringResource(R.string.settingsscreen_biometric), detail = stringResource(R.string.settingsscreen_biometric_help), checked = biometric, onCheckedChange = { biometric = it; graph.setBiometric(it) })
             }
             SettingsGroup(stringResource(R.string.settingsscreen_server), AF.Dns) {
-                SettingsRow(AF.Dns, stringResource(R.string.settingsscreen_dashboards), detail = stringResource(R.string.settingsscreen_dashboards_detail, graph.dashboards.size), first = true) { sheet = SettingsSheet.Dashboards }
+                SettingsRow(AF.Dns, stringResource(R.string.settingsscreen_dashboards), detail = stringResource(R.string.settingsscreen_dashboards_detail, graph.dashboards.size), first = true) { graph.goHome() }
                 SettingsRow(AF.Extension, stringResource(R.string.settingsscreen_page_host_plugin), detail = graph.hostPlugin.summary()) { open(SettingsPageId.HostPlugin) }
                 SettingsRow(AF.Logout, stringResource(R.string.settingsscreen_sign_out), detail = host, destructive = true) { confirmSignOut = true }
             }
@@ -184,7 +185,7 @@ private fun SettingsHome(graph: AppGraph, bottomInset: Dp, onBack: () -> Unit, o
     }
     when (sheet) {
         SettingsSheet.Gateway -> GatewaySheet(graph) { sheet = null }
-        SettingsSheet.Dashboards -> DashboardsSheet(graph) { sheet = null }
+        SettingsSheet.HomeOptions -> app.hermesandroid.route.HomeOptionsSheet(graph) { sheet = null }
         SettingsSheet.Profiles -> ProfilesSheet(graph) { sheet = null }
         null -> {}
     }

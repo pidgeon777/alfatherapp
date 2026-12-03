@@ -94,36 +94,21 @@ import app.hermesandroid.ui.components.Wordmark
 data class OAuthProvider(val name: String, val title: String)
 
 /** Sign-in form state; allfather://connect links and QR codes prefill it. */
-class LoginState(private val graph: AppGraph) {
-    var url by mutableStateOf(graph.store.baseUrl)
-    var user by mutableStateOf(graph.store.username)
-    var pass by mutableStateOf("")
-    var cfId by mutableStateOf("")
-    var cfSecret by mutableStateOf("")
-    var headers by mutableStateOf(graph.store.customHeaders)
+class LoginState(private val graph: AppGraph) : ConnectionForm() {
     var error by mutableStateOf<String?>(null)
         private set
     var busy by mutableStateOf(false)
         private set
     val oauth = mutableStateListOf<OAuthProvider>()
     private var loopback: OAuthLoopback? = null
+    private var job: kotlinx.coroutines.Job? = null
+    private var generation = 0
 
-    init { readProxy() }
-
-    fun reset() {
-        url = graph.store.baseUrl
-        user = graph.store.username
-        pass = ""
-        headers = graph.store.customHeaders
-        readProxy()
-        error = null
-        oauth.clear()
+    fun begin(url: String, user: String) { seed(url, user, "", "") }
+    fun cancel() {
+        generation++; job?.cancel(); job = null; loopback?.cancel(); loopback = null
+        seed("", "", "", ""); oauth.clear(); busy = false; error = null
     }
-
-    private fun readProxy() {
-        graph.store.cfAccess.split('\n').let { cfId = it.getOrNull(0).orEmpty(); cfSecret = it.getOrNull(1).orEmpty() }
-    }
-
     /** Accepts allfather://connect?url=&username=&password= (also conduit:// and hermes://, which Hermes' own setup prompt makes) or a bare address. */
     fun prefill(link: String) {
         val uri = Uri.parse(link.trim())
@@ -136,58 +121,32 @@ class LoginState(private val graph: AppGraph) {
         }
     }
 
-    private fun address() = url.trim().let { if (it.startsWith("http")) it else "http://$it" }.trimEnd('/')
-
-    private fun saveProxy() {
-        graph.store.baseUrl = address()
-        graph.store.cfAccess = if (cfId.isNotBlank() && cfSecret.isNotBlank()) "${cfId.trim()}\n${cfSecret.trim()}" else ""
-        graph.store.customHeaders = headers
-    }
-
     fun submit() {
-        if (user.isBlank() || pass.isEmpty()) {
-            error = tr(R.string.loginscreen_need_credentials)
-            return
-        }
-        run {
-            saveProxy()
-            graph.signIn(address(), user, pass)
-            pass = ""
-        }
+        if (user.isBlank() || pass.isEmpty()) { error = tr(R.string.loginscreen_need_credentials); return }
+        run { a -> graph.commitLogin(a.password()) }
     }
-
-    /** Lists the dashboard's providers; anything without password support is an OAuth button. */
-    fun discover() = run {
-        saveProxy()
-        val list = graph.client.providers(address())
-        oauth.clear()
-        oauth.addAll(list.filter { it.bool("supports_password") != true }.mapNotNull { p ->
+    fun discover() = run { a ->
+        val list = a.providers()
+        oauth.clear(); oauth.addAll(list.filter { it.bool("supports_password") != true }.mapNotNull { p ->
             val name = p.str("name") ?: return@mapNotNull null
             OAuthProvider(name, p.str("display_name") ?: name)
         })
         if (oauth.isEmpty()) error = tr(R.string.loginscreen_password_only)
     }
-
-    fun signInWith(ctx: Context, provider: OAuthProvider) = run {
-        saveProxy()
-        loopback?.cancel()
-        val lb = OAuthLoopback(address(), provider.name).also { loopback = it }
+    fun signInWith(ctx: Context, provider: OAuthProvider) = run { a ->
+        val lb = OAuthLoopback(a.url, provider.name).also { loopback = it }
         ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(lb.authorizeUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        val code = lb.awaitCode()
-        graph.signInOAuth(address(), code, lb.verifier)
+        graph.commitLogin(a.oauth(lb.awaitCode(), lb.verifier))
     }
-
-    private fun run(block: suspend () -> Unit) {
-        busy = true
-        error = null
-        graph.scope.launch {
-            try {
-                block()
-            } catch (e: Exception) {
-                error = e.message ?: tr(R.string.loginscreen_connect_failed)
-            } finally {
-                busy = false
-            }
+    private fun run(block: suspend (ConnectionAttempt) -> Unit) {
+        if (busy) return
+        val visit = generation
+        busy = true; error = null
+        job = graph.scope.launch {
+            try { block(ConnectionAttempt(this@LoginState)) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { if (visit == generation) error = e.message ?: tr(R.string.loginscreen_connect_failed) }
+            finally { if (visit == generation) busy = false }
         }
     }
 }
@@ -201,8 +160,7 @@ fun LoginScreen(graph: AppGraph) {
     var reveal by rememberSaveable { mutableStateOf(false) }
     var advanced by rememberSaveable { mutableStateOf(s.cfId.isNotEmpty() || s.headers.isNotEmpty()) }
     var help by remember { mutableStateOf(false) }
-    val others = graph.dashboards.filter { it.id != graph.activeDashboard }
-    val returning = others.isNotEmpty() && graph.addingFrom == null
+    val returning = graph.editingId != null
     // Once per visit: the portrait surfaces, then the name, then the form, each rising a little; only fades under reduced motion.
     var played by rememberSaveable { mutableStateOf(false) }
     val still = reducedMotion()
@@ -222,18 +180,14 @@ fun LoginScreen(graph: AppGraph) {
                     contentScale = ContentScale.Crop, alignment = Alignment.TopCenter,
                     modifier = Modifier.fillMaxSize().rise { enter.value / 0.45f }.fadeToCanvas(0.4f),
                 )
-                if (graph.addingFrom != null) Box(Modifier.statusBarsPadding()) { PageBar(graph::cancelAddDashboard) }
+                Box(Modifier.statusBarsPadding()) { PageBar(graph::cancelAddDashboard) }
                 Column(Modifier.align(Alignment.BottomCenter).rise { (enter.value - 0.25f) / 0.45f }, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Eyebrow(stringResource(if (returning) R.string.loginscreen_welcome_back else R.string.loginscreen_connect_agent))
                     Wordmark(stringResource(R.string.app_name))
                 }
             }
             Column(Modifier.widthIn(max = 480.dp).fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 28.dp).rise { (enter.value - 0.45f) / 0.55f }, verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                if (returning) Column(Modifier.fillMaxWidth().settingsCard(Radii.lg)) {
-                    others.forEachIndexed { i, d ->
-                        SettingsRow(AF.Dns, d.url.substringAfter("://"), detail = d.username.ifBlank { null }, first = i == 0) { graph.switchDashboard(d.id) }
-                    }
-                }
+                graph.editingId?.let { graph.modules.ConnectionAppearance(graph, it) }
                 AfField(
                     s.url, { s.url = it }, label = stringResource(R.string.loginscreen_server), placeholder = stringResource(R.string.loginscreen_server_hint),
                     keyboard = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
@@ -265,14 +219,14 @@ fun LoginScreen(graph: AppGraph) {
                     TextLink(stringResource(if (advanced) R.string.loginscreen_hide_advanced else R.string.loginscreen_advanced)) { advanced = !advanced }
                     // Advanced: Cloudflare Access service token and proxy headers (CloudflareAccess / CustomHeaders).
                     if (advanced) Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                        AfField(s.cfId, { s.cfId = it }, label = "CF-Access-Client-Id", placeholder = "xxxx.access")
-                        AfField(s.cfSecret, { s.cfSecret = it }, label = "CF-Access-Client-Secret", placeholder = stringResource(R.string.loginscreen_secret_hint), visual = PasswordVisualTransformation())
+                        AfField(s.cfId, s::changeId, label = "CF-Access-Client-Id", placeholder = "xxxx.access")
+                        AfField(s.cfSecret, s::changeSecret, label = "CF-Access-Client-Secret", placeholder = stringResource(R.string.loginscreen_secret_hint), visual = PasswordVisualTransformation())
                         Text(stringResource(R.string.loginscreen_cf_https), style = CType.caption, color = c.secondary)
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Eyebrow(stringResource(R.string.loginscreen_proxy_headers))
                             Box(Modifier.fillMaxWidth().heightIn(min = 80.dp).well(Radii.md).padding(14.dp)) {
                                 if (s.headers.isEmpty()) Text("X-Pangolin-Token: …", style = CType.data, color = c.secondary)
-                                BasicTextField(s.headers, { s.headers = it }, textStyle = CType.data.copy(color = c.text), cursorBrush = SolidColor(c.accent), modifier = Modifier.fillMaxWidth().semantics { contentDescription = headersName })
+                                BasicTextField(s.headers, s::changeHeaders, textStyle = CType.data.copy(color = c.text), cursorBrush = SolidColor(c.accent), modifier = Modifier.fillMaxWidth().semantics { contentDescription = headersName })
                             }
                             Text(stringResource(R.string.loginscreen_headers_hint), style = CType.caption, color = c.secondary)
                         }
@@ -280,6 +234,7 @@ fun LoginScreen(graph: AppGraph) {
                     TextLink(stringResource(R.string.loginscreen_need_help)) { help = true }
                 }
                 Text(stringResource(R.string.loginscreen_stays_here), style = CType.caption, color = c.secondary, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+                graph.editingId?.let { app.hermesandroid.settings.SavedConnectionActions(graph, it) }
             }
         }
     }

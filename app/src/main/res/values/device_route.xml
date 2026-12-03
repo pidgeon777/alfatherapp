@@ -1,0 +1,10 @@
+<resources>
+    <string name="device_route_options">Device home</string>
+    <string name="device_route_layout">Layout</string>
+    <string name="device_route_porto">Harbor</string>
+    <string name="device_route_mosaico">Mosaic</string>
+    <string name="device_route_indice">Index</string>
+    <string name="device_route_open">Open a device in</string>
+    <string name="device_route_list">Chat list</string>
+    <string name="device_route_draft">New chat</string>
+</resources>

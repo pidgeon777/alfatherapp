@@ -67,46 +67,27 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import app.hermesandroid.ui.icons.AF
 
-/** Saved Dashboards (SavedDashboardsView): switch, sign out, remove, add. */
+
+
+/** Actions for the one saved connection being edited; never another catalog. */
 @Composable
-fun DashboardsSheet(graph: AppGraph, onDismiss: () -> Unit) {
-    val c = C.colors
-    var confirmRemove by remember { mutableStateOf<String?>(null) }
-    val inUse = stringResource(R.string.connectionsheets_in_use)
-    val remove = stringResource(R.string.connectionsheets_remove)
-    AfSheet(onDismiss) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text(stringResource(R.string.connectionsheets_dashboards_title), style = CType.headline, color = c.text)
-            Column(Modifier.fillMaxWidth().settingsCard(RoundedCornerShape(20.dp))) {
-                graph.dashboards.forEachIndexed { i, d ->
-                    if (i > 0) Divider(inset = 56.dp)
-                    val active = d.id == graph.activeDashboard
-                    Row(Modifier.fillMaxWidth().pressable(enabled = !active) { onDismiss(); graph.switchDashboard(d.id) }.padding(horizontal = 16.dp, vertical = 11.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(AF.Dns, null, tint = c.accent, modifier = Modifier.width(26.dp).size(20.dp))
-                        Spacer(Modifier.width(14.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(d.url.substringAfter("://"), style = CType.callout.semibold(), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(listOfNotNull(d.username.ifBlank { null }, if (d.oauth) "OAuth" else null, if (active) inUse else null).joinToString(" · "), style = CType.subheadline, color = c.text.copy(alpha = 0.58f))
-                        }
-                        if (active) Icon(AF.CheckCircle, null, tint = c.accent)
-                        else Box(Modifier.size(40.dp).pressable(label = remove) { confirmRemove = d.id }, contentAlignment = Alignment.Center) { Icon(AF.Delete, remove, tint = c.red, modifier = Modifier.size(18.dp)) }
-                    }
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SettingsButton(stringResource(R.string.connectionsheets_add_dashboard), AF.Add, prominent = true) { onDismiss(); graph.beginAddDashboard() }
-                SettingsButton(stringResource(R.string.connectionsheets_sign_out), AF.Logout) { onDismiss(); graph.signOut() }
-            }
-            Text(stringResource(R.string.connectionsheets_sign_in_stays), style = CType.caption, color = c.secondary)
-        }
+fun SavedConnectionActions(graph: AppGraph, id: String) {
+    var confirm by remember(id) { mutableStateOf<Boolean?>(null) } // true = remove, false = sign out
+    if (id == graph.activeDashboard && graph.signedIn) {
+        SettingsButton(stringResource(R.string.connectionsheets_sign_out), AF.Logout) { confirm = false }
     }
-    confirmRemove?.let { id ->
-        AlertDialog(
-            onDismissRequest = { confirmRemove = null },
-            title = { Text(stringResource(R.string.connectionsheets_remove_title)) },
-            text = { Text(stringResource(R.string.connectionsheets_remove_text)) },
-            confirmButton = { TextButton({ confirmRemove = null; graph.removeDashboard(id) }) { Text(remove, color = c.red) } },
-            dismissButton = { TextButton({ confirmRemove = null }) { Text(stringResource(R.string.connectionsheets_cancel)) } },
+    SettingsButton(stringResource(R.string.connectionsheets_remove), AF.Delete) { confirm = true }
+    confirm?.let { remove ->
+        val host = graph.dashboards.firstOrNull { it.id == id }?.url.orEmpty()
+        AlertDialog(onDismissRequest = { confirm = null },
+            title = { Text(if (remove) stringResource(R.string.connectionsheets_remove_title) else stringResource(R.string.settingsscreen_sign_out_title, host)) },
+            text = { Text(stringResource(if (remove) R.string.connectionsheets_remove_text else R.string.settingsscreen_sign_out_text)) },
+            confirmButton = { TextButton({
+                confirm = null
+                if (remove) graph.removeDashboard(id) else if (id == graph.activeDashboard) graph.signOut()
+                graph.goHome()
+            }) { Text(stringResource(if (remove) R.string.connectionsheets_remove else R.string.connectionsheets_sign_out), color = C.colors.red) } },
+            dismissButton = { TextButton({ confirm = null }) { Text(stringResource(R.string.connectionsheets_cancel)) } },
         )
     }
 }

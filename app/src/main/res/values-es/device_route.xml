@@ -1,0 +1,10 @@
+<resources>
+    <string name="device_route_options">Inicio de dispositivos</string>
+    <string name="device_route_layout">Diseño</string>
+    <string name="device_route_porto">Puerto</string>
+    <string name="device_route_mosaico">Mosaico</string>
+    <string name="device_route_indice">Índice</string>
+    <string name="device_route_open">Abrir un dispositivo en</string>
+    <string name="device_route_list">Lista de chats</string>
+    <string name="device_route_draft">Nuevo chat</string>
+</resources>
