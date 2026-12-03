@@ -33,5 +33,10 @@ class LegacyPhoneDictationTest {
         assertNull(dictation.error)
         assertTrue(dictation.listening)
         dictation.stop()
+        org.junit.Assert.assertFalse("Stop must end the listening UI immediately", dictation.listening)
+        assertTrue("Wait visibly for the recognizer result", dictation.transcribing)
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(20))
+        org.junit.Assert.assertFalse("A silent recognizer cannot leave the composer stuck", dictation.transcribing)
+        org.junit.Assert.assertNotNull(dictation.error)
     }
 }

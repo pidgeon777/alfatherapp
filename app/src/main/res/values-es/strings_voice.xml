@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="dictation_recognizer_timeout">El teléfono no devolvió una transcripción. Prueba Hermes en Ajustes → Voz.</string>
+    <string name="dictation_processing">Transcribiendo…</string>
     <!-- voice/Dictation.kt -->
     <string name="dictation_no_recognizer">Este teléfono no tiene reconocimiento de voz. Usa el de Hermes en Ajustes > Voz.</string>
     <string name="dictation_not_heard">No te he oído. Toca el micro e inténtalo de nuevo.</string>

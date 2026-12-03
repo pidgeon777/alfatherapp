@@ -108,6 +108,8 @@ fun Composer(s: ChatState, profile: String, onModel: () -> Unit, onContext: () -
         AppearWith(slashQuery) { q -> SlashPopover(s.slashCommands.filter { it.name.startsWith(q) }) { s.draft = "/${it.name} " } }
         ComposerCard {
             Appear(s.attachments.isNotEmpty() || s.council) { AttachmentStrip(s) }
+            if (s.graph.dictation.transcribing) Text(stringResource(R.string.dictation_processing),
+                modifier = Modifier.padding(start = 16.dp, top = 6.dp), style = CType.caption, color = c.accent)
             Row(verticalAlignment = Alignment.Top) {
                 ComposerField(s.draft, { s.draft = it }, stringResource(R.string.composer_message_to, profileTitle(profile)), Modifier.weight(1f))
                 Appear(s.draft.lines().size > 3) {
@@ -196,7 +198,7 @@ private fun DictateButton(s: ChatState) {
         val level = app.hermesandroid.voice.rememberVoiceLevel({ d.level }, d.listening)
         if (d.listening) Box(Modifier.size(38.dp).graphicsLayer { val k = 1f + 10f * level.floatValue / 38f; scaleX = k; scaleY = k }.clip(CircleShape).background(c.accent.copy(alpha = 0.18f)))
         if (d.transcribing) androidx.compose.material3.CircularProgressIndicator(Modifier.size(38.dp), color = c.accent, strokeWidth = 2.dp)
-        ToolCircle(if (d.listening) AF.Stop else AF.Mic, stringResource(if (d.listening) R.string.composer_stop_dictation else R.string.composer_dictate), tint = if (active) c.accent else c.text) {
+        ToolCircle(if (d.listening) AF.Stop else AF.Mic, stringResource(if (d.transcribing) R.string.dictation_processing else if (d.listening) R.string.composer_stop_dictation else R.string.composer_dictate), enabled = !d.transcribing, tint = if (active) c.accent else c.text) {
             if (d.transcribing) return@ToolCircle
             if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) go()
             else permission.launch(android.Manifest.permission.RECORD_AUDIO)
