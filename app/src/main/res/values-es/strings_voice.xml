@@ -127,7 +127,7 @@
     <string name="voicepage_dictation">Dictado</string>
     <string name="voicepage_dictation_help">El micrófono del compositor escribe lo que dices.</string>
     <string name="voicepage_engine_phone">Teléfono</string>
-    <string name="voicepage_engine_hermes_help">Graba y lo transcribe el STT de tu Hermes (%1$s). Toca el micro otra vez para terminar.</string>
+    <string name="voicepage_engine_hermes_help">Hermes transcribe tu grabación. Toca de nuevo el micrófono para terminar.</string>
     <string name="voicepage_engine_on_device_help">Reconocimiento del teléfono, en el propio dispositivo, con el texto en vivo.</string>
     <string name="voicepage_engine_phone_help">Reconocimiento del teléfono (puede usar la red de Google).</string>
     <string name="voicepage_language">Idioma</string>
@@ -143,7 +143,7 @@
     <string name="voicepage_stop">Parar</string>
     <string name="voicepage_test_voice">Probar voz</string>
     <string name="voicepage_voice_sample">Hola, soy %1$s. Así suenan mis respuestas.</string>
-    <string name="voicepage_transcription">Transcripción: %1$s</string>
+
     <string name="voicepage_hermes_voice_help">Síntesis y voz valen para todo Hermes: la app y las respuestas de voz en Discord y WhatsApp. Otros proveedores se configuran en Capacidades > Herramientas.</string>
     <string name="voicepage_calls_pair">Empareja este perfil en Ajustes > Notificaciones para que pueda llamarte.</string>
     <string name="voicepage_calls_unsupported">Este plugin no admite llamadas: %1$s</string>

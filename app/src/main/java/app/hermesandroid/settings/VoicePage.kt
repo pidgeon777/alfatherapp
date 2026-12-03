@@ -42,12 +42,11 @@ fun VoicePage(graph: AppGraph) {
     var dictation by remember { mutableStateOf(graph.store.dictation) }
     var voice by remember { mutableStateOf(graph.store.readAloud) }
     var speed by remember { mutableFloatStateOf(graph.store.readSpeed) }
-    var providers by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var synthesisProvider by remember(graph.profile) { mutableStateOf<String?>(null) }
     var language by remember { mutableStateOf(graph.store.speechLanguage) }
-    val automatic = stringResource(R.string.voicepage_automatic)
     LaunchedEffect(graph.profile) {
         runCatching { graph.hostConfig.get() }.getOrNull()?.let { cfg ->
-            providers = (cfg.at("stt.provider").settingText() ?: automatic) to (cfg.at("tts.provider").settingText() ?: "edge")
+            synthesisProvider = cfg.at("tts.provider").settingText() ?: "edge"
         }
     }
     Card(stringResource(R.string.voicepage_dictation), AF.Mic) {
@@ -55,7 +54,7 @@ fun VoicePage(graph: AppGraph) {
         Segmented(listOf(stringResource(R.string.voicepage_engine_phone), "Hermes"), if (dictation == "hermes") 1 else 0) { i ->
             dictation = if (i == 1) "hermes" else "phone"; graph.store.dictation = dictation
         }
-        Help(if (dictation == "hermes") stringResource(R.string.voicepage_engine_hermes_help, providers?.first ?: "…")
+        Help(if (dictation == "hermes") stringResource(R.string.voicepage_engine_hermes_help)
             else if (hasOnDeviceRecognizer(ctx)) stringResource(R.string.voicepage_engine_on_device_help)
             else stringResource(R.string.voicepage_engine_phone_help))
         // Each language by its own localized name: "Spanish (Mexico)" / "español (México)".
@@ -69,7 +68,7 @@ fun VoicePage(graph: AppGraph) {
         Segmented(listOf(stringResource(R.string.voicepage_voice_hermes), stringResource(R.string.voicepage_voice_phone)), if (voice == "phone") 1 else 0) { i ->
             voice = if (i == 1) "phone" else "hermes"; graph.store.readAloud = voice
         }
-        Help(if (voice == "hermes") stringResource(R.string.voicepage_voice_hermes_help, providers?.second ?: "…") else stringResource(R.string.voicepage_voice_phone_help))
+        Help(if (voice == "hermes") stringResource(R.string.voicepage_voice_hermes_help, synthesisProvider ?: "…") else stringResource(R.string.voicepage_voice_phone_help))
         Text(stringResource(R.string.voicepage_speed, speed), style = CType.footnote, color = c.secondary)
         Slider(
             SPEEDS.indexOfFirst { it >= speed - 0.01f }.coerceAtLeast(0).toFloat(), { i -> speed = SPEEDS[i.toInt()]; graph.store.readSpeed = speed },
@@ -80,9 +79,9 @@ fun VoicePage(graph: AppGraph) {
         SettingsButton(stringResource(if (reading) R.string.voicepage_stop else R.string.voicepage_test_voice)) { graph.readAloud.toggle("voice-test", sample) }
     }
     Card(stringResource(R.string.voicepage_voice_hermes), AF.SettingsVoice) {
-        Text(stringResource(R.string.voicepage_transcription, providers?.first ?: "…"), style = CType.subheadline, color = c.text)
+
         Help(stringResource(R.string.voicepage_hermes_voice_help))
-        providers?.second?.let { HermesVoicePicker(graph, it) { p -> providers = providers?.copy(second = p) } }
+        synthesisProvider?.let { HermesVoicePicker(graph, it) { p -> synthesisProvider = p } }
     }
     AssistantCard(graph)
     GeminiLiveCard(graph)
