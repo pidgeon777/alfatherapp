@@ -47,6 +47,119 @@ class DeviceChatTest {
         looper.idle()
     }
 
+    private val ordinaryField = TextFieldValue("ordinary helper note", TextRange(9, 2))
+    private val ordinaryFile = Attachment(android.net.Uri.parse("content://files/ordinary"), "ordinary.txt", "text/plain", 17)
+
+    private fun openHelperBotFromDefault() {
+        graph.switchProfile("helper")
+        chat.prepareLocalDraft("/work")
+        chat.draftField = ordinaryField
+        chat.attachments += ordinaryFile
+        graph.switchProfile("default") // persists the ordinary helper draft
+        connectFixture()
+        chat.openBotChat("helper", "Helper")
+        looper.idle()
+        assertEquals(1, calls("session.list").size)
+    }
+
+    private fun checkpoint() {
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+        looper.idleFor(java.time.Duration.ofMillis(500))
+    }
+
+    private fun assertOrdinaryCheckpoint() = assertEquals(
+        LocalComposer.capture(ordinaryField, listOf(ordinaryFile), "/work"),
+        DeviceChatMemory(app).load(ChatOwner("A", "helper"), ComposerSlot.Local),
+    )
+
+    @Test fun unresolvedBotCheckpointDoesNotEraseOrdinaryHelperDraft() {
+        openHelperBotFromDefault()
+        checkpoint() // session.list still has no response
+        assertOrdinaryCheckpoint()
+        chat.close()
+        graph.switchProfile("helper"); chat.restoreDeviceChat()
+        assertEquals(ordinaryField, chat.draftField)
+        assertEquals(listOf(ordinaryFile), chat.attachments.toList())
+    }
+
+    @Test fun existingBotMergesItsOwnSavedComposerWithTypingDuringLookup() {
+        openHelperBotFromDefault()
+        val memory = DeviceChatMemory(app)
+        val owner = ChatOwner("A", "helper")
+        val previous = Attachment(android.net.Uri.parse("content://files/previous"), "previous", "text/plain", 2)
+        val added = previous.copy(uri = android.net.Uri.parse("content://files/new"), name = "new")
+        memory.save(owner, ComposerSlot.Stored("bot"), LocalComposer.capture(TextFieldValue("previous"), listOf(previous), null))
+        chat.draftField = TextFieldValue("new", TextRange(2, 1)); chat.attachments += added
+        checkpoint()
+        reply("session.list", """{"sessions":[{"id":"other","title":"Something else"},{"id":"bot","title":"Bot Chat"}]}""")
+        assertEquals("bot", chat.storedId); assertEquals(0, calls("session.create").size)
+        assertEquals(TextFieldValue("previous\nnew", TextRange(11, 10)), chat.draftField)
+        assertEquals(listOf(previous, added), chat.attachments.toList())
+        chat.close()
+        assertNull(memory.load(owner, ComposerSlot.PendingBot))
+        assertOrdinaryCheckpoint()
+    }
+
+    @Test fun newBotIsCreatedHiddenOnlyAfterAConfirmedMissAndKeepsItsOwnTyping() {
+        openHelperBotFromDefault()
+        chat.draft = "bot note"; chat.send(); looper.idle()
+        assertEquals(0, calls("session.create").size)
+        reply("session.list", """{"sessions":[]}""")
+        val params = calls("session.create").single()["params"] as kotlinx.serialization.json.JsonObject
+        assertEquals("\"helper\"", params["profile"].toString()); assertEquals("true", params["hidden"].toString())
+        assertEquals("\"Bot Chat\"", params["title"].toString())
+        checkpoint()
+        reply("session.create", """{"session_id":"runtime","stored_session_id":"new-bot"}""")
+        assertEquals("new-bot", chat.storedId); assertEquals("bot note", chat.draft)
+        assertEquals(0, calls("prompt.submit").size)
+        val memory = DeviceChatMemory(app); val owner = ChatOwner("A", "helper")
+        assertNull(memory.load(owner, ComposerSlot.PendingBot))
+        assertEquals("bot note", memory.load(owner, ComposerSlot.Stored("new-bot"))?.text)
+        assertOrdinaryCheckpoint()
+    }
+
+    @Test fun failedBotLookupDoesNotCreateAndCanBeReopenedWithoutTouchingOrdinaryDraft() {
+        openHelperBotFromDefault()
+        chat.draft = "retry lookup"; checkpoint()
+        reply("session.list", """{"code":503,"message":"try later"}""", error = true)
+        assertEquals(0, calls("session.create").size)
+        assertTrue(chat.messages.any { it.role == Role.Error && it.text.contains("try later") })
+        chat.close(); chat.openBotChat("helper", "Helper"); looper.idle()
+        assertEquals("retry lookup", chat.draft)
+        assertEquals(2, calls("session.list").size)
+        assertOrdinaryCheckpoint()
+    }
+
+    @Test fun offlineBotOpenWaitsForReconnectToLookUpBeforeCreating() {
+        chat.openBotChat("helper", "Helper"); looper.idle()
+        chat.draft = "typed offline"
+        connectFixture()
+        graph.javaClass.getDeclaredMethod("setConnectedEpoch", Int::class.javaPrimitiveType).apply { isAccessible = true }.invoke(graph, 1)
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+        assertEquals(1, calls("session.list").size); assertEquals(0, calls("session.create").size)
+        reply("session.list", """[{"session_id":"existing","title":"Bot Chat"}]""")
+        assertEquals("existing", chat.storedId); assertEquals("typed offline", chat.draft)
+    }
+
+    @Test fun malformedBotListCannotAuthorizeHiddenCreate() {
+        connectFixture(); chat.openBotChat("helper", "Helper"); looper.idle()
+        reply("session.list", "{}")
+        assertEquals(0, calls("session.create").size)
+        assertTrue(chat.messages.any { it.role == Role.Error })
+    }
+
+    @Test fun backBeforeCheckpointIgnoresLateBotReplyAndRestoresOriginalDestination() {
+        openHelperBotFromDefault()
+        chat.close(); chat.open("default-id", "Default destination")
+        chat.openBotChat("helper", "Helper"); looper.idle()
+        chat.draft = "bot only"; chat.close() // before the debounce; no stored bot id
+        reply("session.list", "[]")
+        assertEquals(0, calls("session.create").size)
+        chat.restoreDeviceChat(); assertEquals("default-id", chat.storedId)
+        graph.switchProfile("helper"); chat.restoreDeviceChat()
+        assertEquals(ordinaryField, chat.draftField); assertEquals(listOf(ordinaryFile), chat.attachments.toList())
+    }
+
     @Test fun createOnlyOnFirstValidSendAndRecoverFromRejectedSubmit() {
         connectFixture()
         chat.openNew()

@@ -29,6 +29,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -111,8 +112,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         private set
     var title by mutableStateOf("")
         private set
-    var storedId by mutableStateOf<String?>(null)
-        private set
+    private var composerSlot by mutableStateOf<ComposerSlot?>(null)
+    val storedId get() = (composerSlot as? ComposerSlot.Stored)?.id
     var runtimeId by mutableStateOf<String?>(null)
         private set
     val messages = mutableStateListOf<ChatMsg>()
@@ -179,10 +180,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private var draftCwd: String? = null
     private fun remember() {
         val owner = boundOwner ?: return
+        if (composerSlot != ComposerSlot.Local && storedId == null) return
         memory.remember(owner, ChatDestination(storedId, title, chatProfile ?: owner.profile))
     }
     private fun saveComposer() {
-        threadOwner?.let { memory.save(it, storedId, snapshot()) }
+        val slot = composerSlot ?: return
+        threadOwner?.let { memory.save(it, slot, snapshot()) }
     }
     private fun snapshot(): LocalComposer {
         val current = LocalComposer.capture(draftField, attachments, draftCwd)
@@ -191,11 +194,21 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         return current.copy(text = listOf(unsent.text, current.text).filter(String::isNotEmpty).joinToString("\n"), files = unsent.files + current.files)
     }
     private fun restoreComposer() {
-        val snapshot = threadOwner?.let { memory.load(it, storedId) } ?: LocalComposer()
+        val slot = composerSlot ?: return
+        applyComposer(threadOwner?.let { memory.load(it, slot) } ?: LocalComposer())
+    }
+    private fun applyComposer(snapshot: LocalComposer) {
         draftField = snapshot.field()
         attachments.clear()
         attachments.addAll(snapshot.attachments())
         draftCwd = snapshot.cwd
+    }
+
+    private fun resolveBot(id: String) {
+        val stored = ComposerSlot.Stored(id)
+        val resolved = memory.resolveBot(checkNotNull(threadOwner), stored, snapshot())
+        composerSlot = stored
+        applyComposer(resolved)
     }
 
     /** Profile this chat lives in: a Bot Chat belongs to its bot's profile, everything else to the active one. */
@@ -224,10 +237,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         graph.listen(::onEvent)
         graph.scope.launch {
             // Include the view generation: a delayed write must never follow an identical ID into a new view.
-            snapshotFlow { if (isOpen) Triple(opened, storedId, snapshot()) else null }.collectLatest { change ->
+            snapshotFlow { composerSlot?.let { Triple(opened, it, snapshot()) } }.collectLatest { change ->
                 if (change == null) return@collectLatest
                 delay(300)
-                if (isOpen && change.first == opened && change.second == storedId) {
+                if (isOpen && change.first == opened && change.second == composerSlot) {
                     threadOwner?.let { memory.save(it, change.second, change.third) }
                 }
             }
@@ -250,7 +263,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         isOpen = true
         chatProfile = profile?.takeIf { it != graph.profile }
         graph.page = null // the chat is the home screen: whatever page was over it goes
-        storedId = stored
+        composerSlot = ComposerSlot.Stored(stored)
         this.title = title
         boundOwner = activeOwner()
         restoreComposer()
@@ -274,17 +287,23 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         graph.page = null
         chatProfile = profile.takeIf { it != graph.profile }
         boundOwner = activeOwner()
+        composerSlot = ComposerSlot.PendingBot
+        restoreComposer()
         title = label
         viewScope.launch {
-            val existing = runCatching {
+            client.connected.first { it } // if opened offline, look up the hidden chat on the first connection
+            val existing = try {
                 val r = rpc("session.list", buildJsonObject { put("profile", profile); put("title", BOT_CHAT_TITLE); put("limit", 200); put("include_hidden", true) })
-                val rows = (r.obj()?.get("sessions") as? JsonArray ?: r as? JsonArray).orEmpty().mapNotNull { it.obj() }
-                rows.firstOrNull { it.str("title") == BOT_CHAT_TITLE }?.let { it.str("id") ?: it.str("session_id") }
-            }.getOrNull()
-            if (!isActive) return@launch
+                val rows = requireNotNull(r.obj()?.get("sessions") as? JsonArray ?: r as? JsonArray) { "Missing session list" }
+                rows.map { requireNotNull(it.obj()) }.firstOrNull { it.str("title") == BOT_CHAT_TITLE }?.let {
+                    requireNotNull((it.str("id") ?: it.str("session_id"))?.takeIf(String::isNotBlank)) { "Missing bot session id" }
+                }
+            } catch (e: Exception) {
+                if (isActive && boundOwner == activeOwner()) addSystem(tr(R.string.chatstate_open_failed, e.message.toString()), error = true)
+                return@launch // A failed lookup isn't evidence that the bot has no chat.
+            }
             if (existing != null) {
-                storedId = existing
-                restoreComposer()
+                resolveBot(existing)
                 remember()
                 runCatching { loadHistory(existing, older = false) }
                 if (client.connected.value) resume(existing)
@@ -305,6 +324,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         boundOwner = activeOwner()
         graph.page = null
         title = tr(R.string.chatstate_new_chat)
+        composerSlot = ComposerSlot.Local
         restoreComposer()
         if (cwd != null) draftCwd = cwd
         remember()
@@ -330,9 +350,15 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         unsentCreate = null
         try {
             val r = rpc("session.create", params).obj()
-            runtimeId = requireNotNull(r?.str("session_id")) { "Missing runtime session id" }
-            storedId = r.str("stored_session_id")
-            if (storedId != null && pendingSend != null) threadOwner?.let { memory.save(it, null, LocalComposer()) }
+            val runtime = requireNotNull(r?.str("session_id")) { "Missing runtime session id" }
+            if (composerSlot == ComposerSlot.PendingBot) require(!r.str("stored_session_id").isNullOrBlank()) { "Missing bot session id" }
+            runtimeId = runtime
+            r.str("stored_session_id")?.let { id ->
+                if (composerSlot == ComposerSlot.PendingBot) resolveBot(id) else {
+                    if (composerSlot == ComposerSlot.Local && pendingSend != null) threadOwner?.let { memory.save(it, ComposerSlot.Local, LocalComposer()) }
+                    composerSlot = ComposerSlot.Stored(id)
+                }
+            }
             remember(); saveComposer()
             applyInfo(r["info"].obj())
             afterAttach()
@@ -367,7 +393,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         chatProfile = null
         isOpen = false
         unsentCreate = null
-        storedId = null
+        composerSlot = null
         runtimeId = null
         messages.clear()
         attachments.clear()
@@ -538,6 +564,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (workerChat) { addSystem(tr(R.string.chatstate_worker_no_messages, agentName)); return }
         if (!client.connected.value) return // Still editable; reconnect alone is not consent to send.
         if (!isOpen || boundOwner != activeOwner() || pendingSend != null || sending != null) return
+        if (runtimeId == null && composerSlot != ComposerSlot.Local && storedId == null) return // no send target yet
         if (attachments.isEmpty() && text.lowercase() in setOf("/new", "/reset")) { draft = ""; prepareLocalDraft(); return }
         val original = LocalComposer.capture(draftField, attachments, draftCwd)
         sending = original

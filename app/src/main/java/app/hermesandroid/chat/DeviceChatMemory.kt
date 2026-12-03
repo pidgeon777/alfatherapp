@@ -15,6 +15,19 @@ internal data class ChatOwner(val dashboard: String, val profile: String) {
     private fun digest(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 }
 
+/** An unresolved bot belongs to its profile, not to that profile's ordinary new chat. */
+internal sealed interface ComposerSlot {
+    data object Local : ComposerSlot
+    data object PendingBot : ComposerSlot
+    data class Stored(val id: String) : ComposerSlot
+}
+
+private fun ChatOwner.composerKey(slot: ComposerSlot) = when (slot) {
+    ComposerSlot.Local -> threadKey(null)
+    ComposerSlot.PendingBot -> "$key-bot"
+    is ComposerSlot.Stored -> threadKey(slot.id)
+}
+
 @Serializable internal data class ChatDestination(val id: String?, val title: String, val profile: String)
 @Serializable internal data class DraftFile(val uri: String, val name: String, val mime: String, val size: Long)
 @Serializable internal data class LocalComposer(
@@ -22,6 +35,14 @@ internal data class ChatOwner(val dashboard: String, val profile: String) {
 ) {
     fun field() = TextFieldValue(text, TextRange(start.coerceIn(0, text.length), end.coerceIn(0, text.length)))
     fun attachments() = files.map { Attachment(Uri.parse(it.uri), it.name, it.mime, it.size) }
+    /** Keep older unsent text/files first. The cursor belongs to the field the user just edited. */
+    fun followedBy(newer: LocalComposer): LocalComposer {
+        val prefix = if (text.isNotEmpty() && newer.text.isNotEmpty()) "$text\n" else text
+        return LocalComposer(prefix + newer.text,
+            if (newer.text.isEmpty()) start else prefix.length + newer.start,
+            if (newer.text.isEmpty()) end else prefix.length + newer.end,
+            files + newer.files, newer.cwd ?: cwd)
+    }
     companion object {
         fun capture(field: TextFieldValue, files: List<Attachment>, cwd: String?) = LocalComposer(
             field.text, field.selection.start, field.selection.end, files.map { DraftFile(it.uri.toString(), it.name, it.mime, it.size) }, cwd,
@@ -37,9 +58,19 @@ internal class DeviceChatMemory(context: Context) {
     fun remember(owner: ChatOwner, destination: ChatDestination) {
         prefs.edit().putString("last:${owner.key}", json.encodeToString(destination)).apply()
     }
-    fun load(owner: ChatOwner, id: String?) = prefs.getString(owner.threadKey(id), null)?.let { runCatching { json.decodeFromString<LocalComposer>(it) }.getOrNull() }
-    fun save(owner: ChatOwner, id: String?, value: LocalComposer) {
-        val key = owner.threadKey(id)
+    fun load(owner: ChatOwner, slot: ComposerSlot) = prefs.getString(owner.composerKey(slot), null)?.let { runCatching { json.decodeFromString<LocalComposer>(it) }.getOrNull() }
+    fun save(owner: ChatOwner, slot: ComposerSlot, value: LocalComposer) {
+        val key = owner.composerKey(slot)
         prefs.edit().apply { if (value == LocalComposer()) remove(key) else putString(key, json.encodeToString(value)) }.apply()
+    }
+
+    /** Publish the resolved composer and retire its pending slot in one preference transaction. */
+    fun resolveBot(owner: ChatOwner, stored: ComposerSlot.Stored, pending: LocalComposer): LocalComposer {
+        val resolved = load(owner, stored)?.followedBy(pending) ?: pending
+        val key = owner.composerKey(stored)
+        prefs.edit().remove(owner.composerKey(ComposerSlot.PendingBot)).apply {
+            if (resolved == LocalComposer()) remove(key) else putString(key, json.encodeToString(resolved))
+        }.apply()
+        return resolved
     }
 }
