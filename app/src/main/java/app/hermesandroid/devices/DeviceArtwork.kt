@@ -1,14 +1,18 @@
 package app.hermesandroid.devices
 
 import android.graphics.Bitmap
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -76,6 +80,23 @@ fun ProvideDeviceBackdrop(id: String, look: DeviceLook, chat: Boolean = false, c
     val active = if (id.isNotBlank() && look.usesBackdrop(chat)) Ambient(id, look, chat,
         if (contrast.isFinite()) contrast.coerceIn(.50f, .84f) else .70f) else null
     CompositionLocalProvider(LocalAmbient provides active, content = content)
+}
+
+/** Keep ordinary surfaces (including chat-only sheets) intact unless the whole device is themed. */
+@Composable
+internal fun DevicePanelBackdrop(modifier: Modifier) {
+    if (LocalAmbient.current?.look?.scope == WallpaperScope.DEVICE) DeviceCanvas(modifier)
+}
+
+@Composable
+internal fun DeviceEntryFade(id: String, look: DeviceLook) {
+    if (look.image.isEmpty() || app.hermesandroid.ui.theme.reducedMotion()) return
+    val app = LocalContext.current.applicationContext
+    val thumb = remember(id, look.image) { DeviceImages(app, id).cachedCard(look.image) } ?: return
+    val opacity = remember { Animatable(.38f) }
+    var done by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { opacity.animateTo(0f, tween(160)); done = true }
+    if (!done) Photo(thumb, look, Modifier.fillMaxSize().graphicsLayer { alpha = opacity.value })
 }
 
 /** The matte is behind the image; no opaque layer covers it. Missing files leave the normal app canvas. */

@@ -143,6 +143,8 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     /** Single consumer (AppGraph); unlimited so streamed deltas are never dropped. */
     val inbox = Channel<Any>(Channel.UNLIMITED)
     val connected = MutableStateFlow(false)
+    private val liveDashboard = MutableStateFlow<String?>(null)
+    val connectedDashboard: kotlinx.coroutines.flow.StateFlow<String?> get() = liveDashboard
     val lastError = MutableStateFlow<String?>(null)
     var declinesNotShown = false
         private set
@@ -307,6 +309,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     }
 
     private suspend fun openSocket() {
+        val dashboard = store.activeId
         val ticket = rest("POST", "/api/auth/ws-ticket").obj()?.str("ticket") ?: throw IOException(tr(R.string.hermesclient_no_ticket))
         val gate = CompletableDeferred<Unit>()
         ready = gate
@@ -319,6 +322,8 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
         withTimeoutOrNull(15_000) { gate.await() } ?: throw IOException(tr(R.string.hermesclient_no_answer_connecting))
         val caps = call("client.capabilities", buildJsonObject { put("server_requests", true) }, scoped = false).obj()
         declinesNotShown = caps?.bool("declines_not_shown") ?: false
+        if (ws !== socket || store.activeId != dashboard) return
+        liveDashboard.value = dashboard
         connected.value = true
         startPing(socket)
         // Not inside the connect job: its dozen REST/RPC calls take seconds, and a drop meanwhile (a network switch)
@@ -356,6 +361,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     private fun dropSocket(socket: WebSocket?) {
         if (socket == null || ws !== socket) return
         ws = null
+        liveDashboard.value = null
         connected.value = false
         pingJob?.cancel()
         ready?.completeExceptionally(IOException(tr(R.string.hermesclient_connection_closed)))

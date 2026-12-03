@@ -14,7 +14,11 @@ class RootRoute {
     var entry by androidx.compose.runtime.mutableIntStateOf(0)
         private set
 
+    var fromHome = false
+        private set
+
     fun enterChat(drawer: Boolean) {
+        fromHome = page == RootPage.Home
         entry++
         drawerRequested = drawer
         page = RootPage.Chat

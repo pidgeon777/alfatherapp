@@ -215,6 +215,7 @@ class ActionReceiver : BroadcastReceiver() {
                         val dash = intent.getStringExtra(EXTRA_DASHBOARD)
                         val here = dash == null || dash == graph.store.activeId || dash == dashboardUuid(graph.store.activeId)
                         if (!graph.signedIn || !here) return@runCatching tr(R.string.pushservice_open_to_reply)
+                        graph.connectForBackgroundAction()
                         withTimeout(20_000) { graph.client.connected.first { it } }
                         val profile = intent.getStringExtra(EXTRA_PROFILE)
                         graph.client.call("approval.respond", buildJsonObject {

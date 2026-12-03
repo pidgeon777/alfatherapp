@@ -93,6 +93,9 @@ internal class DeviceImages(context: Context, private val id: String) {
         if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it)) throw IOException("Could not save artwork")
     }
 
+    /** Entry motion may reuse a visible card's RAM thumbnail; never start IO to animate navigation. */
+    fun cachedCard(key: String): Bitmap? = if (DeviceLooks.validImage(key)) thumbs.get(file(key, true).path) else null
+
     suspend fun load(key: String, small: Boolean): Bitmap? {
         if (!DeviceLooks.validImage(key)) return null
         return withContext(Dispatchers.IO) {

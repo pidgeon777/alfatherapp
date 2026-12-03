@@ -92,6 +92,7 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
     val scope = MainScope()
     val notices = Notices(scope)
     fun notify(text: String, commit: (suspend () -> Unit)? = null, undo: (() -> Unit)? = null) = notices.notify(text, commit, undo)
+    val looks = app.hermesandroid.devices.DeviceLooks(context)
     val route = RootRoute()
     var homeLayout by mutableStateOf(store.homeLayout)
         private set
@@ -339,6 +340,7 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
         val active = id == activeDashboard
         if (active) leaveBinding()
         store.removeDashboard(id); reloadCatalog()
+        looks.remove(id)
         if (active) { activeDashboard = store.activeId; client.switchDashboard(); refreshBinding(); goHome() }
     }
 

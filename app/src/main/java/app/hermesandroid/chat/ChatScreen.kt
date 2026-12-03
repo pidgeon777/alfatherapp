@@ -205,7 +205,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     val opensTurn by remember(s) { derivedStateOf { s.messages.filterIndexed { i, _ -> i == 0 || s.messages[i - 1].role == Role.User }.mapTo(HashSet()) { it.key } } }
     CompositionLocalProvider(LocalGatewayFiles provides files, LocalAvatars provides graph.avatars) {
         Box(Modifier.fillMaxSize()) {
-            graph.modules.ChatBackdrop(graph, Modifier.fillMaxSize())
+            app.hermesandroid.ui.theme.Backdrop(Modifier.fillMaxSize())
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
                 ChatTopBar(s, s.chatProfile ?: graph.profile, connected, graph.client.lastError.collectAsStateWithLifecycle().value, graph.tasks.unread.isNotEmpty(), onMenu, onAgents = { sheet = Sheet.Agents }, onContext = { sheet = Sheet.Context }, onGateway = { sheet = Sheet.Gateway })
                 Divider(inset = 0.dp)

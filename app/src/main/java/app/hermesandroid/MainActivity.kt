@@ -219,9 +219,14 @@ private fun LockScreen(onUnlock: () -> Unit) {
  * RootView → LoginView or the home: the chat (Claude's structure), the sidebar on the left with the chats and every
  * other section, and those sections as pages over the chat.
  */
+@Composable
+internal fun Root(graph: AppGraph, onExit: () -> Unit) {
+    graph.modules.EditorHost(graph) { RootPages(graph, onExit) }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Root(graph: AppGraph, onExit: () -> Unit) {
+private fun RootPages(graph: AppGraph, onExit: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     androidx.compose.runtime.DisposableEffect(graph.route.page) {
         val visible = graph.route.page == RootPage.Chat
@@ -245,7 +250,16 @@ private fun Root(graph: AppGraph, onExit: () -> Unit) {
         }
         RootPage.Chat -> Unit
     }
-    androidx.compose.runtime.key(graph.route.entry) { ChatRoot(graph) }
+    androidx.compose.runtime.key(graph.route.entry) {
+        val id = graph.activeDashboard
+        val look = graph.looks.get(id)
+        app.hermesandroid.devices.ProvideDeviceBackdrop(id, look, chat = false) {
+            Box(Modifier.fillMaxSize()) {
+                ChatRoot(graph)
+                if (graph.route.fromHome) app.hermesandroid.devices.DeviceEntryFade(id, look)
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -286,6 +300,7 @@ private fun ChatRoot(graph: AppGraph) {
             ) {
                 CompositionLocalProvider(LocalHaze provides haze) {
                     Box(Modifier.fillMaxSize().frosted(sheet)) {
+                        app.hermesandroid.devices.DevicePanelBackdrop(Modifier.matchParentSize())
                         // A frame first: the picked chat or page composes while nothing moves, then the sidebar closes over it.
                         Sidebar(graph) { scope.launch { withFrameNanos {}; drawer.close() } }
                     }
@@ -297,7 +312,10 @@ private fun ChatRoot(graph: AppGraph) {
             // Covered, the chat stays composed (pages slide over it) but leaves the accessibility tree: TalkBack
             // otherwise reached its menu, "Nuevo chat" and "Más" under every page.
             Box(if (covered) Modifier.clearAndSetSemantics {} else Modifier) {
-                ChatScreen(graph, onMenu = { scope.launch { drawer.open() } }, onComposer = { composer = it })
+                val id = graph.activeDashboard
+                app.hermesandroid.devices.ProvideDeviceBackdrop(id, graph.looks.get(id), chat = true) {
+                    ChatScreen(graph, onMenu = { scope.launch { drawer.open() } }, onComposer = { composer = it })
+                }
             }
             // Keep the last page on screen while it slides away.
             var shown by remember { mutableStateOf(graph.page) }

@@ -32,6 +32,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hermesandroid.R
+import app.hermesandroid.graph
+import app.hermesandroid.devices.DevicePanelBackdrop
+import app.hermesandroid.devices.ProvideDeviceBackdrop
+import androidx.compose.ui.platform.LocalContext
 import app.hermesandroid.ui.components.Eyebrow
 import app.hermesandroid.ui.components.Wordmark
 import app.hermesandroid.ui.icons.AF
@@ -60,13 +64,17 @@ internal fun AssistCard(close: () -> Unit, scrim: Boolean = true, content: @Comp
         contentAlignment = Alignment.BottomCenter,
     ) {
         AnimatedVisibility(visibleState = shown, enter = slideInVertically(Motion.ease()) { it / 4 } + fadeIn(Motion.ease())) {
-            Column(
-                Modifier.navigationBarsPadding().padding(10.dp).widthIn(max = 560.dp).fillMaxWidth()
-                    .settingsCard(Radii.xl).border(Dp.Hairline, c.hairline, Radii.xl)
-                    .clickable(remember { MutableInteractionSource() }, null) {}.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-                content = content,
-            )
+            val graph = LocalContext.current.graph
+            val id = graph.activeDashboard
+            Box(Modifier.navigationBarsPadding().padding(10.dp).widthIn(max = 560.dp).fillMaxWidth()
+                .clip(Radii.xl).settingsCard(Radii.xl).border(Dp.Hairline, c.hairline, Radii.xl)
+                .clickable(remember { MutableInteractionSource() }, null) {}) {
+                // The system assistant owns a separate window. Theme its card, never its clear scrim.
+                if (graph.signedIn && !graph.locked) ProvideDeviceBackdrop(id, graph.looks.get(id), chat = false) {
+                    DevicePanelBackdrop(Modifier.matchParentSize())
+                }
+                Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp), content = content)
+            }
         }
     }
 }

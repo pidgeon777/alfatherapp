@@ -104,7 +104,7 @@ private fun SettingsSubPage(graph: AppGraph, p: SettingsPageId, bottomInset: Dp,
 private fun SettingsHome(graph: AppGraph, bottomInset: Dp, onBack: () -> Unit, open: (SettingsPageId) -> Unit) {
     val c = C.colors
     val connected by graph.client.connected.collectAsStateWithLifecycle()
-    val host = graph.store.baseUrl.substringAfter("://")
+    val host = app.hermesandroid.route.deviceAddress(graph.store.baseUrl)
     var sheet by remember { mutableStateOf<SettingsSheet?>(null) }
     var biometric by remember { mutableStateOf(graph.store.biometricLock) }
     var confirmSignOut by remember { mutableStateOf(false) }

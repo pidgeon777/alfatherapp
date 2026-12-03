@@ -7,4 +7,7 @@
     <string name="device_route_open">Apri un dispositivo in</string>
     <string name="device_route_list">Elenco chat</string>
     <string name="device_route_draft">Nuova chat</string>
+    <string name="connectionsheets_remove_title">Rimuovere questo dispositivo?</string>
+    <string name="connectionsheets_remove_text">L’indirizzo e le credenziali verranno rimossi da questo telefono. Il server non verrà modificato.</string>
+    <string name="connectionsheets_remove">Rimuovi</string>
 </resources>

@@ -107,6 +107,7 @@ fun AfSheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
     ) {
         // The notice over the sheet's foot: behind it, the scrim would hide it (the sheet is its own window).
         androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth()) {
+            app.hermesandroid.devices.DevicePanelBackdrop(Modifier.matchParentSize())
             androidx.compose.foundation.layout.Column(Modifier.fillMaxWidth()) { content() }
             notices?.let { n ->
                 app.hermesandroid.ui.components.NoticeBar(

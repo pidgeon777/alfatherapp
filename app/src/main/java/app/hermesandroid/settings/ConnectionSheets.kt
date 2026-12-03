@@ -77,19 +77,32 @@ fun SavedConnectionActions(graph: AppGraph, id: String) {
         SettingsButton(stringResource(R.string.connectionsheets_sign_out), AF.Logout) { confirm = false }
     }
     SettingsButton(stringResource(R.string.connectionsheets_remove), AF.Delete) { confirm = true }
-    confirm?.let { remove ->
-        val host = graph.dashboards.firstOrNull { it.id == id }?.url.orEmpty()
+    if (confirm == true) RemoveDashboardConfirmation(graph, id) { confirm = null }
+    if (confirm == false) {
+        val host = app.hermesandroid.route.deviceAddress(graph.dashboards.firstOrNull { it.id == id }?.url.orEmpty())
         AlertDialog(onDismissRequest = { confirm = null },
-            title = { Text(if (remove) stringResource(R.string.connectionsheets_remove_title) else stringResource(R.string.settingsscreen_sign_out_title, host)) },
-            text = { Text(stringResource(if (remove) R.string.connectionsheets_remove_text else R.string.settingsscreen_sign_out_text)) },
+            title = { Text(stringResource(R.string.settingsscreen_sign_out_title, host)) },
+            text = { Text(stringResource(R.string.settingsscreen_sign_out_text)) },
             confirmButton = { TextButton({
                 confirm = null
-                if (remove) graph.removeDashboard(id) else if (id == graph.activeDashboard) graph.signOut()
+                if (id == graph.activeDashboard) graph.signOut()
                 graph.goHome()
-            }) { Text(stringResource(if (remove) R.string.connectionsheets_remove else R.string.connectionsheets_sign_out), color = C.colors.red) } },
+            }) { Text(stringResource(R.string.connectionsheets_sign_out), color = C.colors.red) } },
             dismissButton = { TextButton({ confirm = null }) { Text(stringResource(R.string.connectionsheets_cancel)) } },
         )
     }
+}
+
+@Composable
+internal fun RemoveDashboardConfirmation(graph: AppGraph, id: String, dismiss: () -> Unit) {
+    AlertDialog(onDismissRequest = dismiss,
+        title = { Text(stringResource(R.string.connectionsheets_remove_title)) },
+        text = { Text(stringResource(R.string.connectionsheets_remove_text)) },
+        confirmButton = { TextButton({
+            dismiss(); graph.removeDashboard(id); graph.goHome()
+        }) { Text(stringResource(R.string.connectionsheets_remove), color = C.colors.red) } },
+        dismissButton = { TextButton(dismiss) { Text(stringResource(R.string.devices_appearance_cancel)) } },
+    )
 }
 
 /** Gateway diagnostics (GatewayDiagnosticsSheet) + Restart Gateway. */
