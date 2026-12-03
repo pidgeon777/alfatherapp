@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="devices_reach_unverified">Non verificato</string>
+    <string name="devices_reach_online">Online</string>
+    <string name="devices_reach_connected">Connesso</string>
+    <string name="devices_reach_protected">Protetto</string>
+    <string name="devices_reach_unreachable">Non raggiungibile da questa rete</string>
+</resources>
