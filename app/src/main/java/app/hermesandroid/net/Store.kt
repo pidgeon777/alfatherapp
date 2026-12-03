@@ -187,6 +187,9 @@ class Store(context: Context, private val encrypted: Boolean = true) {
     var chatScale: Float
         get() = settings.getFloat("chatScale", 1f)
         set(v) = settings.edit().putFloat("chatScale", v).apply()
+    var chatAutoScroll: Boolean
+        get() = settings.getBoolean("chatAutoScroll", true)
+        set(v) = settings.edit().putBoolean("chatAutoScroll", v).apply()
     var haptics: Boolean
         get() = settings.getBoolean("haptics", true)
         set(v) = settings.edit().putBoolean("haptics", v).apply()

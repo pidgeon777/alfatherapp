@@ -98,6 +98,9 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
         private set
     var homeDestination by mutableStateOf(store.homeDestination)
         private set
+    var chatAutoScroll by mutableStateOf(store.chatAutoScroll)
+        private set
+    fun changeChatAutoScroll(enabled: Boolean) { store.chatAutoScroll = enabled; chatAutoScroll = enabled }
     fun chooseLayout(layout: HomeLayout) { store.homeLayout = layout; homeLayout = layout }
     fun chooseDestination(destination: HomeDestination) { store.homeDestination = destination; homeDestination = destination }
     private var connectWork: kotlinx.coroutines.Job? = null

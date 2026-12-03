@@ -1,0 +1,6 @@
+<resources>
+    <string name="settingsscreen_title">Impostazioni</string>
+    <string name="configpages_text_size">Dimensione del testo della chat</string>
+    <string name="configpages_auto_scroll">Autoscroll</string>
+    <string name="configpages_auto_scroll_help">Segue i nuovi messaggi. Si ferma appena scorri verso l’alto e riprende quando torni in fondo.</string>
+</resources>

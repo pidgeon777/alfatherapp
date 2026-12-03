@@ -244,6 +244,8 @@
     <string name="configpages_busy_interrupt">Interrumpir</string>
     <string name="configpages_section_hermes">Hermes</string>
     <string name="configpages_text_size">Tamaño del texto del chat</string>
+    <string name="configpages_auto_scroll">Desplazamiento automático</string>
+    <string name="configpages_auto_scroll_help">Sigue los mensajes nuevos. Desplázate hacia arriba para pausarlo y vuelve al final para reanudarlo.</string>
     <string name="configpages_text_size_help">Solo el contenido de las conversaciones: mensajes, listas, tablas y código.</string>
     <string name="configpages_text_size_sample">%1$s responde así.</string>
     <string name="configpages_vibration">Vibración</string>

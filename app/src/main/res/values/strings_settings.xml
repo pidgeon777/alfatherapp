@@ -244,6 +244,8 @@
     <string name="configpages_busy_interrupt">Interrupt</string>
     <string name="configpages_section_hermes">Hermes</string>
     <string name="configpages_text_size">Chat text size</string>
+    <string name="configpages_auto_scroll">Autoscroll</string>
+    <string name="configpages_auto_scroll_help">Follow new messages. Scroll up to pause; return to the bottom to resume.</string>
     <string name="configpages_text_size_help">Only the conversation content: messages, lists, tables and code.</string>
     <string name="configpages_text_size_sample">%1$s replies like this.</string>
     <string name="configpages_vibration">Vibration</string>
