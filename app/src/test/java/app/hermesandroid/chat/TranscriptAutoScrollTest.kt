@@ -1,0 +1,271 @@
+package app.hermesandroid.chat
+
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.BroadcastFrameClock
+import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.semantics.*
+import app.hermesandroid.AppGraph
+import app.hermesandroid.HermesApp
+import app.hermesandroid.R
+import app.hermesandroid.net.Store
+import app.hermesandroid.ui.theme.AfTheme
+import kotlinx.coroutines.*
+import kotlinx.serialization.json.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.*
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.*
+import java.time.Duration
+
+/** The actual ChatScreen, measured by Android, including Markdown, the working row and both jump buttons. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [29], qualifiers = "en-rUS-w390dp-h844dp-mdpi", application = HermesApp::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@ConscryptMode(ConscryptMode.Mode.OFF)
+class TranscriptAutoScrollTest {
+    private lateinit var host: ActivityController<ComponentActivity>
+    private lateinit var graph: AppGraph
+    private val chat get() = graph.chat
+    private val clock = BroadcastFrameClock()
+    private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob() + clock)
+    private val recomposer = Recomposer(scope.coroutineContext)
+    private var frame = 0L
+    private val looper get() = Shadows.shadowOf(Looper.getMainLooper())
+    private val decor get() = host.get().window.decorView
+    private val enabled = androidx.compose.runtime.mutableStateOf(true)
+    private val bottomInset = androidx.compose.runtime.mutableIntStateOf(0)
+
+    private fun mount() {
+        host = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        graph = AppGraph(host.get().applicationContext, Store(host.get(), false).apply { activeId = "fixture" })
+        chat.openNew()
+        scope.launch { recomposer.runRecomposeAndApplyChanges() }
+        host.get().setContentView(ComposeView(host.get()).apply {
+            setParentCompositionContext(recomposer)
+            setContent { AfTheme {
+                Box(Modifier.fillMaxSize().padding(bottom = bottomInset.intValue.dp)) {
+                    ChatScreen(graph, onMenu = {}, autoScrollEnabled = enabled.value) {}
+                }
+            } }
+        })
+        settle()
+    }
+
+    private fun ask() {
+        // Only replace the transport. Create/submit the local question through the shipping state machine.
+        val frames = mutableListOf<JsonObject>()
+        val socket = object : okhttp3.WebSocket {
+            override fun request() = okhttp3.Request.Builder().url("http://localhost/").build()
+            override fun queueSize() = 0L
+            override fun send(text: String): Boolean { frames += Json.parseToJsonElement(text).jsonObject; return true }
+            override fun send(bytes: okio.ByteString) = false
+            override fun close(code: Int, reason: String?) = true
+            override fun cancel() {}
+        }
+        graph.client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.set(graph.client, socket)
+        graph.client.connected.value = true
+        chat.draft = "A local question"; chat.send(); looper.idle()
+        val id = frames.single { it["method"]?.jsonPrimitive?.content == "session.create" }.getValue("id")
+        receive("""{"id":$id,"result":{"session_id":"runtime","stored_session_id":"thread"}}""")
+        settle()
+        assertTrue("fixture must enter a real local turn", chat.running && chat.messages.any { it.role == Role.User })
+    }
+
+    private fun receive(frame: String) {
+        graph.client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
+            .invoke(graph.client, frame)
+    }
+    private fun event(type: String, payload: JsonObjectBuilder.() -> Unit = {}) {
+        receive(buildJsonObject {
+            put("method", "event"); putJsonObject("params") {
+                put("type", type); put("session_id", "runtime"); put("payload", buildJsonObject(payload))
+            }
+        }.toString()); settle()
+    }
+
+    private fun roots(v: View): Sequence<RootForTest> = sequence {
+        if (v is RootForTest) yield(v)
+        if (v is ViewGroup) for (i in 0 until v.childCount) yieldAll(roots(v.getChildAt(i)))
+    }
+    private fun walk(n: SemanticsNode): Sequence<SemanticsNode> = sequence {
+        yield(n); for (c in n.children) yieldAll(walk(c))
+    }
+    private fun nodes() = walk(roots(decor).first().semanticsOwner.rootSemanticsNode)
+    private fun listNode() = nodes().single { it.config.getOrNull(SemanticsActions.ScrollToIndex) != null }
+    private fun atEnd(): Boolean = listNode().config[SemanticsProperties.VerticalScrollAxisRange].let { it.value() == it.maxValue() }
+    private fun settle(frames: Int = 24) = repeat(frames) {
+        Snapshot.sendApplyNotifications(); looper.idleFor(Duration.ofMillis(16))
+        frame += 16_000_000L; clock.sendFrame(frame)
+        roots(decor).forEach { it.measureAndLayoutForTest() }
+    }
+    @After fun close() {
+        if (::host.isInitialized) host.pause().stop().destroy()
+        recomposer.cancel(); scope.cancel()
+        if (::graph.isInitialized) { graph.client.stop(); graph.scope.cancel() }
+    }
+
+    private fun textTop(value: String) = nodes().single { node ->
+        node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == value }
+    }.positionInRoot.y
+    private fun arrow(resource: Int) = nodes().filter { node ->
+        val name = host.get().getString(resource)
+        node.config.getOrNull(SemanticsActions.OnClick)?.label == name || name in node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+    }
+    private fun history() { repeat(24) { chat.messages += ChatMsg(it.toLong(), Role.User, "History $it") }; settle() }
+    private fun append(id: Int) { chat.messages += ChatMsg(id.toLong(), Role.User, "History $id"); settle() }
+
+    private fun clickArrow(resource: Int) {
+        assertTrue(arrow(resource).single().config[SemanticsActions.OnClick].action!!.invoke()); settle(50)
+    }
+    private fun scrollBy(px: Float) {
+        assertTrue(listNode().config[SemanticsActions.ScrollBy].action!!.invoke(0f, px)); settle(40)
+    }
+
+    @Test fun offAllowsBothArrowsButDoesNotFollowEvenAfterJumpingDown() {
+        mount(); history(); enabled.value = false; settle()
+        val lastTop = textTop("History 23")
+        append(24)
+        assertFalse("OFF must not follow the next row", atEnd())
+        assertEquals(lastTop, textTop("History 23"), 0f)
+        clickArrow(R.string.chatscreen_scroll_start)
+        val firstTop = textTop("History 0")
+        append(25); assertEquals(firstTop, textTop("History 0"), 0f)
+        clickArrow(R.string.chatscreen_scroll_end); assertTrue(atEnd())
+        append(26); assertFalse("manual down must not enable follow", atEnd())
+        val readingTop = textTop("History 25")
+        enabled.value = true; settle(); append(27)
+        assertEquals("enabling while reading must not jump", readingTop, textTop("History 25"), 0f)
+        clickArrow(R.string.chatscreen_scroll_end); append(28); assertTrue(atEnd())
+        clickArrow(R.string.chatscreen_scroll_start); append(29); assertEquals(firstTop, textTop("History 0"), 0f)
+    }
+
+    @Test fun semanticScrollCanDetachAndEnablingAlreadyAtEndAttaches() {
+        mount(); history(); scrollBy(-1f)
+        assertFalse("accessibility scroll one pixel must detach", atEnd())
+        val pos = textTop("History 23"); append(24); assertEquals(pos, textTop("History 23"), 0f)
+        scrollBy(300f); assertTrue(atEnd()); append(25); assertTrue(atEnd())
+        enabled.value = false; settle(); enabled.value = true; settle(); append(26); assertTrue(atEnd())
+    }
+
+    private fun touch(action: Int, down: Long, x: Float, y: Float, time: Long = android.os.SystemClock.uptimeMillis()) {
+        val event = android.view.MotionEvent.obtain(down, time, action, x, y, 0)
+        event.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+        try { decor.dispatchTouchEvent(event) } finally { event.recycle() }
+    }
+
+    @Test fun oneConsumedTouchPixelDetachesBeforeTheNextLayoutAndFingerCanReattach() {
+        mount(); history()
+        assertTrue(atEnd())
+        val top = textTop("History 23")
+        val center = listNode().boundsInWindow.center
+        val down = android.os.SystemClock.uptimeMillis()
+        val slop = android.view.ViewConfiguration.get(host.get()).scaledTouchSlop
+        touch(android.view.MotionEvent.ACTION_DOWN, down, center.x, center.y)
+        settle(1)
+        touch(android.view.MotionEvent.ACTION_MOVE, down, center.x, center.y + slop + 1)
+        settle(2)
+        assertEquals("exactly one consumed physical pixel, excluding touch slop", top + 1f, textTop("History 23"), 0f)
+        assertTrue("down arrow appears at one pixel", arrow(R.string.chatscreen_scroll_end).any())
+        append(24) // while the finger still owns the gesture
+        touch(android.view.MotionEvent.ACTION_UP, down, center.x, center.y + slop + 1); settle()
+        assertEquals("the reading position survives streaming and release", top + 1f, textTop("History 23"), 0f)
+        assertTrue(arrow(R.string.chatscreen_scroll_end).any())
+        val back = android.os.SystemClock.uptimeMillis()
+        touch(android.view.MotionEvent.ACTION_DOWN, back, center.x, center.y); settle(1)
+        touch(android.view.MotionEvent.ACTION_MOVE, back, center.x, center.y - 190f); settle(1)
+        touch(android.view.MotionEvent.ACTION_UP, back, center.x, center.y - 190f); settle()
+        assertTrue(atEnd()); append(25); assertTrue(atEnd())
+    }
+
+    @Test fun growingReplyToMyQuestionKeepsTheAbsoluteEndAcrossBatches() {
+        mount(); ask()
+        event("message.delta") { put("text", "First line") }
+        assertEquals(Role.Assistant, chat.messages.last().role)
+        val key = chat.messages.last().key
+        assertTrue(atEnd())
+        val batch = "\n\n" + (1..18).joinToString("\n\n") { "Paragraph $it in the streaming reply." }
+        repeat(3) { i ->
+            event("message.delta") { put("text", batch) }
+            assertEquals(key, chat.messages.last().key)
+            assertTrue("same reply, batch $i: its tail including the working row must be visible", atEnd())
+        }
+        event("message.complete")
+        assertFalse(chat.running); assertTrue("working row replaced by final actions", atEnd())
+        assertTrue("real deltas reached the same message", chat.messages.last().text.endsWith(batch.repeat(3)))
+        // Move a full viewport toward history: the question still lies above the viewport and
+        // the reply is still the only visible list item. No dependence on renderer node merging.
+        scrollBy(-listNode().size.height.toFloat()); assertFalse(atEnd())
+        assertFalse(nodes().any { node -> node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == "A local question" } && node.boundsInRoot.height > 0f })
+        clickArrow(R.string.chatscreen_scroll_end); assertTrue(atEnd())
+        // No trailing working row: the visible Markdown item itself is now taller than the viewport.
+        val last = chat.messages.lastIndex
+        repeat(3) {
+            chat.messages[last] = chat.messages[last].copy(text = chat.messages[last].text + batch); settle()
+            assertTrue("absolute bottom of the very last, oversized row", atEnd())
+        }
+    }
+
+    @Test fun toolExpansionAndViewportResizeRespectTheReadingAnchor() {
+        mount(); history()
+        val tool = ChatMsg(1000, Role.Tool, "Inspect fixture", toolName = "inspect", result = (1..35).joinToString("\n") { "output $it" })
+        chat.messages += tool; settle()
+        val button = nodes().single { node -> node.config.getOrNull(SemanticsActions.OnClick) != null &&
+            node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == tool.text } }
+        val before = button.positionInRoot.y
+        assertTrue(button.config[SemanticsActions.OnClick].action!!.invoke()); settle(40)
+        assertTrue(atEnd()); assertTrue("tool really expanded", textTop(tool.text) < before)
+        bottomInset.intValue = 120; settle(); assertTrue("smaller viewport while attached", atEnd())
+        clickArrow(R.string.chatscreen_scroll_start)
+        val anchor = textTop("History 0")
+        bottomInset.intValue = 20; settle(); assertEquals(anchor, textTop("History 0"), 0f)
+        chat.messages.addAll(0, List(5) { ChatMsg(-1L - it, Role.User, "Older $it") }); settle()
+        assertEquals("prepend preserves the same keyed visible row", anchor, textTop("History 0"), 0f)
+        chat.openNew(); history(); assertTrue("new chat does not inherit detached state", atEnd())
+    }
+
+    @Test fun disablingDuringAnAppendCancelsFollowBeforeLayout() {
+        mount(); history()
+        val before = textTop("History 23")
+        enabled.value = false; append(24)
+        assertFalse(atEnd()); assertEquals(before, textTop("History 23"), 0f)
+        chat.openNew(); history()
+        assertFalse("OFF does not do an initial history jump either", atEnd())
+        assertTrue(arrow(R.string.chatscreen_scroll_end).any())
+    }
+
+    @Test fun aFlingThatReachesTheEndAfterFingerUpReattaches() {
+        mount(); history(); scrollBy(-140f); assertFalse(atEnd())
+
+        val c = listNode().boundsInWindow.center
+        // Timestamp the input samples as Android does. Robolectric can advance virtual time
+        // during layout; those delays must not turn a fast swipe into a stationary release.
+        val down = android.os.SystemClock.uptimeMillis() - 64
+        touch(android.view.MotionEvent.ACTION_DOWN, down, c.x, c.y, down); settle(1)
+        for ((i, dy) in listOf(20f, 40f, 60f, 80f, 100f).withIndex()) {
+            touch(android.view.MotionEvent.ACTION_MOVE, down, c.x, c.y - dy, down + (i + 1) * 8); settle(1)
+        }
+        assertFalse("finger has not reached the end", atEnd())
+        touch(android.view.MotionEvent.ACTION_UP, down, c.x, c.y - 100f, down + 41); settle(60)
+        assertTrue("fling alone covers the remaining distance", atEnd()); append(24); assertTrue(atEnd())
+    }
+
+    @Test fun whenViewportGrowthExposesTheEndFollowingResumes() {
+        bottomInset.intValue = 160; mount(); history(); scrollBy(-60f); assertFalse(atEnd())
+        bottomInset.intValue = 0; settle(); assertTrue("expansion reached the absolute end", atEnd())
+        append(24); assertTrue("already back at the end after resize", atEnd())
+    }
+}

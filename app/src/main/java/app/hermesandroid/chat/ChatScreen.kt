@@ -6,7 +6,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.animation.Crossfade
 import app.hermesandroid.ui.theme.resumeKey
 import app.hermesandroid.ui.theme.row
-import app.hermesandroid.ui.theme.rows
+import app.hermesandroid.ui.theme.listItem
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.ui.graphics.graphicsLayer
@@ -61,7 +61,6 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -121,6 +120,9 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.ui.draw.drawBehind
@@ -140,7 +142,7 @@ val LocalAvatars = androidx.compose.runtime.staticCompositionLocalOf<Map<String,
 private enum class Sheet { Model, Context, Agents, Gateway }
 
 @Composable
-fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {}) {
+fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, autoScrollEnabled: Boolean = true, onComposer: (Dp) -> Unit = {}) {
     val s = graph.chat
     val c = C.colors
 
@@ -150,11 +152,23 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     val list = remember(s.opened) { LazyListState() }
     val scope = rememberCoroutineScope()
     var sheet by remember { mutableStateOf<Sheet?>(null) }
-    val last = s.messages.lastOrNull()
+
     val atBottom by remember(list) { derivedStateOf { !list.canScrollForward } }
     val showStart by remember(list) { derivedStateOf { showJumpToStart(list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset, s.hasOlder) } }
     var jumpingToStart by remember(list) { mutableStateOf(false) }
-    var readingHistory by remember(list) { mutableStateOf(false) }
+    // On a preference change, attach only if the reader is already at the exact end. OFF never
+    // positions the list, including on history load. A new chat gets its own list and latch.
+    var following by remember(list, autoScrollEnabled) { mutableStateOf(autoScrollEnabled && !list.canScrollForward) }
+    val readerScroll = remember(list, autoScrollEnabled) {
+        object : NestedScrollConnection {
+            // Observe what the list actually consumed, after touch slop and bounds clamping.
+            // This runs inside the gesture, before a streaming remeasure can reclaim the pixel.
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (consumed.y != 0f) following = autoScrollEnabled && !list.canScrollForward
+                return Offset.Zero
+            }
+        }
+    }
     LaunchedEffect(list, jumpingToStart) {
         if (jumpingToStart) try {
             s.goToHistoryStart { list.scrollToItem(0, 0) }
@@ -165,9 +179,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     LaunchedEffect(list) {
         list.interactionSource.interactions.collect { if (it is androidx.compose.foundation.interaction.DragInteraction.Start) jumpingToStart = false }
     }
-    LaunchedEffect(atBottom, list.lastScrolledForward) {
-        if (atBottom && list.lastScrolledForward && !jumpingToStart) readingHistory = false
-    }
+
     val files = remember(graph.profile) {
         object : GatewayFiles {
             override suspend fun dataUrl(path: String) = runCatching {
@@ -180,29 +192,25 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     }
     LaunchedEffect(graph.readAloud.error) { graph.readAloud.error?.let { graph.notify(it); graph.readAloud.error = null } }
     LaunchedEffect(s.showModelPicker) { if (s.showModelPicker) { sheet = Sheet.Model; s.showModelPicker = false } }
-    // Item count computed from state (layoutInfo lags a frame behind a fresh history load).
-    val lead = (if (s.hasOlder) 1 else 0) + (if (s.offline) 1 else 0) + (if (s.messages.isEmpty() && !s.running) 1 else 0)
-    val trail = (if (s.pendingSend != null) 1 else 0) + (if (s.takeoverOffered) 1 else 0) + (if (s.running || s.statusText != null) 1 else 0)
-    val total = lead + s.messages.size + trail
-    // A chat opens at its end (the last thing said) and follows the stream (and rows that grow once measured) unless the
-    // reader scrolled up. A question asked here only until it reaches the top: from there the answer grows below it and
-    // is read from its start, as in Claude's app.
-    val totalNow by rememberUpdatedState(total)
-    val askAt by rememberUpdatedState(if (!s.asked) -1 else s.messages.indexOfLast { it.role == Role.User }.let { if (it < 0) -1 else lead + it })
-    // Keyed on the list: each chat's own state (a Unit key kept watching the first chat's, so later chats never moved).
-    LaunchedEffect(list, readingHistory) {
-        if (readingHistory) return@LaunchedEffect
-        snapshotFlow { list.canScrollForward to totalNow }.collect { (more, t) ->
-            val ask = askAt
-            if (!more || t == 0 || list.lastScrolledBackward || (ask >= 0 && list.firstVisibleItemIndex >= ask)) return@collect
-            if (ask >= 0) list.animateScrollToItem(ask) else list.scrollToItem(t - 1, Int.MAX_VALUE / 2)
+    LaunchedEffect(list, autoScrollEnabled) {
+        if (!autoScrollEnabled) return@LaunchedEffect
+        // The measured list, not the token stream, knows about Markdown reflow, tools, padding
+        // and the IME. No animation to cancel on the next token; no work while idle or detached.
+        snapshotFlow {
+            val atEnd = !list.canScrollForward
+            val layoutToFollow = if (!atEnd && following && !list.isScrollInProgress && !jumpingToStart) list.layoutInfo else null
+            (atEnd && !jumpingToStart) to layoutToFollow
+        }.collect { (atEnd, layout) ->
+            if (atEnd) following = true
+            else if (layout != null && following && !jumpingToStart && !list.isScrollInProgress) {
+                val end = layout.totalItemsCount - 1
+                if (end >= 0) list.scrollToItem(end, Int.MAX_VALUE / 2)
+            }
         }
     }
     val view = LocalView.current
     LaunchedEffect(s) { snapshotFlow { s.answered }.drop(1).collect { Haptic.Success.perform(view) } }
-    // Read once here, not per row: the message list changes on every token, these only twice a turn.
-    val streamingKey by remember(s) { derivedStateOf { if (s.running) s.messages.lastOrNull()?.key else null } }
-    val opensTurn by remember(s) { derivedStateOf { s.messages.filterIndexed { i, _ -> i == 0 || s.messages[i - 1].role == Role.User }.mapTo(HashSet()) { it.key } } }
+
     CompositionLocalProvider(LocalGatewayFiles provides files, LocalAvatars provides graph.avatars) {
         Box(Modifier.fillMaxSize()) {
             app.hermesandroid.ui.theme.Backdrop(Modifier.fillMaxSize())
@@ -211,7 +219,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                 Divider(inset = 0.dp)
                 Box(Modifier.weight(1f)) {
                     LazyColumn(
-                        Modifier.fillMaxSize(),
+                        Modifier.fillMaxSize().nestedScroll(readerScroll),
                         state = list,
                         contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 18.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -225,7 +233,13 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                         if (s.offline) row("offline") { StatusLine(stringResource(R.string.chatscreen_offline), c.secondary, AF.Sync) }
                         if (s.messages.isEmpty() && !s.running) row("empty") { EmptyChat(s.agentName) { s.draft = it } }
                         // The agent's name heads a turn once; tool steps split a turn into several replies.
-                        rows(s.messages, key = { it.key }) { m -> MessageItem(s, m, s.chatProfile ?: graph.profile, opensTurn = m.key in opensTurn, streaming = m.key == streamingKey) }
+                        itemsIndexed(s.messages, key = { _, m -> m.key }) { index, m ->
+                            Box(listItem()) {
+                                MessageItem(s, m, s.chatProfile ?: graph.profile,
+                                    opensTurn = index == 0 || s.messages[index - 1].role == Role.User,
+                                    streaming = s.running && index == s.messages.lastIndex)
+                            }
+                        }
                         s.pendingSend?.let { text -> row("pending", glide = false) { PendingBubble(text) { s.cancelPendingSend() } } }
                         if (s.takeoverOffered) row("takeover") {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) { SettingsButton(stringResource(R.string.chatscreen_take_over), prominent = true) { s.takeOver() } }
@@ -236,14 +250,20 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                     if (showStart || jumpingToStart) {
                         TranscriptJumpButton(Modifier.align(Alignment.TopEnd).padding(end = 18.dp, top = 14.dp),
                             AF.ArrowUpward, stringResource(R.string.chatscreen_scroll_start), jumpingToStart) {
-                            readingHistory = true; jumpingToStart = true
+                            following = false; jumpingToStart = true
                         }
                     }
                     Appear(!atBottom, Modifier.align(Alignment.BottomEnd), resize = false) {
                         TranscriptJumpButton(Modifier.padding(end = 18.dp, bottom = 14.dp), AF.ArrowDownward,
                             stringResource(R.string.chatscreen_scroll_end)) {
-                            jumpingToStart = false; readingHistory = false
-                            scope.launch { val end = list.layoutInfo.totalItemsCount - 1; if (end >= 0) list.animateScrollToItem(end, Int.MAX_VALUE / 2) }
+                            jumpingToStart = false
+                            scope.launch {
+                                val end = list.layoutInfo.totalItemsCount - 1
+                                if (end >= 0) {
+                                    list.scrollToItem(end, Int.MAX_VALUE / 2)
+                                    following = autoScrollEnabled && !list.canScrollForward
+                                }
+                            }
                         }
                     }
                 }
