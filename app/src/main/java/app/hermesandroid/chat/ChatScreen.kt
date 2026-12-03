@@ -153,6 +153,22 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     var sheet by remember { mutableStateOf<Sheet?>(null) }
     val last = s.messages.lastOrNull()
     val atBottom by remember(list) { derivedStateOf { !list.canScrollForward } }
+    val showStart by remember(list) { derivedStateOf { showJumpToStart(list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset, s.hasOlder) } }
+    var jumpingToStart by remember(list) { mutableStateOf(false) }
+    var readingHistory by remember(list) { mutableStateOf(false) }
+    LaunchedEffect(list, jumpingToStart) {
+        if (jumpingToStart) try {
+            s.goToHistoryStart { list.scrollToItem(0, 0) }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) { graph.notify(tr(R.string.chatscreen_start_unavailable)) }
+        finally { jumpingToStart = false }
+    }
+    LaunchedEffect(list) {
+        list.interactionSource.interactions.collect { if (it is androidx.compose.foundation.interaction.DragInteraction.Start) jumpingToStart = false }
+    }
+    LaunchedEffect(atBottom, list.lastScrolledForward) {
+        if (atBottom && list.lastScrolledForward && !jumpingToStart) readingHistory = false
+    }
     val files = remember(graph.profile) {
         object : GatewayFiles {
             override suspend fun dataUrl(path: String) = runCatching {
@@ -175,7 +191,8 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     val totalNow by rememberUpdatedState(total)
     val askAt by rememberUpdatedState(if (!s.asked) -1 else s.messages.indexOfLast { it.role == Role.User }.let { if (it < 0) -1 else lead + it })
     // Keyed on the list: each chat's own state (a Unit key kept watching the first chat's, so later chats never moved).
-    LaunchedEffect(list) {
+    LaunchedEffect(list, readingHistory) {
+        if (readingHistory) return@LaunchedEffect
         snapshotFlow { list.canScrollForward to totalNow }.collect { (more, t) ->
             val ask = askAt
             if (!more || t == 0 || list.lastScrolledBackward || (ask >= 0 && list.firstVisibleItemIndex >= ask)) return@collect
@@ -217,13 +234,18 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                         if (s.running) row("working", glide = false) { WorkingLine(s.chatProfile ?: graph.profile, s.turnStartedAt, s.messages.lastOrNull(), s.statusText, graph.profiles) }
                         else s.statusText?.let { row("status", glide = false) { StatusLine(it, c.secondary, AF.Sync) } }
                     }
+                    if (showStart || jumpingToStart) {
+                        TranscriptJumpButton(Modifier.align(Alignment.TopEnd).padding(end = 18.dp, top = 14.dp),
+                            AF.ArrowUpward, stringResource(R.string.chatscreen_scroll_start), jumpingToStart) {
+                            readingHistory = true; jumpingToStart = true
+                        }
+                    }
                     Appear(!atBottom, Modifier.align(Alignment.BottomEnd), resize = false) {
-                        Box(
-                            Modifier.padding(end = 18.dp, bottom = 14.dp)
-                                .size(42.dp).glass(CircleShape)
-                                .pressable(label = stringResource(R.string.chatscreen_scroll_end)) { scope.launch { list.animateScrollToItem(list.layoutInfo.totalItemsCount - 1, Int.MAX_VALUE / 2) } },
-                            contentAlignment = Alignment.Center,
-                        ) { Icon(AF.ArrowDownward, null, tint = c.text, modifier = Modifier.size(17.dp)) }
+                        TranscriptJumpButton(Modifier.padding(end = 18.dp, bottom = 14.dp), AF.ArrowDownward,
+                            stringResource(R.string.chatscreen_scroll_end)) {
+                            jumpingToStart = false; readingHistory = false
+                            scope.launch { val end = list.layoutInfo.totalItemsCount - 1; if (end >= 0) list.animateScrollToItem(end, Int.MAX_VALUE / 2) }
+                        }
                     }
                 }
                 val density = LocalDensity.current
@@ -241,6 +263,14 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
             Sheet.Gateway -> app.hermesandroid.settings.GatewaySheet(graph) { sheet = null }
             null -> {}
         }
+    }
+}
+
+@Composable
+private fun TranscriptJumpButton(modifier: Modifier, icon: ImageVector, label: String, busy: Boolean = false, onClick: () -> Unit) {
+    Box(modifier.size(42.dp).glass(CircleShape).pressable(enabled = !busy, label = label, onClick = onClick), contentAlignment = Alignment.Center) {
+        if (busy) CircularProgressIndicator(Modifier.size(17.dp), color = C.colors.text, strokeWidth = 2.dp)
+        else Icon(icon, null, tint = C.colors.text, modifier = Modifier.size(17.dp))
     }
 }
 

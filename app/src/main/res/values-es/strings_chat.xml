@@ -5,6 +5,8 @@
     <string name="chatscreen_offline">Copia guardada · actualizando…</string>
     <string name="chatscreen_take_over">Tomar este chat</string>
     <string name="chatscreen_scroll_end">Ir al final</string>
+    <string name="chatscreen_scroll_start">Ir al principio</string>
+    <string name="chatscreen_start_unavailable">No se pudieron cargar los mensajes anteriores. Toca la flecha hacia arriba para volver a intentarlo.</string>
     <string name="chatscreen_menu">Menú</string>
     <string name="chatscreen_menu_unread">Menú, hay resultados sin leer</string>
     <string name="chatscreen_reconnecting">Reconectando…</string>

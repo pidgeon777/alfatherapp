@@ -5,6 +5,8 @@
     <string name="chatscreen_offline">Saved copy · updating…</string>
     <string name="chatscreen_take_over">Take over this chat</string>
     <string name="chatscreen_scroll_end">Go to the end</string>
+    <string name="chatscreen_scroll_start">Go to the beginning</string>
+    <string name="chatscreen_start_unavailable">Earlier messages could not be loaded. Tap the up arrow to try again.</string>
     <string name="chatscreen_menu">Menu</string>
     <string name="chatscreen_menu_unread">Menu, unread results</string>
     <string name="chatscreen_reconnecting">Reconnecting…</string>

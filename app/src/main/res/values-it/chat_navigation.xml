@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chatscreen_scroll_start">Vai all’inizio</string>
+    <string name="chatscreen_scroll_end">Vai alla fine</string>
+    <string name="chatscreen_start_unavailable">Non è stato possibile caricare i messaggi precedenti. Tocca la freccia verso l’alto per riprovare.</string>
+</resources>

@@ -23,6 +23,8 @@ import app.hermesandroid.net.str
 import java.io.File
 import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -133,6 +135,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     var loadingOlder by mutableStateOf(false)
         private set
     private var historyOffset = 0
+    private var historyLock = Mutex()
 
     // Composer
     var draftField by mutableStateOf(androidx.compose.ui.text.input.TextFieldValue())
@@ -284,6 +287,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         pendingSend = null
         takeoverOffered = false
         hasOlder = false
+        loadingOlder = false
+        historyLock = Mutex()
         historyOffset = 0
         offline = false
         workerChat = false
@@ -353,18 +358,33 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     }
 
     private suspend fun loadHistory(stored: String, older: Boolean) {
+        val generation = opened
+        historyLock.withLock {
+            if (opened == generation && storedId == stored && (!older || hasOlder)) readHistoryPage(stored, older, generation)
+        }
+    }
+
+    suspend fun goToHistoryStart(scrollToStart: suspend () -> Unit) {
+        val generation = opened
+        val stored = storedId
+        jumpToHistoryStart({ opened == generation && storedId == stored }, { stored != null && hasOlder },
+            { loadHistory(checkNotNull(stored), older = true) }, scrollToStart)
+    }
+
+    private suspend fun readHistoryPage(stored: String, older: Boolean, generation: Int) {
         loadingOlder = older
         try {
             val id = URLEncoder.encode(stored, "UTF-8")
             val offset = if (older) historyOffset else 0
             val r = client.rest("GET", scoped("/api/sessions/$id/messages?limit=$PAGE&offset=$offset&order=latest&include_compacted=true&inline_images=false")).obj()
             val rows = (r?.get("messages") as? JsonArray).orEmpty().mapNotNull { it.obj() }
-            if (storedId != stored) return
+            if (storedId != stored || opened != generation) return
             historyOffset = offset + rows.size
             hasOlder = rows.size >= PAGE
             val page = parseHistory(rows.sortedBy { it.num("id") ?: it.num("timestamp") ?: 0.0 })
             if (older) {
                 messages.addAll(0, page)
+                if (current >= 0) current += page.size // an earlier page shifts the active streaming row
             } else {
                 // The first server answer replaces the cached copy.
                 val live = messages.filter { it.rowId == null && !offline }
@@ -373,10 +393,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 messages.addAll(kept)
                 messages.addAll(live)
                 offline = false
+                current = -1
             }
-            current = -1
         } finally {
-            loadingOlder = false
+            if (opened == generation) loadingOlder = false
         }
     }
 
