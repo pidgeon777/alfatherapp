@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_home_brand">AllFather</string>
+    <string name="device_home_add">Add server</string>
+    <string name="device_home_settings">Settings</string>
+    <string name="device_home_refresh">Refresh status</string>
+    <string name="device_home_empty">No servers yet</string>
+    <string name="device_home_empty_hint">Use the + button above to add your first server.</string>
+    <string name="device_home_access">Server access</string>
+    <string name="device_home_porto">Pick up here</string>
+    <string name="device_home_mosaic">Your servers</string>
+    <string name="device_home_index">Index</string>
+    <string name="device_home_enter">Open server</string>
+    <string name="device_home_edit">Edit %1$s</string>
+    <string name="device_home_featured">Featured server</string>
+</resources>
