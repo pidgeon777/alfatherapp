@@ -27,6 +27,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -109,7 +111,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         private set
     var title by mutableStateOf("")
         private set
-    var storedId: String? = null
+    var storedId by mutableStateOf<String?>(null)
         private set
     var runtimeId by mutableStateOf<String?>(null)
         private set
@@ -169,7 +171,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private val cacheIO = Dispatchers.IO.limitedParallelism(1)
     private var creating = false
     private var resuming = false
-    private var sending: LocalComposer? = null
+    private var sending by mutableStateOf<LocalComposer?>(null)
     private val memory = DeviceChatMemory(context)
     private fun activeOwner() = ChatOwner(graph.store.activeId, graph.profile)
     private var boundOwner: ChatOwner? = null // fixed before opening; never derived from newly switched graph on close
@@ -220,6 +222,16 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     init {
         graph.listen(::onEvent)
+        graph.scope.launch {
+            // Include the view generation: a delayed write must never follow an identical ID into a new view.
+            snapshotFlow { if (isOpen) Triple(opened, storedId, snapshot()) else null }.collectLatest { change ->
+                if (change == null) return@collectLatest
+                delay(300)
+                if (isOpen && change.first == opened && change.second == storedId) {
+                    threadOwner?.let { memory.save(it, change.second, change.third) }
+                }
+            }
+        }
         graph.scope.launch {
             snapshotFlow { graph.connectedEpoch }.collect { epoch ->
                 if (epoch == 0 || !isOpen) return@collect

@@ -67,6 +67,71 @@ class DeviceChatTest {
         assertEquals(2, calls("prompt.submit").size)
     }
 
+    @Test fun coldRestoreDoesNotRequireClosingTheComposer() {
+        chat.prepareLocalDraft(); looper.idle()
+        val input = TextFieldValue("already typed", TextRange(8, 3))
+        chat.draftField = input
+        val attachment = Attachment(android.net.Uri.parse("content://files/draft"), "draft", "text/plain", 5)
+        chat.attachments += attachment
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+        looper.idleFor(java.time.Duration.ofSeconds(2))
+        val fresh = ChatState(graph, app)
+        fresh.restoreDeviceChat()
+        assertEquals(input, fresh.draftField)
+        assertEquals(listOf(attachment), fresh.attachments.toList()); assertNull(fresh.runtimeId)
+    }
+
+    @Test fun attachmentOnlyFirstSendStagesFileBeforePrompt() {
+        connectFixture(); chat.prepareLocalDraft()
+        val file = java.io.File(app.cacheDir, "document.txt").apply { writeText("file content") }
+        chat.attachments += Attachment(android.net.Uri.fromFile(file), file.name, "text/plain", file.length())
+        chat.send(); chat.send(); looper.idle()
+        assertEquals(1, calls("session.create").size)
+        reply("session.create", """{"session_id":"runtime","stored_session_id":"saved"}""")
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        while (calls("file.attach").isEmpty() && System.nanoTime() < deadline) { Thread.sleep(10); looper.idle() }
+        assertEquals(1, calls("file.attach").size); assertEquals(0, calls("prompt.submit").size)
+        reply("file.attach", """{"ref_text":"@file:sample"}""")
+        val params = calls("prompt.submit").single()["params"] as kotlinx.serialization.json.JsonObject
+        assertEquals("\"@file:sample\"", params["text"].toString())
+    }
+
+    @Test fun offlineReconnectWithoutExplicitRetryNeverCreates() {
+        chat.prepareLocalDraft(); chat.draft = "keep me"; chat.send(); looper.idle()
+        connectFixture()
+        graph.javaClass.getDeclaredMethod("setConnectedEpoch", Int::class.javaPrimitiveType).apply { isAccessible = true }.invoke(graph, 1)
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+        assertEquals(0, calls("session.create").size); assertEquals("keep me", chat.draft)
+    }
+
+    @Test fun delayedProjectListCannotRepopulateAfterRoundTrip() {
+        connectFixture(); val list = graph.chats
+        list.loadProjects(); looper.idle(); assertEquals(1, calls("projects.tree").size)
+        graph.store.activeId = "B"; list.clear(); graph.store.activeId = "A"; list.clear()
+        reply("projects.tree", """{"projects":[{"id":"stale","name":"stale project"}]}""")
+        assertTrue(list.projects.isEmpty()); assertFalse(list.projectsLoaded); assertNull(list.projectsError)
+    }
+
+    @Test fun transcriptFilesCannotCollideAcrossDevicesProfilesOrLegacyHash() {
+        fun cacheFor(dashboard: String, profile: String, id: String): java.io.File {
+            graph.store.activeId = dashboard
+            chat.open(id, id, profile)
+            val file = chat.javaClass.getDeclaredMethod("cacheFile", String::class.java).apply { isAccessible = true }.invoke(chat, id) as java.io.File
+            chat.messages += ChatMsg(key = 1, role = Role.User, text = "$dashboard/$profile/$id")
+            chat.leaveDevice()
+            return file
+        }
+        val a = cacheFor("A", "default", "FB")
+        val b = cacheFor("B", "default", "FB")
+        val helper = cacheFor("A", "helper", "FB")
+        val collision = cacheFor("A", "default", "Ea") // FB.hashCode() == Ea.hashCode()
+        assertEquals(4, setOf(a, b, helper, collision).size)
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        while ((!collision.exists() || collision.length() == 0L) && System.nanoTime() < deadline) Thread.sleep(10)
+        assertTrue(a.readText().contains("A/default/FB")); assertTrue(b.readText().contains("B/default/FB"))
+        assertTrue(helper.readText().contains("A/helper/FB")); assertTrue(collision.readText().contains("A/default/Ea"))
+    }
+
     @Test fun delayedCreateNeverSubmitsNewerTyping() {
         connectFixture(); chat.openNew(); chat.draft = "original"; chat.send(); looper.idle()
         chat.draft = "next message"
