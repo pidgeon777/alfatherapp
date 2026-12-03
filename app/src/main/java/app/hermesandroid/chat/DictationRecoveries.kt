@@ -34,6 +34,7 @@ internal fun DictationRecoveries(delivery: DictationDelivery) {
                         RecoveryReason.CheckChat -> R.string.dictation_review_check
                         RecoveryReason.UnknownOutcome -> R.string.dictation_review_unknown
                         RecoveryReason.LocalDraft -> R.string.dictation_review_local
+                        RecoveryReason.UnconfirmedSpeech -> R.string.dictation_review_unconfirmed
                     }), style = CType.footnote, color = C.colors.secondary)
                     Text(item.result.text, style = CType.subheadline, color = C.colors.text)
                     item.result.files.forEach { Text(it.name, style = CType.footnote, color = C.colors.secondary) }

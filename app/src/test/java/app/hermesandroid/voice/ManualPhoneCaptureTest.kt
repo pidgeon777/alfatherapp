@@ -29,17 +29,29 @@ class ManualPhoneCaptureTest {
     private val speech get() = shadowOf(ShadowSpeechRecognizer.getLatestSpeechRecognizer())
     private fun words(text: String) = Bundle().apply { putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(text)) }
 
-    @Test fun silenceRestartsUntilStopAndLateResultCannotReleaseNextOwner() {
+    private fun installRecognizer() {
         shadowOf(app.packageManager).addResolveInfoForIntent(Intent(RecognitionService.SERVICE_INTERFACE), ResolveInfo().apply {
             serviceInfo = ServiceInfo().apply { packageName = "test.speech"; name = "test.speech.Recognizer" }
         })
+    }
+
+    @Test fun oneShotAssistantStillAcceptsItsPartialOnNoMatchWithoutRestart() {
+        installRecognizer(); val final = mutableListOf<String>()
+        d.listenOnce({}, { final.add(it) }); main.idle(); val assistant = speech
+        assistant.triggerOnPartialResults(words("assistant")); assistant.triggerOnError(SpeechRecognizer.ERROR_NO_MATCH)
+        main.idleFor(Duration.ofSeconds(1)); assistant.triggerOnResults(words("duplicate"))
+        assertEquals(listOf("assistant"), final); assertFalse(d.micReserved); assertSame(assistant, speech)
+    }
+
+    @Test fun silenceRestartsUntilStopAndLateResultCannotReleaseNextOwner() {
+        installRecognizer()
         val final = mutableListOf<String>()
         val partial = mutableListOf<String>()
         fun begin(id: String) = d.startComposer(id, { partial.add(it) }, { final.add("$id:$it") }, { throw AssertionError(it) })
         assertTrue(begin("A")); assertFalse(begin("B"))
         main.idle(); speech.triggerOnPartialResults(words("one")); speech.triggerOnResults(words("one two"))
         main.idleFor(Duration.ofSeconds(1))
-        speech.triggerOnPartialResults(words("unconfirmed"))
+        // A genuinely silent segment (no words) does not invalidate confirmed speech.
         speech.triggerOnError(SpeechRecognizer.ERROR_NO_MATCH)
         main.idleFor(Duration.ofMinutes(3))
         assertTrue(final.isEmpty()); assertEquals("A", d.composerRecordingId)

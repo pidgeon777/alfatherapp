@@ -1,4 +1,5 @@
 <resources>
+    <string name="dictation_review_unconfirmed">Not sent. Some words were not confirmed. Review the text before sending.</string>
     <string name="dictation_review_saved">Saved dictations</string>
     <string name="dictation_review_conflict">The draft was edited. Both versions were kept.</string>
     <string name="dictation_review_unknown">Delivery is unconfirmed. Check the original chat before sending again.</string>

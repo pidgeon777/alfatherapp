@@ -16,7 +16,7 @@ import kotlinx.serialization.json.*
     val account: DictationAccount?, val epoch: Int?, val council: Boolean, val busy: BusyAction,
     val phoneControl: Boolean, val worker: Boolean,
 )
-internal enum class RecoveryReason { Conflict, CheckChat, UnknownOutcome, LocalDraft }
+internal enum class RecoveryReason { Conflict, CheckChat, UnknownOutcome, LocalDraft, UnconfirmedSpeech }
 @kotlinx.serialization.Serializable internal data class DictationRecovery(val jobId: String, val origin: DictationOrigin, val result: LocalComposer, val reason: RecoveryReason)
 
 /** Graph.chat owns this object, NOT the recording composable or its view scope. Call on main.
@@ -28,6 +28,7 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
     private class Job(val origin: DictationOrigin) {
         var send: Boolean? = null
         var expected = origin.draft
+        var preview: LocalComposer? = null // also retained when a concurrent edit rejects the preview
         var address = origin.address
         var conflicted = false
         var issued = false
@@ -62,22 +63,28 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
     }
     fun partial(jobId: String, text: String) {
         val job = jobs[jobId] ?: return
-        if (text.isNotBlank()) replace(job, text)
+        if (text.isBlank()) return
+        val next = result(job, text)
+        job.preview = next
+        if (job.send == null) replace(job, next) // after Stop, late hypotheses are review-only
     }
     /** Engine failure/empty final never sends. Undo only our own untouched provisional range. */
-    fun fail(jobId: String) = finish(jobId, "")
-    fun finish(jobId: String, text: String) {
+    fun fail(jobId: String) {
         val job = jobs.remove(jobId) ?: return
-        if (text.isBlank()) {
-            if (chat.sameDictationAccount(job.origin)) chat.replaceDictation(job.address, job.expected, job.origin.draft)
-            return
-        }
-        val next = replace(job, text)
-        fun keep(reason: RecoveryReason) {
-            val item = DictationRecovery(jobId, job.origin.copy(address = job.address), next, reason)
-            memory.keep(item); saved += item
-            chat.notifyDictationRecovery()
-        }
+        if (!job.conflicted && chat.sameDictationAccount(job.origin)) chat.replaceDictation(job.address, job.expected, job.origin.draft)
+        job.preview?.let { keep(jobId, job, it, RecoveryReason.UnconfirmedSpeech) }
+    }
+    private fun keep(jobId: String, job: Job, result: LocalComposer, reason: RecoveryReason) {
+        val item = DictationRecovery(jobId, job.origin.copy(address = job.address), result, reason)
+        memory.keep(item); saved += item
+        chat.notifyDictationRecovery()
+    }
+    fun finish(jobId: String, text: String) {
+        if (text.isBlank()) return fail(jobId)
+        val job = jobs.remove(jobId) ?: return
+        val next = result(job, text)
+        replace(job, next)
+        fun keep(reason: RecoveryReason) = keep(jobId, job, next, reason)
         if (job.conflicted) { keep(RecoveryReason.Conflict); return }
         if (job.send != true) {
             if (!chat.showing(job.address) && job.address.slot !is ComposerSlot.Stored) keep(RecoveryReason.LocalDraft)
@@ -96,13 +103,14 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
             } finally { transmitting.remove(job.address); deliveries.remove(jobId) }
         }
     }
-    private fun replace(job: Job, text: String): LocalComposer {
+    private fun result(job: Job, text: String): LocalComposer {
         val origin = job.origin.draft
         val field = checkNotNull(DictatedRange(origin.field()).applyTo(origin.field(), text))
-        val next = origin.copy(text = field.text, start = field.selection.start, end = field.selection.end)
+        return origin.copy(text = field.text, start = field.selection.start, end = field.selection.end)
+    }
+    private fun replace(job: Job, next: LocalComposer) {
         if (!job.conflicted && chat.sameDictationAccount(job.origin) && chat.replaceDictation(job.address, job.expected, next)) job.expected = next
         else job.conflicted = true
-        return next
     }
 
     /** Each suspension is a trust boundary. No screen data, current-chat files or implicitly scoped RPC here. */

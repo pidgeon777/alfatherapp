@@ -159,6 +159,57 @@ class ChatDictationUiTest {
         assertFalse(graph.dictation.micReserved); assertFalse(chat.dictationDelivery.isPendingHere()); action("Dictate")
     }
 
+    @Test fun unconfirmedMiddleSegmentKeepsRecordingButArrowOnlySavesForReview() {
+        mount(); chat.draftField = TextFieldValue("Note: !", TextRange(6)); settle()
+        for (ending in listOf(SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT, null)) {
+            tap("Dictate"); val job = graph.dictation.composerRecordingId
+            speech.triggerOnResults(words("first")); settle()
+            val middle = speech
+            middle.triggerOnPartialResults(words("maybe")); middle.triggerOnPartialResults(words("maybe two"))
+            if (ending == null) middle.triggerOnResults(words("")) else middle.triggerOnError(ending)
+            settle(); middle.triggerOnResults(words("stale"))
+            assertEquals(job, graph.dictation.composerRecordingId)
+            val last = speech; last.triggerOnPartialResults(words("las")); settle()
+            val arrow = action("Stop and send after transcription"); arrow(); arrow(); settle()
+            last.triggerOnResults(words("last")); last.triggerOnResults(words("duplicate")); settle()
+            assertTrue("Incomplete dictation cannot start a send", calls("session.create").isEmpty())
+            assertTrue(calls("prompt.submit").isEmpty()); assertEquals("Note: !", chat.draft)
+            val saved = chat.dictationDelivery.recoveries.single(); assertEquals(job, saved.jobId)
+            assertEquals("Note: first maybe two last!", saved.result.text)
+            tap("Saved dictations")
+            val warning = app.getString(R.string.dictation_review_unconfirmed)
+            assertTrue(tree().any { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == warning } })
+            tap("Copy text")
+            assertEquals(saved.result.text, app.getSystemService(android.content.ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text)
+            tap("Dismiss saved result")
+        }
+        assertTrue(calls("prompt.submit").isEmpty())
+    }
+
+    @Test fun emptyFinalAfterStopKeepsLateWordsForReviewWithoutReplacingAnEdit() {
+        mount(); val original = TextFieldValue("pre old tail", TextRange(7, 4)); chat.draftField = original; settle()
+        tap("Dictate"); val capture = speech
+        tap("Stop and send after transcription")
+        capture.triggerOnPartialResults(words("late words")); settle()
+        assertEquals("Stop freezes the composer preview", original, chat.draftField)
+        chat.draftField = TextFieldValue("my edit", TextRange(5, 2))
+        capture.triggerOnResults(words("")); capture.triggerOnResults(words("duplicate")); settle()
+        val shelf = ChatState(graph, app).dictationDelivery
+        val item = shelf.recoveries.single(); assertEquals("pre late words tail", item.result.text)
+        assertEquals(RecoveryReason.UnconfirmedSpeech, item.reason)
+        assertTrue(chat.dictationDelivery.openRecovery(item.jobId))
+        assertEquals(TextFieldValue("my edit", TextRange(5, 2)), chat.draftField)
+        assertTrue(calls("session.create").isEmpty()); assertTrue(calls("prompt.submit").isEmpty())
+
+        // A new intentional capture has a clean confirmation state and can send exactly once.
+        tap("Dictate"); val next = speech; tap("Stop and send after transcription")
+        capture.triggerOnResults(words("stale")); next.triggerOnResults(words("new")); settle()
+        reply(calls("session.create").single(), """{"session_id":"new","stored_session_id":"saved-new"}""")
+        val submit = calls("prompt.submit").single(); assertEquals("mynewit", submit["params"]!!.jsonObject.str("text"))
+        reply(submit, """{"status":"streaming"}"""); next.triggerOnResults(words("again")); settle()
+        assertEquals(1, calls("prompt.submit").size)
+    }
+
     @Test fun fatalErrorOrBlankFinalCannotPromotePartialToSubmission() {
         mount(); val original = TextFieldValue("before", TextRange(5, 1)); chat.draftField = original; settle()
         for (error in listOf(true, false)) {
@@ -167,6 +218,8 @@ class ChatDictationUiTest {
             if (error) capture.triggerOnError(SpeechRecognizer.ERROR_NETWORK) else capture.triggerOnResults(words(""))
             settle(); assertEquals(original, chat.draftField); assertFalse(graph.dictation.micReserved); assertFalse(chat.dictationDelivery.isPendingHere())
             assertTrue(calls("session.create").isEmpty()); assertTrue(calls("prompt.submit").isEmpty())
+            val item = chat.dictationDelivery.recoveries.single(); assertEquals("btentativee", item.result.text)
+            chat.dictationDelivery.dismiss(item.jobId)
         }
     }
 

@@ -31,6 +31,8 @@ internal class PhoneCapture(private val context: Context, private val language: 
     private var stopped = false
     private var ended = false
     private var buffered = ""
+    // buffered is a reviewable transcript, not necessarily a provider-confirmed final.
+    private var hasUnconfirmedSegment = false
     private var partial = ""
     private var onDevice = false
     // Only the wait for a segment's FINISHED result is timed, never the active recording.
@@ -70,15 +72,13 @@ internal class PhoneCapture(private val context: Context, private val language: 
                     waitForResult()
                 }
                 override fun onPartialResults(results: Bundle?) {
-                    if (recognizer !== r || stopped) return
+                    if (recognizer !== r || (once && stopped)) return
                     text(results).takeIf { it.isNotBlank() }?.let { partial = it; events.partial(joinDictation(buffered, it)) }
                 }
                 override fun onResults(results: Bundle?) {
                     if (recognizer !== r) return
                     val final = text(results)
-                    // A provider can report success with an empty result. Never certify a manual hypothesis.
-                    if (!once && stopped && final.isBlank() && partial.isNotBlank()) fail(tr(R.string.dictation_not_heard))
-                    else endSegment(if (once) final.ifBlank { partial } else final)
+                    endSegment(final)
                 }
                 override fun onError(error: Int) {
                     if (recognizer !== r) return
@@ -87,9 +87,7 @@ internal class PhoneCapture(private val context: Context, private val language: 
                         closeSegment(); onDevice = false; segment(); return
                     }
                     if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                        // No-match is NOT confirmation of a manual partial. An ambiguous last segment cannot be submitted.
-                        if (partial.isNotBlank() && stopped && !once) fail(tr(R.string.dictation_not_heard))
-                        else endSegment(if (once) partial else "")
+                        endSegment("")
                     } else if (once && partial.isNotBlank()) endSegment(partial)
                     else fail(when (error) {
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> tr(R.string.dictation_no_mic_permission)
@@ -108,7 +106,10 @@ internal class PhoneCapture(private val context: Context, private val language: 
         val r = recognizer; recognizer = null; r?.destroy()
     }
     private fun endSegment(result: String) {
-        closeSegment(); buffered = joinDictation(buffered, result); partial = ""
+        // A quiet segment is benign. A missing final after words taints this whole manual capture,
+        // even if a later segment supplies a genuine final. Keep its last hypothesis in order.
+        if (!once && result.isBlank() && partial.isNotBlank()) hasUnconfirmedSegment = true
+        closeSegment(); buffered = joinDictation(buffered, result.ifBlank { partial }); partial = ""
         if (stopped || once) finish() else {
             handler.postDelayed(restart, 100)
             events.partial(buffered)
@@ -116,7 +117,14 @@ internal class PhoneCapture(private val context: Context, private val language: 
     }
     private fun finish() {
         events.released()
-        if (buffered.isBlank()) events.failure(tr(R.string.dictation_not_heard)) else events.final(buffered)
+        when {
+            hasUnconfirmedSegment -> {
+                events.partial(buffered) // include the last segment in the review, never in final()
+                events.failure(tr(R.string.dictation_review_unconfirmed))
+            }
+            buffered.isBlank() -> events.failure(tr(R.string.dictation_not_heard))
+            else -> events.final(buffered)
+        }
     }
     private fun fail(message: String) { cancel(); events.failure(message) }
     private fun waitForResult() { handler.removeCallbacks(timeout); handler.postDelayed(timeout, 15_000L) }

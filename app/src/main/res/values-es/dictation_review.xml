@@ -1,4 +1,5 @@
 <resources>
+    <string name="dictation_review_unconfirmed">No enviado. Algunas palabras no se confirmaron. Revisa el texto antes de enviarlo.</string>
     <string name="dictation_review_saved">Dictados guardados</string>
     <string name="dictation_review_conflict">Se editó el borrador. Se conservaron ambas versiones.</string>
     <string name="dictation_review_unknown">Envío sin confirmar. Revisa el chat original antes de volver a enviar.</string>
