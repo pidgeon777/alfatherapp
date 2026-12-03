@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -51,6 +52,10 @@ fun joinDictation(base: String, said: String): String = when {
     else -> base + " " + said.trim()
 }
 
+/** The dedicated on-device recognizer was added in Android 12. Older phones use the system recognizer. */
+internal fun hasOnDeviceRecognizer(context: Context): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+
 class Dictation(private val graph: AppGraph, private val context: Context) {
     var listening by mutableStateOf(false)
         private set
@@ -84,9 +89,9 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
 
     /** `silenceMs`: how long a pause ends the dictation (the assistant answers sooner; the composer lets you think). */
     private fun startPhone(base: String, onText: (String) -> Unit, onFinal: ((String) -> Unit)? = null, silenceMs: Long = 2500L,
-                           onDevice: Boolean = SpeechRecognizer.isOnDeviceRecognitionAvailable(context)) {
+                           onDevice: Boolean = hasOnDeviceRecognizer(context)) {
         if (!SpeechRecognizer.isRecognitionAvailable(context)) { error = tr(R.string.dictation_no_recognizer); return }
-        val r = if (onDevice) SpeechRecognizer.createOnDeviceSpeechRecognizer(context) else SpeechRecognizer.createSpeechRecognizer(context)
+        val r = if (onDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) SpeechRecognizer.createOnDeviceSpeechRecognizer(context) else SpeechRecognizer.createSpeechRecognizer(context)
         recognizer = r
         val request = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)

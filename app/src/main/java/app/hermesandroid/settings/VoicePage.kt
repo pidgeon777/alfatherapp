@@ -1,6 +1,5 @@
 package app.hermesandroid.settings
 
-import android.speech.SpeechRecognizer
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -17,6 +16,7 @@ import androidx.compose.ui.res.stringResource
 import app.hermesandroid.AppGraph
 import app.hermesandroid.R
 import app.hermesandroid.tr
+import app.hermesandroid.voice.hasOnDeviceRecognizer
 import app.hermesandroid.net.obj
 import app.hermesandroid.tasks.Segmented
 import app.hermesandroid.ui.components.SettingsButton
@@ -56,7 +56,7 @@ fun VoicePage(graph: AppGraph) {
             dictation = if (i == 1) "hermes" else "phone"; graph.store.dictation = dictation
         }
         Help(if (dictation == "hermes") stringResource(R.string.voicepage_engine_hermes_help, providers?.first ?: "…")
-            else if (SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx)) stringResource(R.string.voicepage_engine_on_device_help)
+            else if (hasOnDeviceRecognizer(ctx)) stringResource(R.string.voicepage_engine_on_device_help)
             else stringResource(R.string.voicepage_engine_phone_help))
         // Each language by its own localized name: "Spanish (Mexico)" / "español (México)".
         val languages = listOf("" to stringResource(R.string.voicepage_language_phone)) +
