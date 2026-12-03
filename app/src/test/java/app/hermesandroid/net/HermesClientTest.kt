@@ -47,7 +47,10 @@ class HermesClientTest {
     private val sockets = CopyOnWriteArrayList<WebSocket>()
     /** How the fake Hermes answers every RPC except client.capabilities: (socket, id, method). */
     @Volatile private var answer: (WebSocket, Int, String) -> Unit = { ws, id, _ -> ws.send(result(id, "{}")) }
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // AppGraph uses MainScope: socket lifecycle continuations run serially. A plain IO
+    // pool lets the close callback race the still-running handshake in this fixture only.
+    // Keep real network I/O on OkHttp, and real delays, deadlines and RPC assertions.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private lateinit var client: HermesClient
 
     private val hermes = object : WebSocketListener() {
