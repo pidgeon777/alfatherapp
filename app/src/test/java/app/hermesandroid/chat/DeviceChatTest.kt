@@ -4,6 +4,8 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import app.hermesandroid.AppGraph
 import app.hermesandroid.HermesApp
+import app.hermesandroid.net.HermesEvent
+import app.hermesandroid.net.Store
 import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.*
@@ -19,7 +21,22 @@ import org.robolectric.annotation.ConscryptMode
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class DeviceChatTest {
     private val app get() = RuntimeEnvironment.getApplication() as HermesApp
-    private val graph by lazy { AppGraph(app).also { it.store.activeId = "A" } }
+    private var dashboardReads = 0
+    private val graph by lazy {
+        val context = object : android.content.ContextWrapper(app) {
+            override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences {
+                val prefs = super.getSharedPreferences(name, mode)
+                if (name != "hermes") return prefs
+                return object : android.content.SharedPreferences by prefs {
+                    override fun getString(key: String?, defValue: String?): String? {
+                        if (key == "active") dashboardReads++
+                        return prefs.getString(key, defValue)
+                    }
+                }
+            }
+        }
+        AppGraph(app, Store(context).apply { activeId = "A" })
+    }
     private val chat get() = graph.chat
     @After fun stop() { graph.client.stop(); graph.scope.cancel() }
 
@@ -243,6 +260,20 @@ class DeviceChatTest {
         while ((!collision.exists() || collision.length() == 0L) && System.nanoTime() < deadline) Thread.sleep(10)
         assertTrue(a.readText().contains("A/default/FB")); assertTrue(b.readText().contains("B/default/FB"))
         assertTrue(helper.readText().contains("A/helper/FB")); assertTrue(collision.readText().contains("A/default/Ea"))
+    }
+
+    @Test fun streamingDeltasCheckTheLiveBindingWithoutReadingDevicePreferences() {
+        connectFixture(); chat.openBotChat("helper", "Helper"); looper.idle()
+        reply("session.list", "[]")
+        reply("session.create", """{"session_id":"runtime","stored_session_id":"bot"}""")
+        val text = kotlinx.serialization.json.Json.parseToJsonElement("""{"text":"x"}""") as kotlinx.serialization.json.JsonObject
+        fun delta(runtime: String) = graph.client.inbox.trySend(HermesEvent("message.delta", runtime, text)).getOrThrow()
+        dashboardReads = 0
+        repeat(32) { delta("runtime") }; delta("old-runtime"); looper.idle()
+        assertEquals("x".repeat(32), chat.messages.single().text)
+        assertEquals("active dashboard reads for one burst", 0, dashboardReads)
+        graph.switchProfile("helper"); chat.prepareLocalDraft()
+        delta("runtime"); looper.idle(); assertTrue(chat.messages.isEmpty())
     }
 
     @Test fun delayedCreateNeverSubmitsNewerTyping() {

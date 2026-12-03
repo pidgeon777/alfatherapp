@@ -1039,9 +1039,11 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     private fun onEvent(e: HermesEvent) {
         val p = e.payload
-        if (!isOpen || boundOwner != activeOwner()) return
+        val owner = boundOwner ?: return
+        // AppGraph updates these in-memory values when it switches bindings; don't read prefs/hash per token.
+        if (!isOpen || owner.dashboard != graph.activeDashboard || owner.profile != graph.profile) return
         if (storedId != null && e.type == "session.title" && p.str("session_id") == storedId) p.str("title")?.takeIf { it != BOT_CHAT_TITLE }?.let { title = app.hermesandroid.sessions.ChatsState.readablePreview(it) }
-        if (!isOpen || e.sessionId.isEmpty() || e.sessionId != runtimeId) return
+        if (e.sessionId.isEmpty() || e.sessionId != runtimeId) return
         when (e.type) {
             "message.start" -> if (!running) startTurn() else { turnHadText = false; current = -1 }
             "message.delta" -> p.str("text")?.takeIf { it.isNotEmpty() }?.let { appendAssistant(text = it) }
