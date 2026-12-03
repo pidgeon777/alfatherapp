@@ -18,6 +18,12 @@ import app.hermesandroid.net.obj
 import app.hermesandroid.net.str
 import java.net.URLEncoder
 import java.util.UUID
+import app.hermesandroid.chat.ChatOwner
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -66,6 +72,14 @@ private const val HIDDEN = "cron,kanban,tool,oneshot"
 
 class ChatsState(private val graph: AppGraph, private val context: Context) {
     private val client = graph.client
+    private fun activeOwner() = ChatOwner(graph.store.activeId, graph.profile)
+    private var owner = activeOwner()
+    private var jobs = SupervisorJob(graph.scope.coroutineContext[Job])
+    private val viewScope get() = CoroutineScope(graph.scope.coroutineContext + jobs)
+    private var revision = 0
+    private var pageRequest = 0
+    private suspend fun valid() = currentCoroutineContext().isActive && owner == activeOwner()
+    private fun ensureOwner() { if (owner != activeOwner()) clear() }
     private val prefs = context.getSharedPreferences("chats", Context.MODE_PRIVATE)
 
     val sessions = mutableStateListOf<SessionRow>()
@@ -108,6 +122,25 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     }
 
     fun clear() {
+        revision++
+        pageRequest++
+        jobs.cancel()
+        jobs = SupervisorJob(graph.scope.coroutineContext[Job])
+        owner = activeOwner()
+        searchJob = null
+        error = null
+        refreshing = false
+        hasMore = false
+        query = ""
+        filter = Filter.All
+        collapsed.clear()
+        searching = false
+        showProjects = false
+        projectsError = null
+        projectsLoaded = false
+        lanes.clear()
+        pending.clear()
+        loadLocal()
         sessions.clear()
         running.clear()
         searchHits.clear()
@@ -124,11 +157,14 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     }
 
     fun refresh() {
+        ensureOwner()
         if (!graph.signedIn) return
+        val request = ++pageRequest
         refreshing = true
-        graph.scope.launch {
+        viewScope.launch {
             try {
                 val rows = page(0)
+                if (!valid() || request != pageRequest) return@launch
                 sessions.clear()
                 sessions.addAll(rows.withPending())
                 if (filter == Filter.All) app.hermesandroid.sharesheet.publishChatShortcuts(context, listed, graph.profile, graph.store.activeId)
@@ -136,26 +172,29 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
                 seedSeen(rows)
                 error = null
             } catch (e: Exception) {
-                error = e.message
+                if (valid() && request == pageRequest) error = e.message
             } finally {
-                refreshing = false
+                if (valid() && request == pageRequest) refreshing = false
             }
-            loadActive()
+            if (valid() && request == pageRequest) loadActive()
         }
     }
 
     fun loadMore() {
+        ensureOwner()
         if (!hasMore || refreshing) return
+        val request = ++pageRequest
         refreshing = true
-        graph.scope.launch {
+        viewScope.launch {
             runCatching {
                 val rows = page(sessions.size)
+                if (!valid() || request != pageRequest) return@launch
                 val known = sessions.map { it.id }.toSet()
                 sessions.addAll(rows.filter { it.id !in known }.withPending())
                 hasMore = rows.size >= PAGE
                 seedSeen(rows)
             }
-            refreshing = false
+            if (valid() && request == pageRequest) refreshing = false
         }
     }
 
@@ -173,6 +212,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     private suspend fun loadActive() {
         runCatching {
             val rows = (client.call("session.active_list", JsonObject(emptyMap())).obj()?.get("sessions") as? JsonArray).orEmpty().mapNotNull { it.obj() }
+            if (!valid()) return
             running.clear()
             rows.forEach { r -> r.str("session_key")?.takeIf { it.isNotEmpty() }?.let { running[it] = r.str("status") ?: "idle" } }
         }
@@ -182,22 +222,20 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
 
     private fun loadLocal() {
         starred.clear()
-        starred.addAll(prefs.getStringSet("starred:${graph.profile}", emptySet()).orEmpty())
+        starred.addAll(prefs.getStringSet("starred-v2:${owner.key}", emptySet()).orEmpty())
         seen.clear()
-        prefs.getString("seen:${graph.profile}", null)?.split('\n')?.forEach { line ->
+        prefs.getString("seen-v2:${owner.key}", null)?.split('\n')?.forEach { line ->
             val (id, t) = line.split('\t').takeIf { it.size == 2 } ?: return@forEach
             t.toDoubleOrNull()?.let { seen[id] = it }
         }
     }
 
     fun profileChanged() {
-        loadLocal()
-        openProject = null
+        clear()
         refresh()
-        if (showProjects) loadProjects()
     }
 
-    private fun saveSeen() = prefs.edit().putString("seen:${graph.profile}", seen.entries.joinToString("\n") { "${it.key}\t${it.value}" }).apply()
+    private fun saveSeen() = prefs.edit().putString("seen-v2:${owner.key}", seen.entries.joinToString("\n") { "${it.key}\t${it.value}" }).apply()
 
     /**
      * First sight of a row counts as read, so a fresh install doesn't light up the whole list. The chat on screen is
@@ -216,6 +254,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     fun isUnread(row: SessionRow) = row.updated > (seen[row.id] ?: row.updated)
 
     fun markSeen(id: String) {
+        ensureOwner()
         seen[id] = sessions.firstOrNull { it.id == id }?.updated?.coerceAtLeast(System.currentTimeMillis() / 1000.0) ?: (System.currentTimeMillis() / 1000.0)
         saveSeen()
     }
@@ -231,8 +270,9 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     }
 
     fun toggleStar(row: SessionRow) {
+        ensureOwner()
         if (row.id in starred) starred.remove(row.id) else starred.add(row.id)
-        prefs.edit().putStringSet("starred:${graph.profile}", starred.toSet()).apply()
+        prefs.edit().putStringSet("starred-v2:${owner.key}", starred.toSet()).apply()
     }
 
     /** The chats the list shows: the Pulse chat lives behind the Pulse page instead. */
@@ -282,16 +322,17 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
 
     /** Leaves (or changes in) the list at once; archiving offers Undo, which puts the row back where it was. */
     fun setArchived(row: SessionRow, archived: Boolean) {
+        val binding = revision
         val at = sessions.indexOfFirst { it.id == row.id }
         // Leaves the list only if it no longer belongs to what's shown.
         val leaves = archived != (filter == Filter.Archived)
         val shown = { r: SessionRow -> if (leaves) null else r.copy(archived = archived) }
         replace(row.id, shown)
         val restore = { if (leaves && at >= 0 && sessions.none { it.id == row.id }) sessions.add(at.coerceAtMost(sessions.size), row) else replace(row.id) { row } }
-        if (archived) graph.notify(tr(R.string.chatsstate_archived), undo = { restore(); setArchived(row.copy(archived = true), false) })
+        if (archived) graph.notify(tr(R.string.chatsstate_archived), undo = { if (revision == binding && owner == activeOwner()) { restore(); setArchived(row.copy(archived = true), false) } })
         act(R.string.chatsstate_archive_failed, revert = restore) {
             held(row.id, shown) { mutate(row, buildJsonObject { put("archived", archived) }) }
-            if (!archived && filter != Filter.Archived && sessions.none { it.id == row.id }) refresh()
+            if (valid() && !archived && filter != Filter.Archived && sessions.none { it.id == row.id }) refresh()
         }
     }
 
@@ -300,12 +341,14 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
         val t = title.trim().takeIf { it.isNotEmpty() && it != row.title } ?: return@act
         val runtime = graph.chat.runtimeId?.takeIf { graph.chat.storedId == row.id }
         val viaRuntime = runtime != null && runCatching { client.call("session.title", buildJsonObject { put("session_id", runtime); put("title", t) }) }.isSuccess
+        if (!valid()) return@act
         if (!viaRuntime) mutate(row, buildJsonObject { put("title", t) })
-        replace(row.id) { it.copy(title = t) }
+        if (valid()) replace(row.id) { it.copy(title = t) }
     }
 
     fun delete(row: SessionRow) = act(R.string.chatsstate_delete_failed) {
         mutate(row, null)
+        if (!valid()) return@act
         sessions.removeAll { it.id == row.id }
         if (graph.chat.storedId == row.id) graph.chat.close()
     }
@@ -314,16 +357,17 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     fun moveTo(row: SessionRow, project: Project) = act(R.string.chatsstate_move_failed) {
         val cwd = project.path ?: throw IllegalStateException(tr(R.string.chatsstate_no_folder))
         client.call("session.workspace.move", buildJsonObject { put("session_key", row.id); put("cwd", cwd) })
-        if (openProject != null) openProject?.let(::openProjectPage)
+        if (valid() && openProject != null) openProject?.let(::openProjectPage)
     }
 
     /** A change on one chat: a refusal undoes what was shown ([revert]) and says why in the notice.
      *  [failure]: a "Couldn't …: %1$s" text, given the error's message. */
     private fun act(@StringRes failure: Int, revert: () -> Unit = {}, block: suspend () -> Unit) {
-        graph.scope.launch {
+        viewScope.launch {
             try {
                 block()
             } catch (e: Exception) {
+                if (!valid()) return@launch
                 revert()
                 graph.notify(tr(failure, e.message.toString()))
             }
@@ -356,6 +400,8 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     private suspend fun mutateOnce(id: String, body: JsonObject?, owner: String) {
         val enc = URLEncoder.encode(id, "UTF-8")
         val snapshot = runCatching { client.rest("GET", client.withProfile("/api/sessions/$enc/mutation-snapshot", owner)).obj() }.getOrNull()
+        currentCoroutineContext().ensureActive()
+        check(this.owner == activeOwner())
         val identity = snapshot?.num("runtime_revision")?.takeIf { it >= 0 }?.let { rev ->
             buildMap {
                 put("request_id", UUID.randomUUID().toString())
@@ -381,22 +427,25 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     // ---- full-text search (/api/sessions/search) ----
 
     fun onQueryChange(q: String) {
+        ensureOwner()
         query = q
+        searching = false
         searchJob?.cancel()
         searchHits.clear()
         if (q.trim().length < 2) return
-        searchJob = graph.scope.launch {
+        searchJob = viewScope.launch {
             delay(350)
             searching = true
             runCatching {
                 val r = client.rest("GET", client.withProfile("/api/sessions/search?q=${URLEncoder.encode(q.trim(), "UTF-8")}&limit=20")).obj()
+                if (!valid() || query != q) return@launch
                 val shown = visible().map { it.id }.toSet()
                 searchHits.addAll((r?.get("results") as? JsonArray).orEmpty().mapNotNull { it.obj() }.mapNotNull { row ->
                     val id = row.str("session_id") ?: row.str("id") ?: return@mapNotNull null
                     if (id in shown) null else SearchHit(id, row.str("title")?.let(::readablePreview), row.str("snippet").orEmpty())
                 }.distinctBy { it.id })
             }
-            searching = false
+            if (valid() && query == q) searching = false
         }
     }
 
@@ -409,14 +458,16 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     }
 
     fun loadProjects() {
-        graph.scope.launch {
+        viewScope.launch {
             try {
                 val r = client.call("projects.tree", buildJsonObject { put("preview_limit", 3) })
                 val list = (r.obj()?.get("projects") as? JsonArray ?: r as? JsonArray).orEmpty().mapNotNull { it.obj()?.let(::projectOf) }
+                if (!valid()) return@launch
                 projects.clear()
                 projects.addAll(list)
                 projectsError = null
             } catch (e: Exception) {
+                if (!valid()) return@launch
                 projectsError = if (e.message?.contains("not found", true) == true || e.message?.contains("method", true) == true) tr(R.string.chatsstate_no_projects) else e.message
             }
             projectsLoaded = true
@@ -426,9 +477,10 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     fun openProjectPage(p: Project) {
         openProject = p
         lanes.clear()
-        graph.scope.launch {
+        viewScope.launch {
             runCatching {
                 val proj = client.call("projects.project_sessions", buildJsonObject { put("project_id", p.id) }).obj()?.get("project").obj() ?: return@runCatching
+                if (!valid() || openProject != p) return@launch
                 val repos = (proj["repos"] as? JsonArray).orEmpty().mapNotNull { it.obj() }
                 val out = mutableListOf<Lane>()
                 repos.forEach { repo ->
@@ -455,19 +507,19 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
             put("primary_path", folder.trim())
             put("use", true)
         })
-        loadProjects()
+        if (valid()) loadProjects()
     }
 
     fun renameProject(p: Project, name: String) = act(R.string.chatsstate_rename_project_failed) {
         client.call("projects.update", buildJsonObject { put("id", p.id); put("name", name.trim()) })
-        loadProjects()
+        if (valid()) loadProjects()
     }
 
     /** Removes the project record only; folders, files and conversations stay. */
     fun deleteProject(p: Project) = act(R.string.chatsstate_delete_project_failed) {
         client.call("projects.delete", buildJsonObject { put("id", p.id) })
-        if (openProject?.id == p.id) openProject = null
-        loadProjects()
+        if (valid() && openProject?.id == p.id) openProject = null
+        if (valid()) loadProjects()
     }
 
     companion object {
