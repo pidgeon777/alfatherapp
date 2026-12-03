@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dictation_processing">Trascrizione in corso…</string>
+    <string name="dictation_recognizer_timeout">Il telefono non ha restituito una trascrizione. Prova Hermes in Impostazioni → Voce.</string>
+    <string name="dictation_draft_changed">La bozza è cambiata durante la dettatura. Le tue modifiche sono state mantenute.</string>
+</resources>

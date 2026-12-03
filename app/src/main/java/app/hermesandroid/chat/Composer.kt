@@ -68,6 +68,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -111,7 +112,7 @@ fun Composer(s: ChatState, profile: String, onModel: () -> Unit, onContext: () -
             if (s.graph.dictation.transcribing) Text(stringResource(R.string.dictation_processing),
                 modifier = Modifier.padding(start = 16.dp, top = 6.dp), style = CType.caption, color = c.accent)
             Row(verticalAlignment = Alignment.Top) {
-                ComposerField(s.draft, { s.draft = it }, stringResource(R.string.composer_message_to, profileTitle(profile)), Modifier.weight(1f))
+                ComposerField(s.draftField, { s.draftField = it }, stringResource(R.string.composer_message_to, profileTitle(profile)), Modifier.weight(1f))
                 Appear(s.draft.lines().size > 3) {
                     Box(Modifier.padding(top = 4.dp).size(40.dp).pressable(label = stringResource(R.string.composer_full_editor)) { fullEditor = true }, contentAlignment = Alignment.Center) {
                         Icon(AF.OpenInFull, null, tint = c.secondary, modifier = Modifier.size(14.dp))
@@ -189,7 +190,21 @@ private fun DictateButton(s: ChatState) {
     val c = C.colors
     val ctx = LocalContext.current
     val d = s.graph.dictation
-    fun go() = d.toggle(s.draft) { s.draft = it }
+    fun go() {
+        if (d.listening) { d.stop(); return }
+        if (d.transcribing) return
+        val anchor = DictatedRange(s.draftField)
+        val opened = s.opened
+        val dashboard = s.graph.activeDashboard
+        var conflicted = false
+        d.start("") { words ->
+            if (!conflicted && s.opened == opened && s.graph.activeDashboard == dashboard && words.isNotBlank()) {
+                val next = anchor.applyTo(s.draftField, words)
+                if (next != null) s.draftField = next
+                else { conflicted = true; s.graph.notify(tr(R.string.dictation_draft_changed)) }
+            }
+        }
+    }
     val micNeeded = stringResource(R.string.composer_mic_needed)
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> if (ok) go() else d.error = micNeeded }
     androidx.compose.runtime.LaunchedEffect(d.error) { d.error?.let { s.graph.notify(it); d.error = null } }
@@ -267,9 +282,16 @@ private fun SlashPopover(commands: List<SlashCommand>, onPick: (SlashCommand) ->
 
 @Composable
 internal fun ComposerField(value: String, onValue: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier) {
+    ComposerFieldFrame(value.isEmpty(), placeholder, modifier) {
+        BasicTextField(value, onValue, textStyle = chatTextStyle().copy(color = C.colors.text), cursorBrush = SolidColor(C.colors.accent),
+            maxLines = 8, modifier = Modifier.fillMaxWidth().semantics { contentDescription = placeholder })
+    }
+}
+
+@Composable
+private fun ComposerField(value: TextFieldValue, onValue: (TextFieldValue) -> Unit, placeholder: String, modifier: Modifier = Modifier) {
     val c = C.colors
-    Box(modifier.heightIn(min = 48.dp).padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp), contentAlignment = Alignment.TopStart) {
-        if (value.isEmpty()) Text(placeholder, style = chatTextStyle(), color = c.secondary)
+    ComposerFieldFrame(value.text.isEmpty(), placeholder, modifier) {
         BasicTextField(
             value, onValue,
             textStyle = chatTextStyle().copy(color = c.text),
@@ -278,6 +300,14 @@ internal fun ComposerField(value: String, onValue: (String) -> Unit, placeholder
             // The placeholder is a sibling Text, not part of the field: name the field for TalkBack.
             modifier = Modifier.fillMaxWidth().semantics { contentDescription = placeholder },
         )
+    }
+}
+
+@Composable
+private fun ComposerFieldFrame(empty: Boolean, placeholder: String, modifier: Modifier, content: @Composable () -> Unit) {
+    Box(modifier.heightIn(min = 48.dp).padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp), contentAlignment = Alignment.TopStart) {
+        if (empty) Text(placeholder, style = chatTextStyle(), color = C.colors.secondary)
+        content()
     }
 }
 
@@ -291,7 +321,7 @@ private fun FullEditor(s: ChatState, profile: String, onClose: () -> Unit) {
                 Text(stringResource(R.string.composer_message_to_title, profileTitle(profile)), style = CType.headline, color = c.text, modifier = Modifier.weight(1f))
                 ToolCircle(AF.ArrowUpward, stringResource(R.string.composer_send), main = true, enabled = s.draft.isNotBlank()) { onClose(); s.send() }
             }
-            BasicTextField(s.draft, { s.draft = it }, textStyle = chatTextStyle().copy(color = c.text), cursorBrush = SolidColor(c.accent), modifier = Modifier.fillMaxSize().padding(18.dp))
+            BasicTextField(s.draftField, { s.draftField = it }, textStyle = chatTextStyle().copy(color = c.text), cursorBrush = SolidColor(c.accent), modifier = Modifier.fillMaxSize().padding(18.dp))
         }
     }
 }

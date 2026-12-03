@@ -135,7 +135,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private var historyOffset = 0
 
     // Composer
-    var draft by mutableStateOf("")
+    var draftField by mutableStateOf(androidx.compose.ui.text.input.TextFieldValue())
+    var draft: String
+        get() = draftField.text
+        set(value) { draftField = androidx.compose.ui.text.input.TextFieldValue(value, androidx.compose.ui.text.TextRange(value.length)) }
     /** The next message goes with [COUNCIL_RULES]: the agent asks its helper bots before answering (that one message). */
     var council by mutableStateOf(false)
     val attachments = mutableStateListOf<Attachment>()

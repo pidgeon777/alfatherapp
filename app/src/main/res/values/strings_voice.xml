@@ -3,6 +3,7 @@
     <!-- voice/Dictation.kt -->
     <string name="dictation_recognizer_timeout">The phone did not return a transcript. Try Hermes in Settings → Voice.</string>
     <string name="dictation_processing">Transcribing…</string>
+    <string name="dictation_draft_changed">The draft changed during dictation. Your edits were kept.</string>
     <string name="dictation_no_recognizer">This phone has no speech recognition. Use Hermes\' in Settings > Voice.</string>
     <string name="dictation_not_heard">I didn\'t hear you. Tap the mic and try again.</string>
     <string name="dictation_no_mic_permission">The microphone permission is missing.</string>
