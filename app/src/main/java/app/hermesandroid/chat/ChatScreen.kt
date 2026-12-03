@@ -142,7 +142,8 @@ val LocalAvatars = androidx.compose.runtime.staticCompositionLocalOf<Map<String,
 private enum class Sheet { Model, Context, Agents, Gateway }
 
 @Composable
-fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, autoScrollEnabled: Boolean = true, onComposer: (Dp) -> Unit = {}) {
+fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {}) {
+    val autoScrollEnabled = graph.chatAutoScroll
     val s = graph.chat
     val c = C.colors
 

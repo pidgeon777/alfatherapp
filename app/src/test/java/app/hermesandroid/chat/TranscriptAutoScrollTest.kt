@@ -46,7 +46,7 @@ class TranscriptAutoScrollTest {
     private var frame = 0L
     private val looper get() = Shadows.shadowOf(Looper.getMainLooper())
     private val decor get() = host.get().window.decorView
-    private val enabled = androidx.compose.runtime.mutableStateOf(true)
+
     private val bottomInset = androidx.compose.runtime.mutableIntStateOf(0)
 
     private fun mount() {
@@ -58,7 +58,7 @@ class TranscriptAutoScrollTest {
             setParentCompositionContext(recomposer)
             setContent { AfTheme {
                 Box(Modifier.fillMaxSize().padding(bottom = bottomInset.intValue.dp)) {
-                    ChatScreen(graph, onMenu = {}, autoScrollEnabled = enabled.value) {}
+                    ChatScreen(graph, onMenu = {}) {}
                 }
             } }
         })
@@ -136,7 +136,7 @@ class TranscriptAutoScrollTest {
     }
 
     @Test fun offAllowsBothArrowsButDoesNotFollowEvenAfterJumpingDown() {
-        mount(); history(); enabled.value = false; settle()
+        mount(); history(); graph.changeChatAutoScroll(false); settle()
         val lastTop = textTop("History 23")
         append(24)
         assertFalse("OFF must not follow the next row", atEnd())
@@ -147,7 +147,7 @@ class TranscriptAutoScrollTest {
         clickArrow(R.string.chatscreen_scroll_end); assertTrue(atEnd())
         append(26); assertFalse("manual down must not enable follow", atEnd())
         val readingTop = textTop("History 25")
-        enabled.value = true; settle(); append(27)
+        graph.changeChatAutoScroll(true); settle(); append(27)
         assertEquals("enabling while reading must not jump", readingTop, textTop("History 25"), 0f)
         clickArrow(R.string.chatscreen_scroll_end); append(28); assertTrue(atEnd())
         clickArrow(R.string.chatscreen_scroll_start); append(29); assertEquals(firstTop, textTop("History 0"), 0f)
@@ -158,7 +158,7 @@ class TranscriptAutoScrollTest {
         assertFalse("accessibility scroll one pixel must detach", atEnd())
         val pos = textTop("History 23"); append(24); assertEquals(pos, textTop("History 23"), 0f)
         scrollBy(300f); assertTrue(atEnd()); append(25); assertTrue(atEnd())
-        enabled.value = false; settle(); enabled.value = true; settle(); append(26); assertTrue(atEnd())
+        graph.changeChatAutoScroll(false); settle(); graph.changeChatAutoScroll(true); settle(); append(26); assertTrue(atEnd())
     }
 
     private fun touch(action: Int, down: Long, x: Float, y: Float, time: Long = android.os.SystemClock.uptimeMillis()) {
@@ -240,7 +240,7 @@ class TranscriptAutoScrollTest {
     @Test fun disablingDuringAnAppendCancelsFollowBeforeLayout() {
         mount(); history()
         val before = textTop("History 23")
-        enabled.value = false; append(24)
+        graph.changeChatAutoScroll(false); append(24)
         assertFalse(atEnd()); assertEquals(before, textTop("History 23"), 0f)
         chat.openNew(); history()
         assertFalse("OFF does not do an initial history jump either", atEnd())
