@@ -112,6 +112,8 @@ object HermesCalls {
 
     /** "declined" or "missed", told to the chat's next turn (`/calls/outcomes`). */
     suspend fun report(graph: AppGraph, call: IncomingCall, outcome: String) {
+        // A background outcome can use only its own currently bound client, never another dashboard.
+        if (graph.resolveIntentDashboard(call.dashboard) != graph.activeDashboard) return
         runCatching {
             graph.client.rest("POST", graph.client.withProfile("/api/plugins/conduit_push/calls/outcomes", call.profile ?: graph.profile), buildJsonObject {
                 put("call_id", call.id); put("outcome", outcome)

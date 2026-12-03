@@ -1,0 +1,3 @@
+<resources>
+    <string name="intent_device_unavailable">El dispositivo ya no está disponible</string>
+</resources>

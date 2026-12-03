@@ -52,6 +52,9 @@ fun pushContent(data: Map<String, String>, records: List<E2ERecord>, nowS: Long 
     // "voip" is how the FCM relay sends a call (PushKit on an iPhone): it must ring, not be dropped.
     if (data["push_type"].let { it != null && it != "alert" && it != "voip" }) return null
     val routing = parse(data["conduit"]) ?: parse(data["body"])?.get("conduit").obj()
+    // Missing/null is legacy; malformed or empty explicit addresses must not become legacy.
+    val dashboard = routing?.get("dashboard_id")?.takeUnless { it is kotlinx.serialization.json.JsonNull }
+        ?.let { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content.orEmpty() }
     val type = routing.s("type") ?: data["type"]?.takeIf { it != "unknown" } ?: return null
     val (gTitle, gBody) = E2E.genericCopy(type)
     val envelope = parse(data["conduit_e2e"])
@@ -60,7 +63,7 @@ fun pushContent(data: Map<String, String>, records: List<E2ERecord>, nowS: Long 
         val c = opened?.content
         return PushContent(
             type, c.s("title") ?: gTitle, c.s("body") ?: gBody, c.s("session_id"), c.s("stored_session_id"), c.s("profile"),
-            opened?.record?.dashboardId ?: routing.s("dashboard_id"), opened?.record?.gatewayId ?: routing.s("gateway_id"),
+            opened?.record?.dashboardId ?: dashboard, opened?.record?.gatewayId ?: routing.s("gateway_id"),
             c?.get("decision").obj()?.takeIf { opened != null }, data["thread_id"], c?.get("call").obj(),
             c.s("title_label")?.startsWith("pulse.") == true,
         )
@@ -71,7 +74,7 @@ fun pushContent(data: Map<String, String>, records: List<E2ERecord>, nowS: Long 
     val rich = parse(data["body"])?.get("conduit").obj() ?: routing
     return PushContent(
         type, ao.s("title") ?: gTitle, ao.s("body") ?: (alert as? JsonPrimitive)?.contentOrNull ?: gBody,
-        routing.s("session_id"), routing.s("stored_session_id") ?: routing.s("session_key"), routing.s("profile"), routing.s("dashboard_id"), routing.s("gateway_id"),
+        routing.s("session_id"), routing.s("stored_session_id") ?: routing.s("session_key"), routing.s("profile"), dashboard, routing.s("gateway_id"),
         rich?.get("decision").obj(), data["thread_id"], rich?.get("call").obj(),
         routing.s("title_label")?.startsWith("pulse.") == true,
     )
@@ -185,6 +188,7 @@ class PushService : FirebaseMessagingService() {
         android.util.Log.i("PushService", "push type=${data["type"]} e2e=${data.containsKey("conduit_e2e")} parsed=${content?.type} call=${content?.call != null}")
         content ?: return
         val graph = applicationContext.graph
+        if (graph.resolveIntentDashboard(content.dashboardId) == null) return
         // A scheduled run's result: counted until its job is opened, so it isn't missed when the app was open (no banner).
         app.hermesandroid.tasks.cronJobOf(content.storedSessionId ?: content.sessionId)?.let { job -> graph.scope.launch { graph.tasks.markUnread(job) } }
         // Hermes is calling: ring, unless the user is already in a call (then it's a plain notification).
@@ -225,9 +229,13 @@ class ActionReceiver : BroadcastReceiver() {
                         tr(if (answer == "deny") R.string.pushservice_denied else R.string.pushservice_approved)
                     }
                     "call_decline" -> {
-                        app.hermesandroid.voice.HermesCalls.dismiss(context)
-                        graph.store.pendingCall = ""
-                        app.hermesandroid.voice.HermesCalls.decode(intent.getStringExtra(app.hermesandroid.voice.HermesCalls.EXTRA_CALL))?.let { app.hermesandroid.voice.HermesCalls.report(graph, it, "declined") }
+                        val call = app.hermesandroid.voice.HermesCalls.decode(intent.getStringExtra(app.hermesandroid.voice.HermesCalls.EXTRA_CALL))
+                        if (call != null && graph.resolveIntentDashboard(call.dashboard) != null &&
+                            graph.store.pendingCall == app.hermesandroid.voice.HermesCalls.encode(call)) {
+                            app.hermesandroid.voice.HermesCalls.dismiss(context)
+                            graph.store.pendingCall = ""
+                            app.hermesandroid.voice.HermesCalls.report(graph, call, "declined")
+                        }
                         null
                     }
                     "clarify" -> if (answer.isBlank()) tr(R.string.pushservice_empty_reply) else

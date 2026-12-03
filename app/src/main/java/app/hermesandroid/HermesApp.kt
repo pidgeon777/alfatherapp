@@ -162,10 +162,11 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
 
     /** Answers a call from Hermes: its dashboard and profile, then a Live call that starts with why it called. */
     fun answerIncoming(call: app.hermesandroid.voice.IncomingCall) {
-        store.pendingCall = ""
-        val target = dashboards.firstOrNull { it.id == call.dashboard || app.hermesandroid.push.dashboardUuid(it.id) == call.dashboard }?.id
-        if (target != null) bind(target)
-        if (!enterTarget()) return
+        if (!enterAddressedTarget(call.dashboard)) return
+        if (store.pendingCall == app.hermesandroid.voice.HermesCalls.encode(call)) {
+            store.pendingCall = ""
+            app.hermesandroid.voice.HermesCalls.dismiss(context)
+        }
         call.profile?.let { p -> if (p == "default" || p in profiles) switchProfile(p) }
         showCall = true
         liveCall.start(call)
@@ -367,19 +368,29 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
     fun openShared() {
         val d = sharedDraft ?: return
         sharedDraft = null
-        openFromPush(d.dashboard, d.profile, d.chat, d.title)
-        if (route.page != RootPage.Chat) return
-        if (d.chat == null) modules.prepareDraft(this)
+        if (!enterAddressedTarget(d.dashboard)) return
+        if (d.chat == null) modules.prepareDraft(this) else chat.open(d.chat, d.title ?: "Chat", d.profile)
         chat.draft = if (chat.draft.isBlank()) d.text else chat.draft + "\n" + d.text
         chat.attachments.addAll(d.files)
     }
 
+    /** Only an omitted address is allowed to use the current dashboard (legacy intent). */
+    internal fun resolveIntentDashboard(address: String?): String? = if (address == null) activeDashboard else
+        dashboards.firstOrNull { it.id == address || app.hermesandroid.push.dashboardUuid(it.id) == address }?.id
+
+    private fun enterAddressedTarget(address: String?): Boolean {
+        val target = resolveIntentDashboard(address)
+        if (target == null) {
+            android.widget.Toast.makeText(context, R.string.intent_device_unavailable, android.widget.Toast.LENGTH_SHORT).show()
+            return false
+        }
+        bind(target)
+        return enterTarget()
+    }
+
     /** A tapped notification: its dashboard, then its profile, then its chat (or, for Pulse, the Pulse page). */
     fun openFromPush(dashboard: String?, profileName: String?, session: String?, title: String?, pulse: Boolean = false) {
-        // A push names its dashboard by our id (E2E record) or by the UUID the relay knows it as.
-        val target = dashboards.firstOrNull { it.id == dashboard || app.hermesandroid.push.dashboardUuid(it.id) == dashboard }?.id
-        if (target != null) bind(target)
-        if (!enterTarget()) return
+        if (!enterAddressedTarget(dashboard)) return
         if (pulse) {
             if (profileName != null && (profileName == "default" || profileName in profiles)) switchProfile(profileName)
             // Already on screen, the page wouldn't reload by itself: fetch the cards this push announced.

@@ -41,6 +41,15 @@ class ShareActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val graph = graph
+        // A selected Direct Share shortcut is an explicit destination. Never downgrade a stale
+        // selection to a generic share, even before reading the sender's text or opening a URI.
+        val shortcutId = intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)
+        val target = shortcutId?.let { id -> ShortcutManagerCompat.getDynamicShortcuts(this).firstOrNull { it.id == id }?.intent }
+        if (shortcutId != null && (target == null || graph.resolveIntentDashboard(target.getStringExtra(EXTRA_DASHBOARD)) == null)) {
+            Toast.makeText(this, R.string.intent_device_unavailable, Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
         val text = listOfNotNull(intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString(), intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
             .filter { it.isNotBlank() }.distinct().let { parts ->
                 // Browsers send the page title as the subject and the link as the text: keep both unless one holds the other.
@@ -50,8 +59,7 @@ class ShareActivity : Activity() {
             Intent.ACTION_SEND_MULTIPLE -> IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
             else -> listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
         }
-        // A chat picked in the share sheet (Direct Share) carries its shortcut id; its intent says which chat.
-        val target = intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)?.let { id -> ShortcutManagerCompat.getDynamicShortcuts(this).firstOrNull { it.id == id }?.intent }
+
         graph.scope.launch(Dispatchers.IO) {
             val dir = File(cacheDir, "shared").apply { mkdirs() }
             dir.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 3 * 86_400_000L }?.forEach { it.delete() }
@@ -102,7 +110,9 @@ fun publishChatShortcuts(context: Context, rows: List<SessionRow>, profile: Stri
     recent.firstOrNull().let { app.hermesandroid.launcher.LauncherWidget.remember(context, it?.id, it?.title, profile, dashboard) }
     val icon = IconCompat.createWithResource(context, app.hermesandroid.R.mipmap.ic_launcher)
     val shortcuts = recent.mapIndexed { i, r ->
-        ShortcutInfoCompat.Builder(context, "chat:${r.id}")
+        // A stale chooser entry for A must not resolve to B's shortcut with the same session ID.
+        val id = Uri.Builder().scheme("chat").appendPath(dashboard.orEmpty()).appendPath(profile).appendPath(r.id).build().toString()
+        ShortcutInfoCompat.Builder(context, id)
             .setShortLabel(r.title.take(25)).setLongLabel(r.title.take(60)).setIcon(icon).setRank(i)
             .setCategories(setOf(SHARE_CATEGORY)).setLongLived(true)
             .setIntent(Intent(Intent.ACTION_VIEW, null, context, MainActivity::class.java)

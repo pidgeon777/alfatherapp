@@ -173,7 +173,6 @@ class MainActivity : FragmentActivity() {
         app.hermesandroid.voice.HermesCalls.decode(intent?.getStringExtra(app.hermesandroid.voice.HermesCalls.EXTRA_CALL))?.let { call ->
             // Answered from the lock screen: show over it and wake the screen.
             setShowWhenLocked(true); setTurnScreenOn(true)
-            app.hermesandroid.voice.HermesCalls.dismiss(this)
             intent?.removeExtra(app.hermesandroid.voice.HermesCalls.EXTRA_CALL)
             graph.answerIncoming(call)
             return
