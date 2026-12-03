@@ -180,19 +180,20 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         threadOwner?.let { owner -> composerSlot?.let { DictationAddress(owner, it) } } else null
     internal fun showing(a: DictationAddress) = isOpen && threadOwner == a.owner && composerSlot == a.slot
 
-    /** Read only public catalog metadata; never keep passwords, OAuth tokens or socket tickets in a job. */
+    /** Never keep credentials in a job. An OAuth display label alone permits local editing, not delivery. */
     internal fun dictationAccount(): DictationAccount? {
+        val store = graph.store
         val id = graph.activeDashboard
-        if (id.isBlank() || id != graph.store.activeId) return null
+        if (id.isBlank() || id != store.activeId) return null
         val entry = graph.dashboards.singleOrNull { it.id == id } ?: return null
-        if (entry.username.isBlank() || entry.url != graph.store.baseUrl || entry.username != graph.store.username) return null
-        return DictationAccount(id, entry.url, entry.username, entry.oauth)
+        if (entry.username.isBlank() || entry.url != store.baseUrl || entry.username != store.username || entry.oauth != store.usesOAuth(id)) return null
+        val verified = if (entry.oauth) store.currentOAuthIdentity(id)?.takeIf { it.userId == entry.username } else null
+        return DictationAccount(id, entry.url, entry.username, entry.oauth, verified?.provider)
     }
     internal fun sameDictationAccount(origin: DictationOrigin) = origin.address.owner.dashboard == graph.activeDashboard &&
         graph.activeDashboard == graph.store.activeId && dictationAccount() == origin.account
     internal fun validDictationRun(origin: DictationOrigin) = origin.account != null && sameDictationAccount(origin) &&
-        // A catalog OAuth username may be just a provider label; this layer has no attested subject in that case.
-        !origin.account.oauth && graph.store.hasCredentials && origin.epoch != null && origin.epoch == graph.connectedEpoch &&
+        origin.account.identified && graph.store.hasCredentials && origin.epoch != null && origin.epoch == graph.connectedEpoch &&
         client.connected.value && client.connectedDashboard.value == origin.address.owner.dashboard
 
     internal fun captureDictation(): DictationOrigin? {

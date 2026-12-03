@@ -21,6 +21,9 @@ import org.json.JSONObject
 /** One saved Hermes dashboard (SavedDashboardRegistry). */
 data class DashboardInfo(val id: String, val url: String, val username: String, val oauth: Boolean)
 
+/** Non-secret identity asserted by the dashboard token endpoint. */
+data class OAuthIdentity(val provider: String, val userId: String)
+
 /**
  * Saved dashboards with their credentials and session state, encrypted with an Android Keystore key.
  * Every per-dashboard property reads and writes the *active* dashboard.
@@ -69,7 +72,7 @@ class Store(context: Context, private val encrypted: Boolean = true) {
     private val ids: List<String> get() = prefs.getString("ids", "").orEmpty().split(',').filter { it.isNotEmpty() }
 
     fun dashboards(): List<DashboardInfo> = ids.map { id ->
-        DashboardInfo(id, read("$id:url").orEmpty(), read("$id:user").orEmpty(), prefs.contains("$id:oauth"))
+        DashboardInfo(id, read("$id:url").orEmpty(), read("$id:user").orEmpty(), usesOAuth(id))
     }.filter { it.url.isNotEmpty() }
 
 
@@ -78,14 +81,28 @@ class Store(context: Context, private val encrypted: Boolean = true) {
         it.username.isEmpty() && it.password.isEmpty() && it.query == null && it.fragment == null
     }?.toString()?.trimEnd('/')
 
-    // A provider label (the OAuth fallback display name) is not evidence of an account.
+    private fun tokenObject(raw: String) = try { JSONObject(raw) } catch (_: JSONException) { null }
+
+    // Only the token endpoint's explicit fields identify an OAuth account, never the display label.
+    private fun JSONObject.identity(): OAuthIdentity? {
+        val provider = (opt("provider") as? String)?.takeIf { it.isNotBlank() } ?: return null
+        val userId = (opt("user_id") as? String)?.takeIf { it.isNotBlank() } ?: return null
+        return OAuthIdentity(provider, userId)
+    }
+    private fun OAuthIdentity.slotKey() = JSONArray(listOf("oauth", provider, userId)).toString()
+
+    fun usesOAuth(id: String) = prefs.contains("$id:oauth")
+
+    /** Public identity only, from the current credential. A historical slot binding alone cannot authorize use. */
+    fun currentOAuthIdentity(id: String): OAuthIdentity? {
+        if (id != activeId) return null
+        val token = read("$id:oauth")?.let(::tokenObject) ?: return null
+        if ((token.opt("access_token") as? String).isNullOrBlank()) return null
+        return token.identity()?.takeIf { !prefs.contains("$id:principal") || it.slotKey() == read("$id:principal") }
+    }
+
     private fun principal(user: String?, hasPassword: Boolean, oauth: String?): String? {
-        if (oauth != null) {
-            val token = try { JSONObject(oauth) } catch (_: JSONException) { return null }
-            val provider = (token.opt("provider") as? String)?.takeIf { it.isNotBlank() } ?: return null
-            val subject = (token.opt("user_id") as? String)?.takeIf { it.isNotBlank() } ?: return null
-            return JSONArray(listOf("oauth", provider, subject)).toString()
-        }
+        if (oauth != null) return tokenObject(oauth)?.identity()?.slotKey()
         return if (hasPassword && !user.isNullOrBlank()) JSONArray(listOf("password", user)).toString() else null
     }
 

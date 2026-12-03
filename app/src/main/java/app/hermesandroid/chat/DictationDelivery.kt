@@ -10,7 +10,13 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
 @kotlinx.serialization.Serializable internal data class DictationAddress(val owner: ChatOwner, val slot: ComposerSlot)
-@kotlinx.serialization.Serializable internal data class DictationAccount(val dashboard: String, val url: String, val user: String, val oauth: Boolean)
+@kotlinx.serialization.Serializable internal data class DictationAccount(
+    val dashboard: String, val url: String, val user: String, val oauth: Boolean,
+    // Present only when `user` is the server's explicit user_id; old OAuth recoveries have no proof.
+    val oauthProvider: String? = null,
+) {
+    val identified get() = !oauth || !oauthProvider.isNullOrBlank()
+}
 @kotlinx.serialization.Serializable internal data class DictationOrigin(
     val address: DictationAddress, val draft: LocalComposer, val title: String,
     val account: DictationAccount?, val epoch: Int?, val council: Boolean, val busy: BusyAction,
@@ -45,8 +51,9 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
     }
     private val saved = mutableStateListOf<DictationRecovery>().apply { addAll(memory.recoveries()) }
     /** Recovery is never an outbox. UI may show/copy the full result or open its ORIGINAL draft on request. */
-    val recoveries: List<DictationRecovery> get() = saved.filter { chat.sameDictationAccount(it.origin) }
-    fun dismiss(jobId: String) { if (saved.removeAll { it.jobId == jobId && chat.sameDictationAccount(it.origin) }) memory.dismiss(jobId) }
+    private fun ownsRecovery(item: DictationRecovery) = item.origin.account?.identified == true && chat.sameDictationAccount(item.origin)
+    val recoveries: List<DictationRecovery> get() = saved.filter(::ownsRecovery)
+    fun dismiss(jobId: String) { if (saved.removeAll { it.jobId == jobId && ownsRecovery(it) }) memory.dismiss(jobId) }
     fun openRecovery(jobId: String): Boolean = recoveries.firstOrNull { it.jobId == jobId }?.let { chat.openDictationOrigin(it.origin) } ?: false
     fun isPendingHere(): Boolean = jobs.values.any { chat.showing(it.address) } || transmitting.keys.any(chat::showing)
     internal fun origin(id: String) = jobs[id]?.origin

@@ -5,7 +5,12 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import app.hermesandroid.AppGraph
 import app.hermesandroid.HermesApp
+import app.hermesandroid.login.ConnectionAttempt
+import app.hermesandroid.login.ConnectionForm
 import app.hermesandroid.login.VerifiedConnection
+import kotlinx.coroutines.runBlocking
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
 import app.hermesandroid.net.Store
 import app.hermesandroid.net.str
 import kotlinx.coroutines.cancel
@@ -186,6 +191,94 @@ class DictationDeliveryTest {
         reply(calls("session.resume").single(), """{"session_id":"runtime-b","resumed":"aa","running":false}""")
         assertEquals(1, calls("prompt.submit").size); assertEquals("Next B", chat.draft); assertEquals("A", d.recoveries.single().result.text)
     }
+
+    private fun oauthLogin(subject: String? = "alice") {
+        MockWebServer().use { server ->
+            server.start()
+            val response = buildJsonObject {
+                put("access_token", "fixture-access"); put("refresh_token", "fixture-refresh")
+                put("provider", "work"); subject?.let { put("user_id", it) }
+            }
+            server.enqueue(MockResponse.Builder().body(response.toString()).build())
+            val form = ConnectionForm(server.url("/").toString())
+            val verified = runBlocking { ConnectionAttempt(form).oauth("fixture-code", "fixture-verifier") }
+            assertEquals("/auth/native/token", server.takeRequest().url.encodedPath)
+            store.commitConnection(null, verified, activate = true)
+        }
+    }
+
+    @Test fun verifiedOAuthSubmitsOnceToTheOriginatingChat() {
+        oauthLogin(); connect(); chat.open("chat-a", "A")
+        val delivery = chat.dictationDelivery
+        val job = requireNotNull(delivery.start()); assertTrue(delivery.seal(job, true))
+        chat.openNew(); chat.draft = "B only"
+        delivery.finish(job, "for A"); delivery.finish(job, "late"); looper.idle()
+        val resume = calls("session.resume").single()
+        assertEquals("chat-a", resume["params"]!!.jsonObject.str("session_id"))
+        reply(resume, """{"session_id":"runtime-a","resumed":"chat-a","running":false}""")
+        val submit = calls("prompt.submit").single()
+        val params = submit["params"]!!.jsonObject
+        assertEquals("runtime-a", params.str("session_id")); assertEquals("for A", params.str("text")); assertEquals("default", params.str("profile"))
+        reply(submit, """{"status":"streaming"}"""); delivery.finish(job, "late again"); looper.idle()
+        assertEquals(listOf(submit), finalCalls()); assertEquals("B only", chat.draft)
+    }
+
+    private fun finalCalls() = frames.filter { it.str("method") in setOf("prompt.submit", "session.steer", "session.redirect") }
+
+    @Test fun providerOnlyAtStartCannotAcquireConsentFromALaterLogin() {
+        // The real subject below equals the old fallback display name, on purpose.
+        oauthLogin(subject = null); connect(); chat.openNew()
+        val d = chat.dictationDelivery; val job = requireNotNull(d.start()); d.seal(job, true)
+        val before = store.oauthTokens
+        store.oauthTokens = JsonObject(Json.parseToJsonElement(before).jsonObject + ("user_id" to JsonPrimitive("work"))).toString()
+        d.finish(job, "not authorized"); looper.idle()
+        assertTrue(calls("session.create").isEmpty()); assertTrue(finalCalls().isEmpty())
+        assertEquals("not authorized", DeviceChatMemory(app).recoveries().single().result.text)
+        store.oauthTokens = before
+        val fresh = ChatState(graph, app).dictationDelivery
+        assertTrue("An ambiguous identity cannot claim a saved result", fresh.recoveries.isEmpty())
+        assertFalse(fresh.openRecovery(job)); fresh.dismiss(job)
+        assertEquals(job, DeviceChatMemory(app).recoveries().single().jobId)
+        connect(2); assertTrue(finalCalls().isEmpty())
+    }
+
+    @Test fun providerOnlyThroughoutSendsNothingAndPreservesTheText() {
+        oauthLogin(subject = null); connect(); chat.openNew(); val d = chat.dictationDelivery
+        val job = requireNotNull(d.start()); d.seal(job, true); d.finish(job, "local only"); looper.idle()
+        assertTrue(calls("session.create").isEmpty()); assertTrue(finalCalls().isEmpty())
+        assertEquals("local only", chat.draft); assertEquals("local only", DeviceChatMemory(app).recoveries().single().result.text)
+        assertTrue(d.recoveries.isEmpty()); assertFalse(d.openRecovery(job))
+    }
+
+    @Test fun oldPasswordAndOAuthRecoveryAccountsStillDecodeWithoutGrantingOAuthOwnership() {
+        fun legacy(oauth: Boolean) = Json.decodeFromString<DictationAccount>(
+            """{"dashboard":"device","url":"https://fixture.invalid","user":"work","oauth":$oauth}""")
+        assertTrue(legacy(false).identified); assertFalse(legacy(true).identified)
+    }
+
+    private fun interruptOAuthDelivery(change: () -> Unit) {
+        oauthLogin(); connect(); chat.openNew(); val d = chat.dictationDelivery
+        val job = requireNotNull(d.start()); d.seal(job, true); d.finish(job, "only alice"); looper.idle()
+        val create = calls("session.create").single(); val original = store.oauthTokens
+        change()
+        reply(create, """{"session_id":"runtime-b","stored_session_id":"chat-b"}""")
+        assertTrue(finalCalls().isEmpty()); assertTrue(d.recoveries.isEmpty()); assertFalse(d.openRecovery(job))
+        d.dismiss(job); store.oauthTokens = original
+        val fresh = ChatState(graph, app).dictationDelivery
+        assertEquals("only alice", fresh.recoveries.single().result.text)
+        val persisted = app.getSharedPreferences("device-chat-v1", 0).getString("dictation-recovery:$job", null)!!
+        assertFalse(listOf("access_token", "refresh_token", "fixture-access", "fixture-refresh", "password", "cookies").any { it in persisted })
+        connect(2); d.finish(job, "duplicate"); looper.idle(); assertTrue(finalCalls().isEmpty())
+    }
+    private fun changeTokenField(key: String, value: String?) {
+        val token = Json.parseToJsonElement(store.oauthTokens).jsonObject.toMutableMap()
+        if (value == null) token.remove(key) else token[key] = JsonPrimitive(value)
+        store.oauthTokens = JsonObject(token).toString()
+    }
+    @Test fun differentProviderBeforeSubmitCannotSendOrClaimRecovery() = interruptOAuthDelivery { changeTokenField("provider", "personal") }
+    @Test fun differentSubjectBeforeSubmitCannotSendOrClaimRecovery() = interruptOAuthDelivery { changeTokenField("user_id", "bob") }
+    @Test fun lostSubjectBeforeSubmitCannotSendOrClaimRecovery() = interruptOAuthDelivery { changeTokenField("user_id", null) }
+    @Test fun signOutBeforeSubmitCannotSendOrClaimRecovery() = interruptOAuthDelivery { store.signOutActive() }
 
     @After fun close() { graph.client.stop(); graph.scope.cancel() }
 
