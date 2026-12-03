@@ -9,20 +9,22 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /** Inputs are opaque IDs, not path components. Never attribute old, profile-only records to a device. */
-internal data class ChatOwner(val dashboard: String, val profile: String) {
-    val key = digest("${dashboard.length}:$dashboard$profile")
+@Serializable internal data class ChatOwner(val dashboard: String, val profile: String) {
+    @kotlinx.serialization.Transient val key = digest("${dashboard.length}:$dashboard$profile")
     fun threadKey(id: String?) = if (id == null) "$key-local" else "$key-${digest(id)}"
     private fun digest(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
 }
 
 /** An unresolved bot belongs to its profile, not to that profile's ordinary new chat. */
-internal sealed interface ComposerSlot {
-    data object Local : ComposerSlot
-    data object PendingBot : ComposerSlot
-    data class Stored(val id: String) : ComposerSlot
+@Serializable internal sealed interface ComposerSlot {
+    @Serializable data object Local : ComposerSlot
+    @Serializable data class Fresh(val key: String) : ComposerSlot
+    @Serializable data object PendingBot : ComposerSlot
+    @Serializable data class Stored(val id: String) : ComposerSlot
 }
 
 private fun ChatOwner.composerKey(slot: ComposerSlot) = when (slot) {
+    is ComposerSlot.Fresh -> "$key-draft-${slot.key}"
     ComposerSlot.Local -> threadKey(null)
     ComposerSlot.PendingBot -> "$key-bot"
     is ComposerSlot.Stored -> threadKey(slot.id)
@@ -54,6 +56,17 @@ private fun ChatOwner.composerKey(slot: ComposerSlot) = when (slot) {
 internal class DeviceChatMemory(context: Context) {
     private val prefs = context.getSharedPreferences("device-chat-v1", Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
+    // Separate records: a late final in B must not overwrite recovery A; never store consent to retry.
+    fun recoveries(): List<DictationRecovery> = prefs.all.mapNotNull { (key, value) ->
+        if (!key.startsWith("dictation-recovery:") || value !is String) null
+        else runCatching { json.decodeFromString<DictationRecovery>(value) }.getOrNull()
+    }
+    fun keep(item: DictationRecovery) = prefs.edit().putString("dictation-recovery:${item.jobId}", json.encodeToString(item)).apply()
+    fun dismiss(id: String) = prefs.edit().remove("dictation-recovery:$id").apply()
+    fun localSlot(owner: ChatOwner): ComposerSlot = prefs.getString("local:${owner.key}", null)?.let(ComposerSlot::Fresh) ?: ComposerSlot.Local
+    fun selectLocal(owner: ChatOwner, slot: ComposerSlot) {
+        prefs.edit().putString("local:${owner.key}", (slot as? ComposerSlot.Fresh)?.key).apply()
+    }
     fun last(owner: ChatOwner) = prefs.getString("last:${owner.key}", null)?.let { runCatching { json.decodeFromString<ChatDestination>(it) }.getOrNull() }
     fun remember(owner: ChatOwner, destination: ChatDestination) {
         prefs.edit().putString("last:${owner.key}", json.encodeToString(destination)).apply()

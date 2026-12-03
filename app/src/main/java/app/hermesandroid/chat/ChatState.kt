@@ -174,13 +174,94 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private var resuming = false
     private var sending by mutableStateOf<LocalComposer?>(null)
     private val memory = DeviceChatMemory(context)
+    internal val dictationDelivery by lazy { DictationDelivery(this, memory) }
+    internal fun showing(a: DictationAddress) = isOpen && threadOwner == a.owner && composerSlot == a.slot
+
+    /** Read only public catalog metadata; never keep passwords, OAuth tokens or socket tickets in a job. */
+    private fun dictationAccount(): DictationAccount? {
+        val id = graph.activeDashboard
+        if (id.isBlank() || id != graph.store.activeId) return null
+        val entry = graph.dashboards.singleOrNull { it.id == id } ?: return null
+        if (entry.username.isBlank() || entry.url != graph.store.baseUrl || entry.username != graph.store.username) return null
+        return DictationAccount(id, entry.url, entry.username, entry.oauth)
+    }
+    internal fun sameDictationAccount(origin: DictationOrigin) = origin.address.owner.dashboard == graph.activeDashboard &&
+        graph.activeDashboard == graph.store.activeId && dictationAccount() == origin.account
+    internal fun validDictationRun(origin: DictationOrigin) = origin.account != null && sameDictationAccount(origin) &&
+        // A catalog OAuth username may be just a provider label; this layer has no attested subject in that case.
+        !origin.account.oauth && graph.store.hasCredentials && origin.epoch != null && origin.epoch == graph.connectedEpoch &&
+        client.connected.value && client.connectedDashboard.value == origin.address.owner.dashboard
+
+    internal fun captureDictation(): DictationOrigin? {
+        val owner = threadOwner ?: return null
+        var slot = composerSlot ?: return null
+        if (!isOpen || boundOwner != activeOwner() || sending != null || pendingSend != null || slot == ComposerSlot.PendingBot) return null
+        if (slot == ComposerSlot.Local) {
+            // Legacy/default local checkpoint is shared by unaddressed entry points. Give this draft its own ID now.
+            slot = ComposerSlot.Fresh(java.util.UUID.randomUUID().toString())
+            memory.save(owner, slot, snapshot()); memory.save(owner, ComposerSlot.Local, LocalComposer())
+            memory.selectLocal(owner, slot); composerSlot = slot
+        }
+        val epoch = graph.connectedEpoch.takeIf { it > 0 && client.connected.value && client.connectedDashboard.value == owner.dashboard }
+        return DictationOrigin(DictationAddress(owner, slot), snapshot(), title, dictationAccount(), epoch, council, busyAction,
+            app.hermesandroid.control.PhoneAgent.available, workerChat)
+    }
+    private fun currentDictation(a: DictationAddress): LocalComposer = if (showing(a)) snapshot() else memory.load(a.owner, a.slot) ?: LocalComposer()
+    internal fun matchesDictation(a: DictationAddress, expected: LocalComposer): Boolean =
+        (!showing(a) || (sending == null && pendingSend == null)) && currentDictation(a) == expected
+    /** Main-thread CAS; a detached callback never publishes into the currently visible chat by default. */
+    internal fun replaceDictation(a: DictationAddress, expected: LocalComposer, next: LocalComposer): Boolean {
+        if (!matchesDictation(a, expected)) return false
+        if (showing(a)) applyComposer(next)
+        memory.save(a.owner, a.slot, next)
+        return true
+    }
+    internal fun optionsMatch(o: DictationOrigin, a: DictationAddress) = !app.hermesandroid.control.PhoneAgent.available &&
+        (!showing(a) || (!workerChat && council == o.council && busyAction == o.busy))
+    internal fun promoteDictation(from: DictationAddress, to: DictationAddress, runtime: String): Boolean {
+        if (showing(to) || memory.load(to.owner, to.slot) != null) return false
+        val current = currentDictation(from)
+        memory.save(to.owner, to.slot, current); memory.save(from.owner, from.slot, LocalComposer())
+        if (memory.localSlot(from.owner) == from.slot) memory.selectLocal(from.owner, ComposerSlot.Local)
+        if (showing(from)) { composerSlot = to.slot; runtimeId = runtime; remember() }
+        return true
+    }
+    internal fun validDictationRuntime(a: DictationAddress, runtime: String) = if (showing(a))
+        runtimeId == null || runtimeId == runtime else runtimeId != runtime
+    internal fun attachDictationRuntime(a: DictationAddress, runtime: String) {
+        if (showing(a)) { check(runtimeId == null || runtimeId == runtime); runtimeId = runtime }
+    }
+    internal fun acceptedDictation(a: DictationAddress, runtime: String, text: String, usedCouncil: Boolean, steer: Boolean) {
+        if (!showing(a) || runtimeId != runtime) return
+        if (usedCouncil) council = false
+        asked = true
+        messages += msg(Role.User, text).copy(time = System.currentTimeMillis(), toolName = if (steer) STEER_MARK else "")
+    }
+    internal fun notifyDictationRecovery() {
+        android.widget.Toast.makeText(context, R.string.dictation_delivery_recovery, android.widget.Toast.LENGTH_LONG).show()
+    }
+    /** Only a user action navigates; it never sends or replaces an edited composer. */
+    internal fun openDictationOrigin(origin: DictationOrigin): Boolean {
+        if (!sameDictationAccount(origin)) return false
+        val a = origin.address
+        if (showing(a)) return true
+        when (val slot = a.slot) {
+            is ComposerSlot.Stored -> open(slot.id, origin.title, a.owner.profile)
+            is ComposerSlot.Fresh, ComposerSlot.Local -> {
+                if (graph.profile != a.owner.profile) graph.switchProfile(a.owner.profile)
+                openLocal(slot, null)
+            }
+            ComposerSlot.PendingBot -> return false
+        }
+        return true
+    }
     private fun activeOwner() = ChatOwner(graph.store.activeId, graph.profile)
     private var boundOwner: ChatOwner? = null // fixed before opening; never derived from newly switched graph on close
     private val threadOwner get() = boundOwner?.let { ChatOwner(it.dashboard, chatProfile ?: it.profile) }
     private var draftCwd: String? = null
     private fun remember() {
         val owner = boundOwner ?: return
-        if (composerSlot != ComposerSlot.Local && storedId == null) return
+        if (composerSlot == ComposerSlot.PendingBot || composerSlot == null) return
         memory.remember(owner, ChatDestination(storedId, title, chatProfile ?: owner.profile))
     }
     private fun saveComposer() {
@@ -240,7 +321,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             snapshotFlow { composerSlot?.let { Triple(opened, it, snapshot()) } }.collectLatest { change ->
                 if (change == null) return@collectLatest
                 delay(300)
-                if (isOpen && change.first == opened && change.second == composerSlot) {
+                if (isOpen && change.first == opened && change.second == composerSlot && change.third == snapshot()) {
                     threadOwner?.let { memory.save(it, change.second, change.third) }
                 }
             }
@@ -316,15 +397,22 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
     }
 
-    fun openNew(cwd: String? = null) = prepareLocalDraft(cwd)
+    fun openNew(cwd: String? = null) = openLocal(ComposerSlot.Fresh(java.util.UUID.randomUUID().toString()), cwd)
 
     fun prepareLocalDraft(cwd: String? = null) {
+        val owner = activeOwner()
+        val slot = memory.localSlot(owner)
+        if (dictationDelivery.protects(DictationAddress(owner, slot))) openNew(cwd) else openLocal(slot, cwd)
+    }
+
+    private fun openLocal(slot: ComposerSlot, cwd: String?) {
         close()
         isOpen = true
         boundOwner = activeOwner()
         graph.page = null
         title = tr(R.string.chatstate_new_chat)
-        composerSlot = ComposerSlot.Local
+        composerSlot = slot
+        memory.selectLocal(activeOwner(), slot)
         restoreComposer()
         if (cwd != null) draftCwd = cwd
         remember()
@@ -334,7 +422,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val owner = activeOwner()
         if (isOpen && boundOwner == owner) return
         val last = memory.last(owner)
-        if (last?.id != null) open(last.id, last.title, last.profile) else prepareLocalDraft()
+        if (last?.id != null) open(last.id, last.title, last.profile) else openLocal(memory.localSlot(owner), null)
     }
 
     fun leaveDevice() = close()
@@ -355,7 +443,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             runtimeId = runtime
             r.str("stored_session_id")?.let { id ->
                 if (composerSlot == ComposerSlot.PendingBot) resolveBot(id) else {
-                    if (composerSlot == ComposerSlot.Local && pendingSend != null) threadOwner?.let { memory.save(it, ComposerSlot.Local, LocalComposer()) }
+                    if (pendingSend != null) threadOwner?.let { owner -> composerSlot?.let { slot ->
+                        memory.save(owner, slot, LocalComposer())
+                        if (slot == memory.localSlot(owner)) memory.selectLocal(owner, ComposerSlot.Local)
+                    } }
                     composerSlot = ComposerSlot.Stored(id)
                 }
             }
@@ -372,6 +463,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     fun close() {
         // Leaving a chat: what came in while it was on screen was read.
         if (!isOpen) return
+        threadOwner?.let { owner -> composerSlot?.let { dictationDelivery.leaving(DictationAddress(owner, it)) } }
         saveComposer()
         remember()
         storedId?.let { id -> writeCache(id); if (boundOwner == activeOwner()) graph.chats.markSeen(id) }
@@ -563,9 +655,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (text.isEmpty() && attachments.isEmpty()) return
         if (workerChat) { addSystem(tr(R.string.chatstate_worker_no_messages, agentName)); return }
         if (!client.connected.value) return // Still editable; reconnect alone is not consent to send.
-        if (!isOpen || boundOwner != activeOwner() || pendingSend != null || sending != null) return
-        if (runtimeId == null && composerSlot != ComposerSlot.Local && storedId == null) return // no send target yet
-        if (attachments.isEmpty() && text.lowercase() in setOf("/new", "/reset")) { draft = ""; prepareLocalDraft(); return }
+        if (!isOpen || boundOwner != activeOwner() || pendingSend != null || sending != null || dictationDelivery.transmittingHere()) return
+        if (runtimeId == null && composerSlot == ComposerSlot.PendingBot) return // no send target yet
+        if (attachments.isEmpty() && text.lowercase() in setOf("/new", "/reset")) { draft = ""; openNew(); return }
         val original = LocalComposer.capture(draftField, attachments, draftCwd)
         sending = original
         draft = ""
@@ -763,32 +855,35 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
     }
 
-    /** Stages each attachment: images via image.attach_bytes, other files via file.attach (prompt carries its @file: ref). */
+    /** Shared attachment staging. Callers own the target session, validity checks and presentation of errors. */
+    internal suspend fun stageDictation(draft: LocalComposer, sid: String, call: suspend (String, JsonObject, Long) -> JsonElement) =
+        stageAttachments(draft.text.trim(), draft.attachments(), sid, call)
+
+    private suspend fun stageAttachments(text: String, files: List<Attachment>, sid: String,
+        call: suspend (String, JsonObject, Long) -> JsonElement): String {
+        val refs = mutableListOf<String>()
+        for (a in files) {
+            val bytes = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(a.uri)?.use { it.readBytes() } } ?: throw java.io.FileNotFoundException(a.name)
+            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            if (a.isImage) {
+                call("image.attach_bytes", buildJsonObject { put("session_id", sid); put("content_base64", b64); put("filename", a.name) }, 120_000)
+            } else {
+                val r = call("file.attach", buildJsonObject {
+                    put("session_id", sid); put("data_url", "data:${a.mime};base64,$b64"); put("name", a.name); put("path", "")
+                }, 120_000).obj()
+                refs += requireNotNull(r?.str("ref_text")?.takeIf { it.startsWith("@file:") } ?: r?.str("path")?.let { "@file:$it" })
+            }
+        }
+        return (listOf(text) + refs).filter { it.isNotBlank() }.joinToString("\n")
+    }
     private suspend fun uploadAttachments(text: String, files: List<Attachment>): String? {
         if (files.isEmpty()) return text
         val sid = runtimeId ?: return null
-        val refs = mutableListOf<String>()
         statusText = tr(R.string.chatstate_uploading)
-        try {
-            for (a in files) {
-                val bytes = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(a.uri)?.use { it.readBytes() } } ?: throw java.io.FileNotFoundException(a.name)
-                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                if (a.isImage) {
-                    rpc("image.attach_bytes", buildJsonObject { put("session_id", sid); put("content_base64", b64); put("filename", a.name) }, timeoutMs = 120_000)
-                } else {
-                    val r = rpc("file.attach", buildJsonObject {
-                        put("session_id", sid); put("data_url", "data:${a.mime};base64,$b64"); put("name", a.name); put("path", "")
-                    }, timeoutMs = 120_000).obj()
-                    (r?.str("ref_text")?.takeIf { it.startsWith("@file:") } ?: r?.str("path")?.let { "@file:$it" })?.let(refs::add)
-                }
-            }
-        } catch (e: Exception) {
+        return try { stageAttachments(text, files, sid, ::rpc) } catch (e: Exception) {
             if (currentCoroutineContext().isActive) addSystem(tr(R.string.chatstate_upload_failed, e.message.toString()), error = true)
-            return null
-        } finally {
-            if (currentCoroutineContext().isActive) statusText = null
-        }
-        return (listOf(text) + refs).filter { it.isNotBlank() }.joinToString("\n")
+            null
+        } finally { if (currentCoroutineContext().isActive) statusText = null }
     }
 
     // ---- slash commands ----
