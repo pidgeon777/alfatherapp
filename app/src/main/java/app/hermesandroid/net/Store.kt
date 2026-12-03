@@ -89,6 +89,10 @@ class Store(context: Context, private val encrypted: Boolean = true) {
         return if (hasPassword && !user.isNullOrBlank()) JSONArray(listOf("password", user)).toString() else null
     }
 
+    /** Re-evaluate the *current* credentials, not the principal retained for a signed-out slot. */
+    internal fun recordingPrincipal(id: String): String? = principal(read("$id:user"),
+        !read("$id:pass").isNullOrEmpty(), read("$id:oauth"))
+
     // Older slots have no saved principal. Infer one only while their credential still proves its kind.
     private fun savedPrincipal(id: String): String? {
         if (prefs.contains("$id:principal")) return read("$id:principal")

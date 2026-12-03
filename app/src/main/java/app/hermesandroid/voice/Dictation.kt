@@ -68,6 +68,14 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
     fun stopComposer(jobId: String) { pending[jobId]?.takeIf { it.kind == Kind.Composer }?.let(::stop) }
     fun cancelComposer(jobId: String) { pending[jobId]?.takeIf { it.kind == Kind.Composer }?.let(::cancel) }
 
+    /** Observation performs no upload. Call retry/discard only after an explicit user choice.
+     * Retry delivers text to the caller for review; it never sends a chat message. */
+    suspend fun recoverableRecordings(): List<RecoverableRecording> =
+        RecordingRecovery(context, HermesAudioUpload(graph)).list()
+    suspend fun retryRecording(id: String, onTranscript: (String) -> Unit) =
+        RecordingRecovery(context, HermesAudioUpload(graph)).retry(id, onTranscript)
+    suspend fun discardRecording(id: String) = RecordingRecovery(context, HermesAudioUpload(graph)).discard(id)
+
     // The assistant is one-shot. Its controls cannot cancel a manual job.
     fun cancelAssistant() { pending["assistant"]?.takeIf { it.kind == Kind.Assistant }?.let(::cancel) }
     fun listenOnce(onText: (String) -> Unit, onFinal: (String) -> Unit) {
@@ -115,7 +123,7 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
         try {
             s.capture = when (if (kind == Kind.Assistant) "phone" else graph.store.dictation) {
                 "phone" -> PhoneCapture(context, graph.store.speechTag, kind == Kind.Assistant, events)
-                "hermes" -> HermesCapture(graph, context, events)
+                "hermes" -> HermesCapture(graph, context, events, jobId = id)
                 else -> throw IllegalStateException(tr(R.string.dictation_no_recognizer))
             }
             graph.wake.yieldMic {

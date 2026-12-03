@@ -2,5 +2,9 @@
     <string name="manual_mic_busy">The microphone is in use.</string>
     <string name="manual_mic_interrupted">Recording was interrupted. Try again.</string>
     <string name="manual_target_changed">The recording’s original device is no longer active or signed in. Record again on that device.</string>
-    <string name="manual_spool_full">Recording storage is full. Try a shorter recording.</string>
+    <string name="manual_spool_full">Not enough free storage. Free some space and record again.</string>
+    <string name="manual_recording_invalid">Part of the recording is missing or damaged. Record again.</string>
+    <string name="manual_storage_error">Could not save the complete recording. Check free storage and record again.</string>
+    <string name="manual_saved_retry">%1$s Audio saved privately for the original account. Retry explicitly or discard it; nothing will be resent automatically.</string>
+    <string name="manual_recording_busy">This recording is already being processed.</string>
 </resources>

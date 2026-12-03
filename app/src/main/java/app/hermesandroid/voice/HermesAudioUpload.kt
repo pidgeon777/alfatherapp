@@ -7,11 +7,14 @@ import app.hermesandroid.net.obj
 import app.hermesandroid.net.parseHeaders
 import app.hermesandroid.net.str
 import app.hermesandroid.tr
+import java.io.DataInputStream
 import java.io.File
 import java.io.FilterOutputStream
 import java.io.IOException
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import okhttp3.Call
@@ -27,8 +30,16 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** Same JSON contract as the dashboard, emitted on OkHttp's worker with bounded memory. */
-internal class SpoolBody(private val pcm: File) : RequestBody() {
-    private val size = pcm.length().also { require(it in 1..Int.MAX_VALUE.toLong()-44) }.toInt()
+internal class SpoolBody(private val file: File) : RequestBody() {
+    private val size = (file.length() - 44L).also {
+        require(it in 2..MAX_PART_PCM.toLong() && it % 2 == 0L) { "Invalid WAV part length" }
+    }.toInt()
+    private val header = wavHeader(size)
+    private fun checkHeader(input: DataInputStream) {
+        val original = ByteArray(header.size); input.readFully(original)
+        if (!original.contentEquals(header)) throw IOException(tr(R.string.manual_recording_invalid))
+    }
+    init { DataInputStream(file.inputStream()).use(::checkHeader) }
     private val prefix = """{"data_url":"data:audio/wav;base64,"""
     private val suffix = """","mime_type":"audio/wav"}"""
     override fun contentType() = "application/json".toMediaType()
@@ -41,8 +52,17 @@ internal class SpoolBody(private val pcm: File) : RequestBody() {
             override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
         }
         Base64.getEncoder().wrap(borrowed).use { encoded ->
-            encoded.write(wavHeader(size)); pcm.inputStream().use { input ->
-                if (input.copyTo(encoded) != size.toLong()) throw IOException("Recording size changed")
+            DataInputStream(file.inputStream()).use { input ->
+                checkHeader(input)
+                encoded.write(header)
+                // Never send more than the admitted bytes, even if a cache file changes mid-read.
+                val buf = ByteArray(8192); var left = size
+                while (left > 0) {
+                    val n = input.read(buf, 0, minOf(left, buf.size))
+                    if (n <= 0) throw IOException(tr(R.string.manual_recording_invalid))
+                    encoded.write(buf, 0, n); left -= n
+                }
+                if (input.read() != -1) throw IOException(tr(R.string.manual_recording_invalid))
             }
         }
         sink.writeUtf8(suffix)
@@ -50,19 +70,27 @@ internal class SpoolBody(private val pcm: File) : RequestBody() {
 }
 
 /** Never let the active-dashboard HTTP interceptor or a redirect retarget an audio body. */
-internal class HermesAudioUpload(private val graph: AppGraph) {
+internal class HermesAudioUpload(private val graph: AppGraph, private val calls: Call.Factory = http) {
     private val store = graph.store
     private val dashboard = store.activeId
     private val base = store.baseUrl
-    private val path = graph.client.withProfile("/api/audio/transcribe", graph.chat.chatProfile ?: graph.profile)
-    private fun verifyTarget() {
+    private val profile = graph.chat.chatProfile ?: graph.profile
+    private val path = graph.client.withProfile("/api/audio/transcribe", profile)
+    private val account = store.recordingPrincipal(dashboard)
+    val origin: String = org.json.JSONArray(listOf(dashboard, base, account, profile)).toString()
+    internal fun verifyTarget() {
         check(dashboard.isNotBlank() && base.isNotBlank() && store.activeId == dashboard && store.baseUrl == base &&
-            store.hasCredentials(dashboard)) { tr(R.string.manual_target_changed) }
+            account != null && store.recordingPrincipal(dashboard) == account &&
+            (graph.chat.chatProfile ?: graph.profile) == profile && store.hasCredentials(dashboard)) { tr(R.string.manual_target_changed) }
     }
     init { verifyTarget() }
 
     /** Credentials are sampled on the main looper with the identity check, before immutable request construction. */
     suspend fun transcribe(file: File): String {
+        verifyTarget()
+        val body = withContext(Dispatchers.IO) {
+            try { SpoolBody(file) } catch (e: Exception) { throw IOException(tr(R.string.manual_recording_invalid), e) }
+        }
         verifyTarget()
         val url = (base.trimEnd('/') + path).toHttpUrlOrNull() ?: error(tr(R.string.manual_target_changed))
         val b = Request.Builder().url(url)
@@ -76,7 +104,7 @@ internal class HermesAudioUpload(private val graph: AppGraph) {
         if (cookies.isNotBlank()) b.header("Cookie", cookies)
         if (!oauth.isNullOrBlank()) b.header("Authorization", "Bearer $oauth")
         verifyTarget()
-        val call = http.newCall(b.post(SpoolBody(file)).tag(DestinationGuard::class.java, DestinationGuard(::verifyTarget)).build())
+        val call = calls.newCall(b.post(body).tag(DestinationGuard::class.java, DestinationGuard(::verifyTarget)).build())
         val transcript = suspendCancellableCoroutine<String> { continuation ->
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {

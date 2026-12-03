@@ -30,7 +30,7 @@ class HermesAudioUploadTest {
             val id = s.addDashboard(); val url = a.url("/").toString()
             s.baseUrl = url; s.username = "fixture"; s.password = "fixture"; s.cookies = "sid=onlyA; Path=/"
             val upload = HermesAudioUpload(graph)
-            val file = File.createTempFile("pcm", ".pcm", app.cacheDir).apply { writeBytes(ByteArray(8192)) }
+            val file = File.createTempFile("wav", ".wav", app.cacheDir).apply { writeBytes(wav(ByteArray(8192))) }
             try {
                 a.enqueue(MockResponse.Builder().body("""{"transcript":"hello"}""").build())
                 assertEquals("hello", upload.transcribe(file))

@@ -2,5 +2,9 @@
     <string name="manual_mic_busy">El micrófono está en uso.</string>
     <string name="manual_mic_interrupted">Se interrumpió la grabación. Inténtalo de nuevo.</string>
     <string name="manual_target_changed">El dispositivo original ya no está activo o se ha cerrado su sesión. Vuelve a grabar en ese dispositivo.</string>
-    <string name="manual_spool_full">No hay espacio para seguir grabando. Prueba con una grabación más corta.</string>
+    <string name="manual_spool_full">No hay espacio para seguir grabando. Libera espacio y vuelve a grabar.</string>
+    <string name="manual_recording_invalid">Falta una parte de la grabación o está dañada. Vuelve a grabar.</string>
+    <string name="manual_storage_error">No se pudo guardar la grabación completa. Comprueba el espacio libre y vuelve a grabar.</string>
+    <string name="manual_saved_retry">%1$s Audio guardado de forma privada para la cuenta original. Puedes reintentarlo o descartarlo; no se reenviará automáticamente.</string>
+    <string name="manual_recording_busy">Esta grabación ya se está procesando.</string>
 </resources>

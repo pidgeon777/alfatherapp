@@ -31,6 +31,26 @@ class HermesLongCaptureTest {
         while (!predicate() && System.nanoTime() < deadline) { shadowOf(Looper.getMainLooper()).idle(); Thread.sleep(5) }
         assertTrue("Timed out waiting for capture transition", predicate())
     }
+    @Test fun recordingPastOldFileQuotaKeepsMicrophoneUntilUserStopsIt() {
+        val app = RuntimeEnvironment.getApplication() as HermesApp
+        val store = Store(app, false); val graph = AppGraph(app, store); val d = graph.dictation
+        store.addDashboard(); store.baseUrl = "https://capture.invalid"; store.username = "fixture"
+        store.password = "fixture"; store.cookies = "sid=fixture; Path=/"; store.dictation = "hermes"
+        val count = AtomicLong(); val target = 66L * 1024 * 1024; val errors = mutableListOf<String>()
+        ShadowAudioRecord.setSource(object : ShadowAudioRecord.AudioRecordSource {
+            override fun readInByteArray(bytes: ByteArray, offset: Int, size: Int, blocking: Boolean): Int {
+                if (count.get() >= target) return 0
+                count.addAndGet(size.toLong()); return size
+            }
+        })
+        try {
+            assertTrue(d.startComposer("large", { fail("partial") }, { fail("final before stop") }, errors::add))
+            until { count.get() >= target || errors.isNotEmpty() }
+            assertEquals(emptyList<String>(), errors); assertEquals("large", d.composerRecordingId)
+            d.cancelComposer("large"); until { !d.micReserved }
+            assertTrue(errors.isEmpty())
+        } finally { d.cancelComposer("large"); ShadowAudioRecord.clearSource(); graph.scope.cancel() }
+    }
     @Test fun physicalCaptureRunsPastTwoMinutesAndReleasesBeforeHttpResponse() {
         val app = RuntimeEnvironment.getApplication() as HermesApp
         val store = Store(app, false); val graph = AppGraph(app, store); val d = graph.dictation
@@ -58,12 +78,12 @@ class HermesLongCaptureTest {
                 assertEquals(0, server.requestCount); assertTrue(finals.isEmpty())
                 d.stopComposer("A"); until { d.composerRecordingId == null }
                 assertTrue(d.startComposer("B", {}, { fail("B not stopped") }, { errors.add(it) }))
-                assertTrue(request.await(10, TimeUnit.SECONDS)); reply.countDown(); until { finals.isNotEmpty() || errors.isNotEmpty() }
+                until { request.count == 0L }; reply.countDown(); until { finals.isNotEmpty() || errors.isNotEmpty() }
                 assertEquals(emptyList<String>(), errors); assertEquals(listOf("captured"), finals)
                 assertEquals("B", d.composerRecordingId)
                 d.cancelComposer("B"); until { d.composerRecordingId == null }
                 assertEquals(1, server.requestCount)
-                assertTrue(app.cacheDir.resolve("manual-voice").listFiles().orEmpty().isEmpty())
+                until { app.noBackupFilesDir.resolve("manual-voice").listFiles().orEmpty().isEmpty() }
             } finally { reply.countDown(); ShadowAudioRecord.clearSource(); graph.scope.cancel() }
         }
     }

@@ -14,10 +14,19 @@ import org.junit.rules.TemporaryFolder
 
 class SpoolBodyTest {
     @get:Rule val folder = TemporaryFolder()
+    @Test fun rejectsBodyLargerThanOneSafeRequest() {
+        val file = folder.newFile()
+        java.io.RandomAccessFile(file, "rw").use { it.setLength(8L * 1024 * 1024) }
+        assertThrows(IllegalArgumentException::class.java) { SpoolBody(file) }
+    }
+    @Test fun rejectsHalfSample() {
+        val file = folder.newFile().apply { writeBytes(wav(ByteArray(3))) }
+        assertThrows(IllegalArgumentException::class.java) { SpoolBody(file) }
+    }
     @Test fun streamsExactDashboardJsonForMoreThanTwoMinutesOfPcm() {
         val file = folder.newFile()
         val frame = ByteArray(32_000) { (it % 127).toByte() }
-        file.outputStream().use { out -> repeat(125) { out.write(frame) } }
+        file.outputStream().use { out -> out.write(wavHeader(frame.size * 125)); repeat(125) { out.write(frame) } }
         val body = SpoolBody(file)
         val sink = Buffer(); body.writeTo(sink)
         assertEquals(sink.size, body.contentLength())
@@ -25,6 +34,6 @@ class SpoolBodyTest {
         assertEquals("audio/wav", obj.getValue("mime_type").jsonPrimitive.content)
         val data = obj.getValue("data_url").jsonPrimitive.content
         assertTrue(data.startsWith("data:audio/wav;base64,"))
-        assertArrayEquals(wav(file.readBytes()), Base64.getDecoder().decode(data.substringAfter(',')))
+        assertArrayEquals(file.readBytes(), Base64.getDecoder().decode(data.substringAfter(',')))
     }
 }
