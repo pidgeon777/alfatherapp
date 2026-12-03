@@ -2,6 +2,7 @@ package app.hermesandroid.voice
 
 import app.hermesandroid.HermesApp
 import app.hermesandroid.AppGraph
+import app.hermesandroid.login.VerifiedConnection
 import app.hermesandroid.net.Store
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -23,6 +24,26 @@ import org.robolectric.annotation.ConscryptMode
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class HermesAudioUploadTest {
     private val app get() = RuntimeEnvironment.getApplication() as HermesApp
+    @Test fun recoveryRequiresTheVerifiedOAuthSubjectBoundToThisSlot() {
+        fun token(provider: String, user: String, access: String) =
+            """{"provider":"$provider","user_id":"$user","access_token":"$access"}"""
+        val s = Store(app, false)
+        val original = token("work", "alice", "fixture")
+        val id = s.commitConnection(null, VerifiedConnection(
+            "https://fixture.invalid", "alice", "", "", "", "", original), true)
+        val graph = AppGraph(app, s)
+        val target = HermesAudioUpload(graph)
+        s.oauthTokens = token("work", "alice", "renewed")
+        target.verifyTarget()
+        for (invalid in listOf(token("home", "alice", "other"), token("work", "bob", "other"), token("work", "alice", ""))) {
+            s.oauthTokens = invalid
+            assertNull(s.currentOAuthIdentity(id))
+            assertNull("Cannot claim a saved WAV with an unverified credential", s.recordingPrincipal(id))
+            assertTrue(runCatching { target.verifyTarget() }.isFailure)
+            assertTrue(runCatching { HermesAudioUpload(graph) }.isFailure)
+        }
+    }
+
     @Test fun activeDeviceBindingCookiesAndRedirects() = runBlocking {
         MockWebServer().use { a -> MockWebServer().use { b ->
             a.start(); b.start()

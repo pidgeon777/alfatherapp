@@ -107,8 +107,20 @@ class Store(context: Context, private val encrypted: Boolean = true) {
     }
 
     /** Re-evaluate the *current* credentials, not the principal retained for a signed-out slot. */
-    internal fun recordingPrincipal(id: String): String? = principal(read("$id:user"),
-        !read("$id:pass").isNullOrEmpty(), read("$id:oauth"))
+    internal fun recordingPrincipal(id: String): String? = when {
+        id != activeId || id.isBlank() -> null
+        usesOAuth(id) -> currentOAuthIdentity(id)?.slotKey()
+        else -> principal(read("$id:user"), !read("$id:pass").isNullOrEmpty(), null)
+    }
+
+    // SharedPreferences also notifies for reconnects and sign-outs made by another Store instance.
+    // Only invalidate identity-dependent views, not every cookie or settings update.
+    internal val identityChanges = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    private val identityListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == "active" || key.substringAfterLast(':') in setOf("user", "url", "oauth", "principal", "pass"))
+            identityChanges.value++
+    }
+    init { prefs.registerOnSharedPreferenceChangeListener(identityListener) }
 
     // Older slots have no saved principal. Infer one only while their credential still proves its kind.
     private fun savedPrincipal(id: String): String? {

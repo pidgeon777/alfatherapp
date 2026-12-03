@@ -58,6 +58,30 @@ class HermesPartsTest {
     @Test fun diskReserveExhaustionIsAnExplicitFailureWithoutUpload() = exercise(Case.LOW_SPACE)
     @Test fun truncatedEvenLengthPartCannotMasqueradeAsComplete() = exercise(Case.CORRUPT)
 
+    @Test fun failedDurableHandoffKeepsAudioAndCheckpointUntilReviewedAfterRestart() = runBlocking {
+        val store = Store(app, false)
+        store.addDashboard(); store.baseUrl = "https://fixture.invalid"; store.username = "fixture"
+        store.password = "fixture"; store.cookies = "sid=fixture; Path=/"
+        val graph = AppGraph(app, store)
+        val calls = AtomicInteger()
+        val transport = OkHttpClient.Builder().addInterceptor { chain ->
+            calls.incrementAndGet()
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body("""{"transcript":"Words survive the failed handoff"}""".toResponseBody()).build()
+        }.build()
+        val target = HermesAudioUpload(graph, transport); val recovery = RecordingRecovery(app, target)
+        val spool = CaptureSpool(app.cacheDir); spool.append(ByteArray(8192) { 16 }, 8192); spool.sealPart()
+        val entry = recovery.prepare(spool, "job-origin"); recovery.unlock(entry)
+        val failed = runCatching { recovery.retry(entry.id) { throw java.io.IOException("Simulated disk failure") } }
+        assertTrue(failed.exceptionOrNull() is java.io.IOException)
+        val reopened = RecordingRecovery(app, HermesAudioUpload(graph, transport))
+        assertEquals(entry.id, reopened.list().single().id); assertEquals(1, calls.get())
+        val review = mutableListOf<String>(); reopened.retry(entry.id, review::add)
+        assertEquals(listOf("Words survive the failed handoff"), review)
+        assertTrue(reopened.list().isEmpty()); assertEquals("Checkpoint must not be uploaded twice", 1, calls.get())
+        graph.scope.cancel()
+    }
+
     private fun exercise(case: Case) {
         val store = Store(app, false); val graph = AppGraph(app, store)
         store.addDashboard(); store.baseUrl = "https://capture.invalid"; store.username = "fixture"

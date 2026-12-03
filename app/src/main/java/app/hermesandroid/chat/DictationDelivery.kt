@@ -6,6 +6,8 @@ import app.hermesandroid.net.bool
 import app.hermesandroid.net.obj
 import app.hermesandroid.net.str
 import java.util.UUID
+import app.hermesandroid.voice.RecoverableRecording
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 
@@ -22,7 +24,7 @@ import kotlinx.serialization.json.*
     val account: DictationAccount?, val epoch: Int?, val council: Boolean, val busy: BusyAction,
     val phoneControl: Boolean, val worker: Boolean,
 )
-internal enum class RecoveryReason { Conflict, CheckChat, UnknownOutcome, LocalDraft, UnconfirmedSpeech }
+internal enum class RecoveryReason { Conflict, CheckChat, UnknownOutcome, LocalDraft, UnconfirmedSpeech, RecordingReview }
 @kotlinx.serialization.Serializable internal data class DictationRecovery(val jobId: String, val origin: DictationOrigin, val result: LocalComposer, val reason: RecoveryReason)
 
 /** Graph.chat owns this object, NOT the recording composable or its view scope. Call on main.
@@ -51,7 +53,51 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
     }
     private val saved = mutableStateListOf<DictationRecovery>().apply { addAll(memory.recoveries()) }
     /** Recovery is never an outbox. UI may show/copy the full result or open its ORIGINAL draft on request. */
-    private fun ownsRecovery(item: DictationRecovery) = item.origin.account?.identified == true && chat.sameDictationAccount(item.origin)
+    internal data class Shelf(val account: DictationAccount, val owner: ChatOwner)
+    val identityChanges get() = chat.graph.store.identityChanges
+    private val profile get() = chat.chatProfile ?: chat.graph.profile
+    fun shelf(): Shelf? {
+        val account = chat.dictationAccount()?.takeIf { it.identified && chat.graph.store.hasCredentials } ?: return null
+        return Shelf(account, ChatOwner(account.dashboard, profile))
+    }
+    private fun Shelf.owns(origin: DictationOrigin) = account == origin.account && owner == origin.address.owner
+    private fun ownsRecovery(item: DictationRecovery) = shelf()?.owns(item.origin) == true
+    fun results(scope: Shelf) = saved.filter { scope.owns(it.origin) }
+    internal data class Audio(val recording: RecoverableRecording, val origin: DictationOrigin)
+    private val working = mutableStateMapOf<String, Boolean>()
+    fun processing(id: String) = id in working
+    suspend fun audio(scope: Shelf): List<Audio> {
+        if (scope != shelf()) return emptyList()
+        val recordings = chat.graph.dictation.recoverableRecordings()
+        return recordings.mapNotNull { entry ->
+            // Old manifests have a verified audio target but no chat address. Never infer one.
+            val origin = entry.chatOrigin?.let { runCatching { Json.decodeFromString<DictationOrigin>(it) }.getOrNull() }
+                ?: DictationOrigin(DictationAddress(scope.owner, ComposerSlot.UnknownRecording), LocalComposer(), "",
+                    scope.account, null, false, BusyAction.Queue, false, false)
+            if (scope.owns(origin)) Audio(entry, origin) else null
+        }.takeIf { scope == shelf() }.orEmpty()
+    }
+    /** One explicit shelf action, held by the graph across navigation/recomposition. No composer or RPC path. */
+    fun act(scope: Shelf, item: Audio, discard: Boolean) {
+        val id = item.recording.id
+        if (scope != shelf() || !scope.owns(item.origin) || id in working) return
+        working[id] = true
+        chat.graph.scope.launch {
+            try {
+                check(scope == shelf())
+                if (discard) chat.graph.dictation.discardRecording(id)
+                else chat.graph.dictation.retryRecording(id) { words ->
+                    check(scope == shelf() && words.isNotBlank())
+                    val review = DictationRecovery("audio:$id", item.origin, LocalComposer(text = words), RecoveryReason.RecordingReview)
+                    memory.keepRecordingReview(review) // commit off-main BEFORE acknowledging the WAV
+                    saved.removeAll { it.jobId == review.jobId }; saved += review
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                if (scope == shelf()) chat.graph.notify(app.hermesandroid.tr(app.hermesandroid.R.string.dictation_audio_failed))
+            } finally { working.remove(id) }
+        }
+    }
     val recoveries: List<DictationRecovery> get() = saved.filter(::ownsRecovery)
     fun dismiss(jobId: String) { if (saved.removeAll { it.jobId == jobId && ownsRecovery(it) }) memory.dismiss(jobId) }
     fun openRecovery(jobId: String): Boolean = recoveries.firstOrNull { it.jobId == jobId }?.let { chat.openDictationOrigin(it.origin) } ?: false

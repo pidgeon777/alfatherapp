@@ -11,9 +11,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 
 /** Metadata only. No path, playback handle, credentials or automatic action is exposed to the UI. */
-data class RecoverableRecording(val id: String, val jobId: String, val parts: Long)
+data class RecoverableRecording(val id: String, val jobId: String, val parts: Long, val chatOrigin: String? = null, val recordedAt: Long = 0)
 
 internal class RecordingRecovery(context: Context, private val target: HermesAudioUpload) {
     private val root = File(context.noBackupFilesDir, "manual-voice")
@@ -21,7 +23,8 @@ internal class RecordingRecovery(context: Context, private val target: HermesAud
 
     // Active jobs are excluded from recovery even while their manifest is visible. After process death,
     // an unacknowledged request remains available, but only an explicit retry can submit it again.
-    private companion object {
+    companion object {
+        val changes = MutableStateFlow(0L)
         val busy = mutableSetOf<File>()
         fun claim(dir: File) = synchronized(busy) { busy.add(dir) }
         fun release(dir: File) = synchronized(busy) { busy.remove(dir) }
@@ -33,7 +36,8 @@ internal class RecordingRecovery(context: Context, private val target: HermesAud
         if (!File(dir, "ready.json").isFile) return null
         val data = JSONObject(manifest(dir).openRead().bufferedReader().use { it.readText() })
         if (data.getString("origin") != origin) return null
-        return RecoverableRecording(dir.name, data.getString("job"), data.getLong("parts").also { check(it > 0) })
+        return RecoverableRecording(dir.name, data.getString("job"), data.getLong("parts").also { check(it > 0) },
+            data.optString("chat").takeIf { it.isNotBlank() }, File(dir, "ready.json").lastModified())
     }
     private fun persist(file: AtomicFile, text: String) {
         val stream = file.startWrite()
@@ -50,12 +54,12 @@ internal class RecordingRecovery(context: Context, private val target: HermesAud
     }
 
     /** Establish the recovery marker before the first request. Called on IO only. */
-    fun prepare(spool: CaptureSpool, jobId: String): RecoverableRecording {
+    fun prepare(spool: CaptureSpool, jobId: String, chatOrigin: String? = null): RecoverableRecording {
         if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) throw IOException(tr(R.string.manual_storage_error))
         val destination = File(root, spool.dir.name)
         check(claim(destination))
         try {
-            persist(manifest(spool.dir), JSONObject().put("origin", origin).put("job", jobId).put("parts", spool.count).toString())
+            persist(manifest(spool.dir), JSONObject().put("origin", origin).put("job", jobId).put("parts", spool.count).putOpt("chat", chatOrigin).toString())
             spool.promote(destination)
             return RecoverableRecording(spool.dir.name, jobId, spool.count)
         } catch (e: Exception) { manifest(spool.dir).delete(); release(destination); throw e }
@@ -71,12 +75,12 @@ internal class RecordingRecovery(context: Context, private val target: HermesAud
         } catch (e: Exception) { release(dir); throw e }
     }
 
-    suspend fun retry(id: String, onTranscript: (String) -> Unit) {
+    suspend fun retry(id: String, onTranscript: suspend (String) -> Unit) {
         val entry = take(id)
         try {
             val text = complete(entry)
             // One main-loop action: never return text across an account change during cleanup.
-            withContext(Dispatchers.Main.immediate) { target.verifyTarget(); onTranscript(text) }
+            withContext(Dispatchers.Main.immediate) { target.verifyTarget(); onTranscript(text); target.verifyTarget() }
             consume(entry)
         } finally { unlock(entry) }
     }
@@ -104,7 +108,10 @@ internal class RecordingRecovery(context: Context, private val target: HermesAud
     suspend fun consume(entry: RecoverableRecording) {
         withContext(NonCancellable + Dispatchers.IO) { erase(entry) }
     }
-    fun unlock(entry: RecoverableRecording) = release(File(root, entry.id))
+    fun unlock(entry: RecoverableRecording) {
+        release(File(root, entry.id))
+        changes.update { it + 1 }
+    }
 
     suspend fun discard(id: String) {
         val entry = take(id)

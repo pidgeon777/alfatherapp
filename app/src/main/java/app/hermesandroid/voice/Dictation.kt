@@ -65,6 +65,9 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
     fun startComposer(jobId: String, onPartial: (String) -> Unit, onFinal: (String) -> Unit,
                       onFailure: (String) -> Unit): Boolean =
         admit(jobId, Kind.Composer, onPartial, onFinal, onFailure)
+    internal fun startComposerAt(jobId: String, chatOrigin: String, onPartial: (String) -> Unit,
+                                 onFinal: (String) -> Unit, onFailure: (String) -> Unit): Boolean =
+        admit(jobId, Kind.Composer, onPartial, onFinal, onFailure, chatOrigin)
     fun stopComposer(jobId: String) { pending[jobId]?.takeIf { it.kind == Kind.Composer }?.let(::stop) }
     fun cancelComposer(jobId: String) { pending[jobId]?.takeIf { it.kind == Kind.Composer }?.let(::cancel) }
 
@@ -72,14 +75,14 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
      * Retry delivers text to the caller for review; it never sends a chat message. */
     suspend fun recoverableRecordings(): List<RecoverableRecording> =
         RecordingRecovery(context, HermesAudioUpload(graph)).list()
-    suspend fun retryRecording(id: String, onTranscript: (String) -> Unit) =
+    suspend fun retryRecording(id: String, onTranscript: suspend (String) -> Unit) =
         RecordingRecovery(context, HermesAudioUpload(graph)).retry(id, onTranscript)
     suspend fun discardRecording(id: String) = RecordingRecovery(context, HermesAudioUpload(graph)).discard(id)
 
     // The assistant is one-shot. Its controls cannot cancel a manual job.
     fun cancelAssistant() { pending["assistant"]?.takeIf { it.kind == Kind.Assistant }?.let(::cancel) }
     fun listenOnce(onText: (String) -> Unit, onFinal: (String) -> Unit) {
-        if (!admit("assistant", Kind.Assistant, onText, onFinal) { error = it; onFinal("") }) onFinal("")
+        if (!admit("assistant", Kind.Assistant, onText, onFinal, failure = { error = it; onFinal("") })) onFinal("")
     }
 
     private fun release(s: Session) {
@@ -104,7 +107,7 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
     }
 
     private fun admit(id: String, kind: Kind, partial: (String) -> Unit, final: (String) -> Unit,
-                      failure: (String) -> Unit): Boolean {
+                      failure: (String) -> Unit, chatOrigin: String? = null): Boolean {
         if (id.isBlank() || owner != null || id in pending || graph.liveCall.phoneMicReserved) return false
         val s = Session(id, kind, failure); pending[id] = s; owner = s; error = null
         fun current() = pending[id] === s && !s.cancelled
@@ -123,7 +126,7 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
         try {
             s.capture = when (if (kind == Kind.Assistant) "phone" else graph.store.dictation) {
                 "phone" -> PhoneCapture(context, graph.store.speechTag, kind == Kind.Assistant, events)
-                "hermes" -> HermesCapture(graph, context, events, jobId = id)
+                "hermes" -> HermesCapture(graph, context, events, jobId = id, chatOrigin = chatOrigin)
                 else -> throw IllegalStateException(tr(R.string.dictation_no_recognizer))
             }
             graph.wake.yieldMic {

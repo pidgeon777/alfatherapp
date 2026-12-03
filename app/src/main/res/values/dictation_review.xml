@@ -9,4 +9,13 @@
     <string name="dictation_review_open">Open original chat</string>
     <string name="dictation_review_dismiss">Dismiss saved result</string>
     <string name="dictation_review_close">Close saved results</string>
+    <string name="dictation_audio_title">Saved recording</string>
+    <string name="dictation_audio_saved">%1$s · Parts: %2$d. No text yet.</string>
+    <string name="dictation_audio_retry">Transcribe again for review</string>
+    <string name="dictation_audio_delete">Delete recording</string>
+    <string name="dictation_audio_confirm">Delete this recording from this device? This cannot be undone.</string>
+    <string name="dictation_audio_keep">Keep recording</string>
+    <string name="dictation_audio_delete_yes">Yes, delete this recording</string>
+    <string name="dictation_audio_review">Not sent. Review or copy this transcript.</string>
+    <string name="dictation_audio_failed">Could not finish. Check your connection and free storage, then try again.</string>
 </resources>

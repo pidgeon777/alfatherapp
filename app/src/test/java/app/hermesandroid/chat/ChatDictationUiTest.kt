@@ -19,6 +19,9 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import app.hermesandroid.AppGraph
+import app.hermesandroid.voice.CaptureSpool
+import app.hermesandroid.voice.HermesAudioUpload
+import app.hermesandroid.voice.RecordingRecovery
 import app.hermesandroid.voice.IncomingCall
 import app.hermesandroid.voice.LiveCall
 import app.hermesandroid.R
@@ -47,10 +50,10 @@ import org.robolectric.shadows.ShadowSpeechRecognizer
 class ChatDictationUiTest {
     private val host = Robolectric.buildActivity(ComponentActivity::class.java).setup()
     private val app = host.get().application as HermesApp
-    private val graph = AppGraph(app, Store(app, false).apply {
+    private var graph = AppGraph(app, Store(app, false).apply {
         commitConnection(null, VerifiedConnection("https://fixture.invalid", "account-a", "fixture", "", "", "", ""), true)
     })
-    private val chat = graph.chat
+    private val chat get() = graph.chat
     private val frames = mutableListOf<JsonObject>()
     private val clock = BroadcastFrameClock()
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob() + clock)
@@ -294,6 +297,128 @@ class ChatDictationUiTest {
         val submit = calls("prompt.submit").single(); chat.draft = "edited B"; reply(submit, """{"code":503,"message":"lost"}""", "error")
         review("uncertain", "Delivery is unconfirmed. Check the original chat before sending again.")
         assertEquals("edited B", chat.draft); assertEquals(1, calls("prompt.submit").size)
+    }
+
+    private fun visibleText(text: String) = tree().any { node -> node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == text } }
+    private fun awaitUi(description: String, ready: () -> Boolean) {
+        val end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(12)
+        while (!ready() && System.nanoTime() < end) { settle(); Thread.sleep(5) }
+        assertTrue(description, ready())
+    }
+
+    @Test fun failedHermesRecordingIsVisibleWithoutTextAndRetriesOnlyForReview() {
+        mockwebserver3.MockWebServer().use { server ->
+            server.start()
+            val store = graph.store
+            store.commitConnection(null, VerifiedConnection(server.url("/").toString(), "fixture", "pass", "", "", "sid=fixture; Path=/", ""), true)
+            // Construct a fresh graph from the authenticated local fixture; no real service or mic.
+            graph = AppGraph(app, store)
+            store.dictation = "hermes"
+            server.enqueue(mockwebserver3.MockResponse.Builder().body("""{"transcript":"Words recovered"}""").build())
+            server.enqueue(mockwebserver3.MockResponse.Builder().code(503).build())
+            val captured = java.util.concurrent.atomic.AtomicInteger()
+            org.robolectric.shadows.ShadowAudioRecord.setSource(object : org.robolectric.shadows.ShadowAudioRecord.AudioRecordSource {
+                override fun readInByteArray(bytes: ByteArray, offset: Int, size: Int, blocking: Boolean): Int {
+                    if (captured.get() >= 4 * 1024 * 1024 + 16384) return 0
+                    bytes.fill(48, offset, offset + size); captured.addAndGet(size); return size
+                }
+            })
+            try {
+                mount(); chat.draft = "original"; tap("Dictate")
+                awaitUi("Synthetic microphone recorded multiple WAV parts") { captured.get() >= 4 * 1024 * 1024 + 16384 }
+                assertEquals(0, server.requestCount); val origin = chat.composerAddress()
+                tap("Stop and send after transcription")
+                awaitUi("Audio alone makes the saved dictations shelf reachable after unlock") { visibleText("Saved dictations") }
+                assertEquals(2, server.requestCount); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
+                chat.openNew(); chat.draft = "unrelated edits"; settle(); tap("Saved dictations")
+                val release = java.util.concurrent.CountDownLatch(1)
+                server.dispatcher = object : mockwebserver3.Dispatcher() {
+                    override fun dispatch(request: mockwebserver3.RecordedRequest): mockwebserver3.MockResponse {
+                        check(release.await(15, java.util.concurrent.TimeUnit.SECONDS))
+                        return mockwebserver3.MockResponse.Builder().body("""{"transcript":"for review."}""").build()
+                    }
+                }
+                val retry = action("Transcribe again for review"); retry(); retry()
+                try {
+                    awaitUi("Exactly one retry is in flight") { server.requestCount == 3 }
+                    chat.openNew(); chat.draft = "edits made during retry"; settle()
+                } finally { release.countDown() }
+                awaitUi("Transcript can be read in the original shelf") { visibleText("Words recovered for review.") }
+                tap("Copy text"); assertEquals("Words recovered for review.", app.getSystemService(android.content.ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text)
+                assertEquals(3, server.requestCount); assertEquals("edits made during retry", chat.draft)
+                val persisted = ChatState(graph, app).dictationDelivery.recoveries.single()
+                assertEquals(origin, persisted.origin.address); assertEquals("Words recovered for review.", persisted.result.text)
+                assertTrue(calls("session.create").isEmpty()); assertTrue(calls("prompt.submit").isEmpty())
+                store.username = "replacement"; settle()
+                assertFalse(visibleText("Words recovered for review.")); assertFalse(visibleText("Copy text"))
+                assertFalse(chat.dictationDelivery.openRecovery(persisted.jobId)); chat.dictationDelivery.dismiss(persisted.jobId)
+                store.username = "fixture"; awaitUi("Restored account still has its saved review") { visibleText("Saved dictations") }
+                tap("Saved dictations"); assertTrue(visibleText("Words recovered for review."))
+            } finally { org.robolectric.shadows.ShadowAudioRecord.clearSource() }
+        }
+    }
+
+    private fun seedSavedRecording(title: String): app.hermesandroid.voice.RecoverableRecording {
+        chat.openNew(); val origin = checkNotNull(chat.captureDictation()).copy(title = title, draft = LocalComposer())
+        val spool = CaptureSpool(app.cacheDir)
+        spool.append(ByteArray(8192) { 32 }, 8192); spool.sealPart()
+        val recovery = RecordingRecovery(app, HermesAudioUpload(graph))
+        return recovery.prepare(spool, java.util.UUID.randomUUID().toString(), Json.encodeToString(origin)).also(recovery::unlock)
+    }
+
+    @Test fun restartedScreenRetainsWavWhenRetryLosesReplyOrAccountChanges() {
+        mockwebserver3.MockWebServer().use { server ->
+            server.start(); val store = graph.store
+            fun token(provider: String) = """{"provider":"$provider","user_id":"alice","access_token":"fixture"}"""
+            val good = token("work")
+            store.commitConnection(null, VerifiedConnection(server.url("/").toString(), "alice", "", "", "", "", good), true)
+            graph = AppGraph(app, store); val recording = seedSavedRecording("Original audio chat")
+            graph.scope.cancel(); graph = AppGraph(app, Store(app, false)); mount()
+            awaitUi("Reopening discovers audio without any upload") { visibleText("Saved dictations") }
+            tap("Saved dictations"); assertTrue(visibleText("Original audio chat")); assertEquals(0, server.requestCount)
+            tap("Delete recording"); tap("Keep recording")
+            val delivery = chat.dictationDelivery; val account = checkNotNull(delivery.shelf())
+            val row = runBlocking { delivery.audio(account).single() }
+            val staleRetry = action("Transcribe again for review")
+            server.enqueue(mockwebserver3.MockResponse.Builder().onResponseStart(mockwebserver3.SocketEffect.CloseSocket()).build())
+            staleRetry(); settle(); awaitUi("Lost reply does not authorize another request") {
+                server.requestCount == 1 && !chat.dictationDelivery.processing(recording.id) && visibleText("Transcribe again for review")
+            }
+            val release = java.util.concurrent.CountDownLatch(1)
+            server.dispatcher = object : mockwebserver3.Dispatcher() {
+                override fun dispatch(request: mockwebserver3.RecordedRequest): mockwebserver3.MockResponse {
+                    check(release.await(15, java.util.concurrent.TimeUnit.SECONDS))
+                    return mockwebserver3.MockResponse.Builder().body("""{"transcript":"Private words from A"}""").build()
+                }
+            }
+            try {
+                tap("Transcribe again for review"); awaitUi("Explicit second try started") { server.requestCount == 2 }
+                store.oauthTokens = token("home"); settle()
+                assertFalse(visibleText("Transcribe again for review")); assertFalse(visibleText("Original audio chat"))
+                // Exercise retained command bindings, not a detached Compose accessibility node.
+                delivery.act(account, row, discard = true); delivery.act(account, row, discard = false); release.countDown()
+                awaitUi("Changed account never receives the callback") { !chat.dictationDelivery.processing(recording.id) }
+                assertTrue(chat.dictationDelivery.recoveries.isEmpty()); assertFalse(visibleText("Private words from A"))
+                assertEquals(2, server.requestCount); assertTrue(DeviceChatMemory(app).recoveries().isEmpty())
+                store.oauthTokens = good; awaitUi("Original account still owns the WAV") { visibleText("Saved dictations") }
+                tap("Saved dictations"); assertTrue(visibleText("Original audio chat")); assertEquals(2, server.requestCount)
+                assertTrue(calls("prompt.submit").isEmpty()); assertTrue(calls("session.create").isEmpty())
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test fun deleteRequiresConfirmationAndRemovesOnlyTheSelectedWav() {
+        val first = seedSavedRecording("One"); val second = seedSavedRecording("Two")
+        mount(); awaitUi("Shelf available") { visibleText("Saved dictations") }; tap("Saved dictations")
+        fun listed() = runBlocking { graph.dictation.recoverableRecordings().map { it.id }.toSet() }
+        // Multiple rows may be composed, so select the button in the row identified by its title.
+        val title = tree().first { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == "One" || it.text == "Two" } }
+        val label = title.config[SemanticsProperties.Text].single().text
+        fun rowDelete() = tree().first { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == "Delete recording" } && SemanticsActions.OnClick in n.config }.config[SemanticsActions.OnClick].action!!()
+        rowDelete(); settle(); tap("Keep recording"); assertEquals(setOf(first.id, second.id), listed())
+        rowDelete(); settle(); tap("Yes, delete this recording")
+        awaitUi("Only the selected recording is deleted") { listed() == setOf(if (label == "One") second.id else first.id) }
+        assertTrue(calls("prompt.submit").isEmpty()); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
     }
 
     @After fun close() { recomposer.cancel(); scope.cancel(); graph.client.stop(); graph.scope.cancel(); host.pause().stop().destroy() }

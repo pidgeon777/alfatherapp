@@ -255,7 +255,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 if (graph.profile != a.owner.profile) graph.switchProfile(a.owner.profile)
                 openLocal(slot, null)
             }
-            ComposerSlot.PendingBot -> return false
+            ComposerSlot.PendingBot, ComposerSlot.UnknownRecording -> return false
         }
         return true
     }

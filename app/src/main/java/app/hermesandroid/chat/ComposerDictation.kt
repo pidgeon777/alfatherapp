@@ -31,7 +31,9 @@ internal class ComposerDictation(
 
     private fun start() {
         val id = delivery.start() ?: return
-        val admitted = mic.startComposer(id, { delivery.partial(id, it) }, { delivery.finish(id, it) }, { reason ->
+        // Only immutable routing metadata goes into the sealed recording; never its draft or send intent.
+        val origin = checkNotNull(delivery.origin(id)).copy(draft = LocalComposer(), epoch = null, council = false)
+        val admitted = mic.startComposerAt(id, kotlinx.serialization.json.Json.encodeToString(origin), { delivery.partial(id, it) }, { delivery.finish(id, it) }, { reason ->
             delivery.fail(id); chat.graph.notify(reason)
         })
         if (!admitted) { delivery.fail(id); chat.graph.notify(tr(R.string.manual_mic_busy)) }

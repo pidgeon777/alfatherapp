@@ -23,6 +23,7 @@ import kotlinx.coroutines.withContext
 internal class HermesCapture(private val graph: AppGraph, private val context: Context,
     private val events: CaptureEvents, private val target: HermesAudioUpload = HermesAudioUpload(graph),
     private val jobId: String = "legacy",
+    private val chatOrigin: String? = null,
     private val openSpool: (File) -> CaptureSpool = { CaptureSpool(it) }) : Capture {
     @Volatile private var stopping = false
     private var cancelled = false
@@ -46,7 +47,7 @@ internal class HermesCapture(private val graph: AppGraph, private val context: C
                 processing = true; release()
                 if (cancelled) return@launch
                 if (recording.bytes < 8_000) throw IOException(tr(R.string.dictation_too_short))
-                val ready = withContext(Dispatchers.IO) { recovery.prepare(recording, jobId).also { entry = it } }
+                val ready = withContext(Dispatchers.IO) { recovery.prepare(recording, jobId, chatOrigin).also { entry = it } }
                 val text = recovery.complete(ready)
                 target.verifyTarget(); events.final(text); delivered = true
             } catch (e: CancellationException) { throw e }

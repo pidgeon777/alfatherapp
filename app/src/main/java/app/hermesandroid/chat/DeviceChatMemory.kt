@@ -19,12 +19,15 @@ import kotlinx.serialization.json.Json
 @Serializable internal sealed interface ComposerSlot {
     @Serializable data object Local : ComposerSlot
     @Serializable data class Fresh(val key: String) : ComposerSlot
+    // A pre-routing audio manifest can be reviewed, but must never acquire the visible chat.
+    @Serializable data object UnknownRecording : ComposerSlot
     @Serializable data object PendingBot : ComposerSlot
     @Serializable data class Stored(val id: String) : ComposerSlot
 }
 
 private fun ChatOwner.composerKey(slot: ComposerSlot) = when (slot) {
     is ComposerSlot.Fresh -> "$key-draft-${slot.key}"
+    ComposerSlot.UnknownRecording -> error("Unlinked recording has no composer")
     ComposerSlot.Local -> threadKey(null)
     ComposerSlot.PendingBot -> "$key-bot"
     is ComposerSlot.Stored -> threadKey(slot.id)
@@ -62,6 +65,10 @@ internal class DeviceChatMemory(context: Context) {
         else runCatching { json.decodeFromString<DictationRecovery>(value) }.getOrNull()
     }
     fun keep(item: DictationRecovery) = prefs.edit().putString("dictation-recovery:${item.jobId}", json.encodeToString(item)).apply()
+    /** Return only after disk acknowledges the review. The WAV is still present on any failure. */
+    suspend fun keepRecordingReview(item: DictationRecovery) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        check(prefs.edit().putString("dictation-recovery:${item.jobId}", json.encodeToString(item)).commit())
+    }
     fun dismiss(id: String) = prefs.edit().remove("dictation-recovery:$id").apply()
     fun localSlot(owner: ChatOwner): ComposerSlot = prefs.getString("local:${owner.key}", null)?.let(ComposerSlot::Fresh) ?: ComposerSlot.Local
     fun selectLocal(owner: ChatOwner, slot: ComposerSlot) {

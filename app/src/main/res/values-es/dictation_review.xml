@@ -10,4 +10,13 @@
     <string name="dictation_review_dismiss">Descartar el resultado guardado</string>
     <string name="dictation_review_close">Cerrar los resultados guardados</string>
     <string name="dictation_delivery_recovery">Dictado guardado para el chat original. Revísalo antes de enviar.</string>
+    <string name="dictation_audio_title">Grabación guardada</string>
+    <string name="dictation_audio_saved">%1$s · Partes: %2$d. Aún no hay texto.</string>
+    <string name="dictation_audio_retry">Volver a transcribir para revisar</string>
+    <string name="dictation_audio_delete">Eliminar grabación</string>
+    <string name="dictation_audio_confirm">¿Eliminar esta grabación del dispositivo? No se puede deshacer.</string>
+    <string name="dictation_audio_keep">Conservar grabación</string>
+    <string name="dictation_audio_delete_yes">Sí, eliminar esta grabación</string>
+    <string name="dictation_audio_review">No enviado. Puedes revisar o copiar la transcripción.</string>
+    <string name="dictation_audio_failed">No se pudo completar. Comprueba la conexión y el espacio disponible e inténtalo de nuevo.</string>
 </resources>

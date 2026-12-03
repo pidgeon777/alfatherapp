@@ -12,7 +12,11 @@
     <string name="manual_mic_busy">Il microfono è occupato.</string>
     <string name="manual_mic_interrupted">La registrazione è stata interrotta. Riprova.</string>
     <string name="manual_target_changed">Il dispositivo di origine non è più attivo o connesso. Registra di nuovo su quel dispositivo.</string>
-    <string name="manual_spool_full">Spazio insufficiente per registrare. Prova con una registrazione più breve.</string>
+    <string name="manual_spool_full">Spazio insufficiente. Libera spazio e registra di nuovo.</string>
+    <string name="manual_recording_invalid">Una parte della registrazione manca o è danneggiata. Registra di nuovo.</string>
+    <string name="manual_storage_error">Non è stato possibile salvare la registrazione completa. Controlla lo spazio disponibile e registra di nuovo.</string>
+    <string name="manual_saved_retry">%1$s L’audio è stato salvato per l’account di origine. In Dettature salvate puoi ritrascriverlo o eliminarlo. Non verrà inviato automaticamente.</string>
+    <string name="manual_recording_busy">Questa registrazione è già in elaborazione.</string>
     <string name="composer_mic_needed">Per dettare, consenti l’accesso al microfono.</string>
     <string name="dictation_no_recognizer">Il telefono non supporta il riconoscimento vocale. Seleziona Hermes in Impostazioni → Voce.</string>
     <string name="dictation_not_heard">Non ho sentito nulla. Tocca il microfono e riprova.</string>
@@ -23,4 +27,13 @@
     <string name="dictation_too_short">La registrazione è troppo breve.</string>
     <string name="dictation_no_transcript">Hermes non ha restituito una trascrizione.</string>
     <string name="dictation_transcribe_failed">Trascrizione non riuscita: %1$s</string>
+    <string name="dictation_audio_title">Registrazione salvata</string>
+    <string name="dictation_audio_saved">%1$s · Parti: %2$d. Testo non ancora disponibile.</string>
+    <string name="dictation_audio_retry">Ritrascrivi per revisione</string>
+    <string name="dictation_audio_delete">Elimina registrazione</string>
+    <string name="dictation_audio_confirm">Eliminare questa registrazione dal dispositivo? Non potrai recuperarla.</string>
+    <string name="dictation_audio_keep">Conserva registrazione</string>
+    <string name="dictation_audio_delete_yes">Sì, elimina questa registrazione</string>
+    <string name="dictation_audio_review">Testo non inviato. Puoi rileggerlo o copiarlo.</string>
+    <string name="dictation_audio_failed">Operazione non riuscita. Controlla la connessione e lo spazio disponibile, poi riprova.</string>
 </resources>
