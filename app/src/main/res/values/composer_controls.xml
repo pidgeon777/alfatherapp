@@ -1,0 +1,5 @@
+<resources>
+    <string name="composer_context_unknown">Context usage unknown</string>
+    <string name="composer_stop_send">Stop and send after transcription</string>
+    <string name="composer_return_recording">Return to the recording chat</string>
+</resources>

@@ -1,0 +1,5 @@
+<resources>
+    <string name="composer_context_unknown">Uso del contexto desconocido</string>
+    <string name="composer_stop_send">Parar y enviar al terminar la transcripción</string>
+    <string name="composer_return_recording">Volver al chat que está grabando</string>
+</resources>

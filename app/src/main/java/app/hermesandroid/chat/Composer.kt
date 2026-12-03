@@ -1,17 +1,8 @@
 package app.hermesandroid.chat
 
 import app.hermesandroid.ui.theme.AppearWith
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.SizeTransform
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.ui.graphics.graphicsLayer
 import app.hermesandroid.ui.theme.Appear
-import app.hermesandroid.ui.theme.Motion
-import app.hermesandroid.ui.theme.reducedMotion
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -43,6 +34,8 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,10 +59,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
@@ -93,7 +89,9 @@ import app.hermesandroid.tr
 // dictate, and the main button: voice, send or stop). docs/design-allfather.md.
 
 @Composable
-fun Composer(s: ChatState, profile: String, onModel: () -> Unit, onContext: () -> Unit, onAgents: () -> Unit) {
+internal fun Composer(s: ChatState, profile: String, onModel: () -> Unit, onContext: () -> Unit, onAgents: () -> Unit,
+    voice: ComposerVoiceBinding? = null,
+) {
     val c = C.colors
     val ctx = LocalContext.current
     var fullEditor by remember { mutableStateOf(false) }
@@ -109,8 +107,6 @@ fun Composer(s: ChatState, profile: String, onModel: () -> Unit, onContext: () -
         AppearWith(slashQuery) { q -> SlashPopover(s.slashCommands.filter { it.name.startsWith(q) }) { s.draft = "/${it.name} " } }
         ComposerCard {
             Appear(s.attachments.isNotEmpty() || s.council) { AttachmentStrip(s) }
-            if (s.graph.dictation.transcribing) Text(stringResource(R.string.dictation_processing),
-                modifier = Modifier.padding(start = 16.dp, top = 6.dp), style = CType.caption, color = c.accent)
             Row(verticalAlignment = Alignment.Top) {
                 ComposerField(s.draftField, { s.draftField = it }, stringResource(R.string.composer_message_to, profileTitle(profile)), Modifier.weight(1f))
                 Appear(s.draft.lines().size > 3) {
@@ -130,14 +126,21 @@ fun Composer(s: ChatState, profile: String, onModel: () -> Unit, onContext: () -
                     Icon(AF.Group, null, tint = c.accent, modifier = Modifier.size(15.dp))
                     Text("$working", style = CType.data.semibold(), color = c.accent)
                 }
-                // The ring speaks up once the context is filling; the chat's menu always has the details.
-                s.contextPercent?.takeIf { it >= 50 }?.let { ContextRing(it, onContext) }
-                DictateButton(s)
-                MainButton(s)
+                ContextRing(s.contextPercent, onContext)
+                key(s.opened, s.graph.activeDashboard, voice?.ownerKey, voice?.recordingId,
+                    voice?.isTranscribingHere, voice?.isRecordingElsewhere) {
+                    val gate = rememberVoiceGate(s, voice)
+                    DictateButton(s, voice, gate)
+                    if (voice?.recordingId != null) {
+                        ToolCircle(AF.ArrowUpward, stringResource(R.string.composer_stop_send), main = true) {
+                            gate.once { voice.stopSend(voice.recordingId) }
+                        }
+                    } else MainButton(s, gate, transcribing = voice?.isTranscribingHere == true)
+                }
             }
         }
     }
-    if (fullEditor) FullEditor(s, profile) { fullEditor = false }
+    if (fullEditor) FullEditor(s, profile, voice?.isRecordingHere != true && voice?.isTranscribingHere != true) { fullEditor = false }
 }
 
 /** The bar's height: its round tools, the model pill and the main button. */
@@ -184,40 +187,69 @@ internal fun modelLabel(id: String?): String {
     return id.substringAfterLast('/')
 }
 
-/** Composer mic: dictates into the draft (Settings > Voice picks the phone's recognizer or Hermes' STT). */
+/** Disposing an owner/capture invalidates old button actions and pending permission continuations. */
+private class VoiceGate(val matchesChat: () -> Boolean) {
+    var mounted = true
+    private var stopped = false
+    fun current() = mounted && !stopped && matchesChat()
+    fun once(action: () -> Unit) { if (current()) { stopped = true; action() } }
+}
+
 @Composable
-private fun DictateButton(s: ChatState) {
+private fun rememberVoiceGate(s: ChatState, voice: ComposerVoiceBinding?): VoiceGate {
+    val opened = s.opened
+    val dashboard = s.graph.activeDashboard
+    val profile = s.graph.profile
+    val gate = remember(opened, dashboard, profile, voice?.ownerKey) {
+        VoiceGate { opened == s.opened && dashboard == s.graph.activeDashboard && profile == s.graph.profile }
+    }
+    DisposableEffect(gate) { onDispose { gate.mounted = false } }
+    return gate
+}
+
+@Composable
+private fun DictateButton(s: ChatState, voice: ComposerVoiceBinding?, gate: VoiceGate) {
     val c = C.colors
     val ctx = LocalContext.current
-    val d = s.graph.dictation
-    fun go() {
-        if (d.listening) { d.stop(); return }
-        if (d.transcribing) return
-        val anchor = DictatedRange(s.draftField)
-        val opened = s.opened
-        val dashboard = s.graph.activeDashboard
-        var conflicted = false
-        d.start("") { words ->
-            if (!conflicted && s.opened == opened && s.graph.activeDashboard == dashboard && words.isNotBlank()) {
-                val next = anchor.applyTo(s.draftField, words)
-                if (next != null) s.draftField = next
-                else { conflicted = true; s.graph.notify(tr(R.string.dictation_draft_changed)) }
-            }
+    // Keep the initiating closure, not the latest composition's start/toggle function.
+    var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        val requested = pending; pending = null
+        if (requested != null && gate.current()) {
+            if (ok) requested() else s.graph.notify(tr(R.string.composer_mic_needed))
         }
     }
-    val micNeeded = stringResource(R.string.composer_mic_needed)
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> if (ok) go() else d.error = micNeeded }
-    androidx.compose.runtime.LaunchedEffect(d.error) { d.error?.let { s.graph.notify(it); d.error = null } }
-    val active = d.listening || d.transcribing
-    Box(contentAlignment = Alignment.Center) {
-        val level = app.hermesandroid.voice.rememberVoiceLevel({ d.level }, d.listening)
-        if (d.listening) Box(Modifier.size(38.dp).graphicsLayer { val k = 1f + 10f * level.floatValue / 38f; scaleX = k; scaleY = k }.clip(CircleShape).background(c.accent.copy(alpha = 0.18f)))
-        if (d.transcribing) androidx.compose.material3.CircularProgressIndicator(Modifier.size(38.dp), color = c.accent, strokeWidth = 2.dp)
-        ToolCircle(if (d.listening) AF.Stop else AF.Mic, stringResource(if (d.transcribing) R.string.dictation_processing else if (d.listening) R.string.composer_stop_dictation else R.string.composer_dictate), enabled = !d.transcribing, tint = if (active) c.accent else c.text) {
-            if (d.transcribing) return@ToolCircle
-            if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) go()
-            else permission.launch(android.Manifest.permission.RECORD_AUDIO)
+    val id = voice?.recordingId
+    val processing = voice?.isTranscribingHere == true
+    val elsewhere = voice?.isRecordingElsewhere == true
+    val label = stringResource(when {
+        id != null -> R.string.composer_stop_dictation
+        elsewhere -> R.string.composer_return_recording
+        processing -> R.string.dictation_processing
+        else -> R.string.composer_dictate
+    })
+    Box(Modifier.size(BarItem), contentAlignment = Alignment.Center) {
+        if (id != null) {
+            val level = app.hermesandroid.voice.rememberVoiceLevel(voice.level, true)
+            Box(Modifier.size(BarItem).graphicsLayer {
+                val k = 1f + 0.21f * level.floatValue.coerceIn(0f, 1f); scaleX = k; scaleY = k
+            }.clip(CircleShape).background(c.accent.copy(alpha = 0.18f)))
         }
+        ToolCircle(if (id != null) AF.Stop else if (elsewhere) AF.ArrowBack else AF.Mic, label,
+            enabled = voice != null && (elsewhere || !processing) && pending == null,
+            status = if (elsewhere && processing) stringResource(R.string.dictation_processing) else null,
+            tint = if (id != null || processing) c.accent else c.text) {
+            if (!gate.current() || voice == null || pending != null) return@ToolCircle
+            when {
+                id != null -> gate.once { voice.stopDraft(id) }
+                elsewhere -> voice.returnToRecording()
+                processing -> Unit
+                androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED -> voice.start()
+                else -> { pending = voice.start; permission.launch(android.Manifest.permission.RECORD_AUDIO) }
+            }
+        }
+        if (processing) androidx.compose.material3.CircularProgressIndicator(Modifier.size(BarItem)
+            .clearAndSetSemantics {}, color = c.accent, strokeWidth = 2.dp)
     }
 }
 
@@ -312,14 +344,14 @@ private fun ComposerFieldFrame(empty: Boolean, placeholder: String, modifier: Mo
 }
 
 @Composable
-private fun FullEditor(s: ChatState, profile: String, onClose: () -> Unit) {
+private fun FullEditor(s: ChatState, profile: String, canSend: Boolean, onClose: () -> Unit) {
     val c = C.colors
     Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false)) {
         Column(Modifier.fillMaxSize().background(c.canvas).statusBarsPadding().imePadding()) {
             Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(44.dp).pressable(label = stringResource(R.string.composer_close), onClick = onClose), contentAlignment = Alignment.Center) { Icon(AF.CloseFullscreen, null, tint = c.accent) }
                 Text(stringResource(R.string.composer_message_to_title, profileTitle(profile)), style = CType.headline, color = c.text, modifier = Modifier.weight(1f))
-                ToolCircle(AF.ArrowUpward, stringResource(R.string.composer_send), main = true, enabled = s.draft.isNotBlank()) { onClose(); s.send() }
+                ToolCircle(AF.ArrowUpward, stringResource(R.string.composer_send), main = true, enabled = canSend && s.draft.isNotBlank()) { if (canSend) { onClose(); s.send() } }
             }
             BasicTextField(s.draftField, { s.draftField = it }, textStyle = chatTextStyle().copy(color = c.text), cursorBrush = SolidColor(c.accent), modifier = Modifier.fillMaxSize().padding(18.dp))
         }
@@ -330,12 +362,13 @@ private fun FullEditor(s: ChatState, profile: String, onClose: () -> Unit) {
 @Composable
 internal fun ToolCircle(
     icon: ImageVector, label: String, main: Boolean = false, enabled: Boolean = true, tint: Color? = null,
-    onLongClick: (() -> Unit)? = null, onClick: () -> Unit,
+    status: String? = null, onLongClick: (() -> Unit)? = null, onClick: () -> Unit,
 ) {
     val c = C.colors
     Box(
         Modifier.size(BarItem).clip(CircleShape).background(if (main) c.accent.copy(alpha = if (enabled) 1f else 0.3f) else c.raised)
-            .pressable(enabled = enabled, label = label, haptic = Haptic.Light, onLongClick = onLongClick, onClick = onClick),
+            .pressable(enabled = enabled, label = label, haptic = Haptic.Light, onLongClick = onLongClick, onClick = onClick)
+            .semantics { if (status != null) stateDescription = status },
         contentAlignment = Alignment.Center,
     ) { Icon(icon, label, tint = tint ?: if (main) c.onAccent else c.text, modifier = Modifier.size(17.dp)) }
 }
@@ -346,7 +379,7 @@ internal fun ToolCircle(
  * press offers the other ways to send).
  */
 @Composable
-private fun MainButton(s: ChatState) {
+private fun MainButton(s: ChatState, gate: VoiceGate, transcribing: Boolean) {
     val focus = LocalFocusManager.current
     var menu by remember { mutableStateOf(false) }
     val hasText = s.draft.isNotBlank() || s.attachments.isNotEmpty()
@@ -365,35 +398,54 @@ private fun MainButton(s: ChatState) {
         blocked -> A(AF.Lock, stringResource(R.string.composer_unavailable)) {}
         else -> A(AF.ArrowUpward, stringResource(R.string.composer_send)) { focus.clearFocus(); s.send() }
     }
-    val from = if (reducedMotion()) 1f else 0.8f
-    AnimatedContent(
-        action, contentKey = { it?.label }, label = "main",
-        transitionSpec = { (fadeIn(Motion.quick()) + scaleIn(Motion.enter(), from)) togetherWith (fadeOut(Motion.quick()) + scaleOut(Motion.quick(), from)) using SizeTransform(clip = false) },
-    ) { a ->
-        if (a == null) {
-            VoiceButton(onClick = app.hermesandroid.voice.rememberVoiceAction(s.graph), live = s.graph.liveCall.active, size = BarItem)
-            return@AnimatedContent
-        }
-        Box {
-            ToolCircle(a.icon, a.label, main = a.icon != AF.Stop, enabled = !blocked, onLongClick = if (s.running && hasText) ({ menu = true }) else null, onClick = a.run)
-            DropdownMenu(menu, { menu = false }) {
-                BusyAction.entries.forEach { b -> DropdownMenuItem({ Text(stringResource(b.label)) }, { menu = false; s.send(b) }) }
+    // Never leave an outgoing interactive button around during a morph. Its command may target an old job.
+    key(action?.label) {
+        val mounted = remember { VoiceGate(gate::current) }
+        DisposableEffect(mounted) { onDispose { mounted.mounted = false } }
+        if (action == null) {
+            val begin = app.hermesandroid.voice.rememberVoiceAction(s.graph)
+            VoiceButton(onClick = { if (mounted.current()) begin() }, live = s.graph.liveCall.active, size = BarItem)
+        } else {
+            val enabled = !blocked && !(transcribing && hasText)
+            Box {
+                ToolCircle(action.icon, action.label, main = action.icon != AF.Stop, enabled = enabled,
+                    onLongClick = if (enabled && s.running && hasText) ({ if (mounted.current()) menu = true }) else null) {
+                    if (enabled && mounted.current()) action.run()
+                }
+                DropdownMenu(menu && enabled, { menu = false }) {
+                    BusyAction.entries.forEach { b -> DropdownMenuItem({ Text(stringResource(b.label)) }, {
+                        menu = false; if (mounted.current() && enabled) s.send(b)
+                    }) }
+                }
             }
         }
     }
 }
 
-/** Context ring: a thin track with the used share from 12 o'clock; tap opens the context sheet. */
+/** The well has the same painted diameter as the adjacent buttons. Text scales until it would hit the arc. */
 @Composable
-private fun ContextRing(percent: Int, onClick: () -> Unit) {
+internal fun ContextRing(percent: Int?, onClick: () -> Unit) {
     val c = C.colors
-    Box(Modifier.size(BarItem).pressable(label = stringResource(R.string.composer_context, percent), onClick = onClick), contentAlignment = Alignment.Center) {
-        Canvas(Modifier.size(20.dp)) {
+    val used = percent?.coerceIn(0, 100)
+    val label = if (used == null) stringResource(R.string.composer_context_unknown) else stringResource(R.string.composer_context, used)
+    val ink = when {
+        used == null -> c.secondary
+        used <= 50 -> androidx.compose.ui.graphics.lerp(c.success, c.yellow, used / 50f)
+        used <= 75 -> androidx.compose.ui.graphics.lerp(c.yellow, c.orange, (used - 50) / 25f)
+        else -> androidx.compose.ui.graphics.lerp(c.orange, c.red, (used - 75) / 25f)
+    }
+    Box(Modifier.size(BarItem).clip(CircleShape).background(c.raised)
+        .semantics { contentDescription = label }.pressable(label = label, onClick = onClick), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
             val st = Stroke(2.dp.toPx(), cap = StrokeCap.Round)
             val inset = st.width / 2
             val arcSize = Size(size.width - st.width, size.height - st.width)
-            drawArc(c.secondary.copy(alpha = 0.25f), 0f, 360f, false, Offset(inset, inset), arcSize, style = st)
-            drawArc(if (percent >= 85) c.orange else c.text, -90f, 360f * percent.coerceIn(0, 100) / 100f, false, Offset(inset, inset), arcSize, style = st)
+            drawArc(ink.copy(alpha = if (used == null) 0.30f else 0.48f), 0f, 360f, false, Offset(inset, inset), arcSize, style = st)
+            if (used != null && used > 0) drawArc(ink, -90f, 360f * used / 100f, false, Offset(inset, inset), arcSize, style = st)
         }
+        val maxSize = with(androidx.compose.ui.platform.LocalDensity.current) { (if (used == 100) 11.dp else 13.dp).toSp() }
+        val size = minOf(CType.data.fontSize.value, maxSize.value).sp
+        Text(if (used == null) "—" else "$used%", style = CType.data.semibold().copy(fontSize = size, lineHeight = size),
+            maxLines = 1, softWrap = false, color = c.text, modifier = Modifier.clearAndSetSemantics {})
     }
 }

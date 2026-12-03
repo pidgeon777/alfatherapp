@@ -1,0 +1,8 @@
+<resources>
+    <string name="composer_context">Contesto %1$d%%</string>
+    <string name="composer_stop_dictation">Ferma la dettatura</string>
+    <string name="composer_dictate">Detta</string>
+    <string name="composer_context_unknown">Utilizzo del contesto sconosciuto</string>
+    <string name="composer_stop_send">Ferma e invia dopo la trascrizione</string>
+    <string name="composer_return_recording">Torna alla chat che sta registrando</string>
+</resources>
