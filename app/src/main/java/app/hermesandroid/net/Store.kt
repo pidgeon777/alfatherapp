@@ -14,6 +14,9 @@ import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
 
 /** One saved Hermes dashboard (SavedDashboardRegistry). */
 data class DashboardInfo(val id: String, val url: String, val username: String, val oauth: Boolean)
@@ -70,14 +73,41 @@ class Store(context: Context, private val encrypted: Boolean = true) {
     }.filter { it.url.isNotEmpty() }
 
 
-    /** Single preference transaction. A rejected or cancelled login never reaches this method. */
+    // Match the effective base used for requests, including scheme, port and case-sensitive path.
+    private fun endpoint(url: String?) = url?.toHttpUrlOrNull()?.takeIf {
+        it.username.isEmpty() && it.password.isEmpty() && it.query == null && it.fragment == null
+    }?.toString()?.trimEnd('/')
+
+    // A provider label (the OAuth fallback display name) is not evidence of an account.
+    private fun principal(user: String?, hasPassword: Boolean, oauth: String?): String? {
+        if (oauth != null) {
+            val token = try { JSONObject(oauth) } catch (_: JSONException) { return null }
+            val provider = (token.opt("provider") as? String)?.takeIf { it.isNotBlank() } ?: return null
+            val subject = (token.opt("user_id") as? String)?.takeIf { it.isNotBlank() } ?: return null
+            return JSONArray(listOf("oauth", provider, subject)).toString()
+        }
+        return if (hasPassword && !user.isNullOrBlank()) JSONArray(listOf("password", user)).toString() else null
+    }
+
+    // Older slots have no saved principal. Infer one only while their credential still proves its kind.
+    private fun savedPrincipal(id: String): String? {
+        if (prefs.contains("$id:principal")) return read("$id:principal")
+        val oauth = if (prefs.contains("$id:oauth")) read("$id:oauth").orEmpty() else null
+        return principal(read("$id:user"), !read("$id:pass").isNullOrEmpty(), oauth)
+    }
+
+    /** Keep old IDs bound to their original local data and intents. Never repurpose an edited ID. */
     fun commitConnection(id: String?, value: app.hermesandroid.login.VerifiedConnection, activate: Boolean): String {
         require(id == null || id in ids)
-        val target = id ?: ("d" + UUID.randomUUID())
+        val base = endpoint(value.url)
+        val account = principal(value.user, value.pass.isNotEmpty(), value.oauth.ifEmpty { null })
+        val target = id?.takeIf { base != null && base == endpoint(read("$it:url")) && account != null && account == savedPrincipal(it) }
+            ?: ("d" + UUID.randomUUID())
         val fields = mapOf("url" to value.url, "user" to value.user, "pass" to value.pass,
-            "headers" to value.headers, "cf" to value.cf, "cookies" to value.cookies, "oauth" to value.oauth)
+            "headers" to value.headers, "cf" to value.cf, "cookies" to value.cookies, "oauth" to value.oauth,
+            "principal" to account.orEmpty())
         prefs.edit().apply {
-            if (id == null) putString("ids", (ids + target).joinToString(","))
+            if (target != id) putString("ids", (ids + target).joinToString(","))
             for ((key, text) in fields) {
                 if (text.isEmpty()) remove("$target:$key")
                 else putString("$target:$key", if (encrypted) encrypt(text) else text)
@@ -133,7 +163,13 @@ class Store(context: Context, private val encrypted: Boolean = true) {
 
     /** Signing out of the active dashboard keeps its address and username, drops secrets and session. */
     fun signOutActive() {
-        prefs.edit().apply { listOf("pass", "cookies", "oauth").forEach { remove(k(it)) } }.apply()
+        val id = activeId
+        prefs.edit().apply {
+            if (!prefs.contains("$id:principal")) savedPrincipal(id)?.let {
+                putString("$id:principal", if (encrypted) encrypt(it) else it)
+            }
+            listOf("pass", "cookies", "oauth").forEach { remove("$id:$it") }
+        }.apply()
     }
 
     private fun k(name: String) = "$activeId:$name"

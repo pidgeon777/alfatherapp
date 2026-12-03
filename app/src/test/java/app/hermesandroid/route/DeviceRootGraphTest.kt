@@ -59,7 +59,10 @@ class DeviceRootGraphTest {
         assertEquals(RootPage.Home, graph.route.page)
         assertEquals(live, graph.activeDashboard); assertEquals(live, store.activeId)
         assertEquals("live-pass", store.password)
-        assertEquals("https://new.test:9443", store.dashboards().first { it.id == edited }.url)
+        val catalog = store.dashboards()
+        assertEquals("https://edited.test", catalog.single { it.id == edited }.url)
+        assertNotEquals(edited, catalog.single { it.url == "https://new.test:9443" }.id)
+        assertEquals(3, catalog.size)
     }
 
     @Test fun cancelEditorDoesNotChangeTheActiveDashboardOrItsCredentials() {
