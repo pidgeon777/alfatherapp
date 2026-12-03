@@ -62,7 +62,7 @@ class AssistPanel(private val context: Context, private val close: () -> Unit) {
         listen()
     }
 
-    fun stop() { graph.dictation.stop(); voice.stop(); steps = 0 }
+    fun stop() { graph.dictation.cancelAssistant(); voice.stop(); steps = 0 }
 
     private fun listen() {
         voice.stop()
@@ -131,7 +131,7 @@ class AssistPanel(private val context: Context, private val close: () -> Unit) {
             if (answer.isNotBlank()) Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) { ReplyBody(answer) }
             if (status.isNotBlank()) Text(status, style = CType.footnote, color = c.secondary)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                val listening = graph.dictation.listening
+                val listening = graph.dictation.assistantListening
                 Box(Modifier.size(56.dp).clip(CircleShape).background(if (listening) c.accent else c.raised)
                     .pressable(label = stringResource(R.string.assistpanel_speak)) { if (!busy) listen() }, contentAlignment = Alignment.Center) {
                     Icon(AF.Mic, null, tint = if (listening) c.onAccent else c.text)

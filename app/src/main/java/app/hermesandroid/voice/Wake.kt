@@ -98,7 +98,17 @@ class Wake(private val graph: AppGraph, private val context: Context) {
     fun hidden() { visible = false; disarm() }
 
     /** Voice is free: no call, no dictation, no reading aloud. */
-    private fun idle() = !graph.liveCall.active && !graph.dictation.listening
+    private fun idle() = !graph.liveCall.active && !graph.dictation.micReserved
+
+    // disarm() requests cancellation; the IO worker actually releases AudioRecord in finally.
+    private var feedJob: Job? = null
+    fun yieldMic(onReleased: () -> Unit) {
+        val draining = feedJob
+        disarm()
+        if (draining == null || draining.isCompleted) onReleased()
+        else graph.scope.launch { draining.join(); onReleased() }
+        if (enabled && visible) later(1000)
+    }
 
     private fun arm() {
         if (!enabled || !visible || recognizer != null || cycle?.isActive == true) return
@@ -120,6 +130,8 @@ class Wake(private val graph: AppGraph, private val context: Context) {
      * One long session fed from our own AudioRecord (EXTRA_AUDIO_SOURCE, segmented, API 33+): Google's recognizer
      * plays a sound each time it opens or closes the microphone itself, which in short cycles beeped every few seconds.
      */
+    // ATOMIC ensures even a wake job cancelled before first dispatch releases its preallocated recorder.
+    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
     @android.annotation.SuppressLint("MissingPermission")
     private fun listen() {
         if (!enabled || !visible) return
@@ -130,7 +142,7 @@ class Wake(private val graph: AppGraph, private val context: Context) {
         val rate = 16_000
         val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
             maxOf(AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT), 3200) * 2)
-        val feed = graph.scope.launch(Dispatchers.IO) {
+        val feed = graph.scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.ATOMIC) {
             val buf = ByteArray(1280) // 40 ms
             runCatching {
                 rec.startRecording()
@@ -140,14 +152,16 @@ class Wake(private val graph: AppGraph, private val context: Context) {
             }
             runCatching { rec.stop() }; rec.release()
         }
-        stopFeed = { feed.cancel(); runCatching { source.close() } }
+        feedJob = feed
+        stopFeed = { feed.cancel(); runCatching { source.close() }; runCatching { sink.close() } }
         fun next(wait: Long) {
+            if (recognizer !== r) return
             stopFeed?.invoke(); stopFeed = null
             r.runCatching { destroy() }; if (recognizer === r) recognizer = null
             listening = false; later(wait)
         }
         r.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) { listening = true }
+            override fun onReadyForSpeech(params: Bundle?) { if (recognizer === r) listening = true }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
@@ -157,6 +171,7 @@ class Wake(private val graph: AppGraph, private val context: Context) {
             override fun onEndOfSegmentedSession() { next(500) }
             override fun onResults(results: Bundle?) { if (!check(results, r)) next(500) }
             override fun onError(code: Int) {
+                if (recognizer !== r) return
                 when (code) {
                     SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> { failures = 0; next(500) }
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> { problem = tr(R.string.wake_no_mic_permission); next(0); disarm() }
@@ -188,6 +203,7 @@ class Wake(private val graph: AppGraph, private val context: Context) {
 
     /** The phrase heard: stop listening (the call needs the microphone) and start a Live call. */
     private fun check(b: Bundle?, r: SpeechRecognizer): Boolean {
+        if (recognizer !== r || !idle()) return false
         val heard = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
         if (heard.none { WakePhrase.matches(it, effectivePhrase()) }) return false
         android.util.Log.i("Wake", "phrase heard")
