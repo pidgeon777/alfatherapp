@@ -4,17 +4,28 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.hermesandroid.AppGraph
 import app.hermesandroid.HermesApp
 import app.hermesandroid.net.Store
 import app.hermesandroid.ui.theme.AfTheme
+import app.hermesandroid.ui.theme.C
+import app.hermesandroid.ui.theme.CType
+import app.hermesandroid.ui.theme.semibold
 import kotlinx.coroutines.*
 import org.junit.After
 import org.junit.Assert.*
@@ -108,6 +119,40 @@ class ComposerControlsUiTest {
         assertTrue("Yellow should have red and green", red(50) > 160 && green(50) > 150)
         assertTrue("Orange then red", green(50) > green(75) && green(75) > green(100))
         assertEquals(colors.size, colors.values.distinct().size)
+    }
+
+    @Test fun contextRingDrawsOnlyDigitsWhileAnnouncingThePercent() {
+        var used by mutableIntStateOf(42)
+        var reference by mutableStateOf(false)
+        mount {
+            if (reference) {
+                Box(Modifier.size(36.dp).background(C.colors.raised), contentAlignment = Alignment.Center) {
+                    val maxSize = with(LocalDensity.current) { (if (used == 100) 11.dp else 13.dp).toSp() }
+                    val size = minOf(CType.data.fontSize.value, maxSize.value).sp
+                    Text(used.toString(), style = CType.data.semibold().copy(fontSize = size, lineHeight = size),
+                        maxLines = 1, softWrap = false, color = C.colors.text)
+                }
+            } else ContextRing(used) { details++ }
+        }
+        for (p in listOf(42, 0, 100)) {
+            used = p; reference = false; settle()
+            val ring = node("Context $p%")
+            val center = ring.boundsInRoot.center
+            fun visibleInk(): List<Boolean> {
+                val bitmap = android.graphics.Bitmap.createBitmap(view.width, view.height, android.graphics.Bitmap.Config.ARGB_8888)
+                return try {
+                    view.draw(android.graphics.Canvas(bitmap))
+                    (-7..7).flatMap { dy -> (-13..13).map { dx ->
+                        android.graphics.Color.blue(bitmap.getPixel(center.x.toInt() + dx, center.y.toInt() + dy)) > 180
+                    } }
+                } finally { bitmap.recycle() }
+            }
+            val actual = visibleInk()
+            reference = true; settle()
+            val digits = visibleInk()
+            assertTrue("Reference digits must be painted for $p", digits.any { it })
+            assertEquals("Displayed digits do not match plain $p", 0, actual.zip(digits).count { (a, b) -> a != b })
+        }
     }
 
     @Test fun ownCaptureReplacesBothSendAndLiveWithDistinctStopActions() {

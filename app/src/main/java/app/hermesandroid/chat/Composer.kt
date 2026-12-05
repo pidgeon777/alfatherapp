@@ -445,7 +445,7 @@ internal fun ContextRing(percent: Int?, onClick: () -> Unit) {
         }
         val maxSize = with(androidx.compose.ui.platform.LocalDensity.current) { (if (used == 100) 11.dp else 13.dp).toSp() }
         val size = minOf(CType.data.fontSize.value, maxSize.value).sp
-        Text(if (used == null) "—" else "$used%", style = CType.data.semibold().copy(fontSize = size, lineHeight = size),
+        Text(used?.toString() ?: "—", style = CType.data.semibold().copy(fontSize = size, lineHeight = size),
             maxLines = 1, softWrap = false, color = c.text, modifier = Modifier.clearAndSetSemantics {})
     }
 }
