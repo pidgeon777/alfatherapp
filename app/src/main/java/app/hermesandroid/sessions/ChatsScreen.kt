@@ -1,5 +1,14 @@
 package app.hermesandroid.sessions
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import app.hermesandroid.ui.shell.ScrollRule
@@ -105,23 +114,6 @@ import app.hermesandroid.tr
 
 // Chats tab.
 
-private enum class Section(@StringRes val title: Int) {
-    Pinned(R.string.chatsscreen_pinned), Today(R.string.chatsscreen_today), Yesterday(R.string.chatsscreen_yesterday),
-    Week(R.string.chatsscreen_week), Older(R.string.chatsscreen_older),
-}
-
-private fun sectionOf(row: SessionRow, startOfToday: Long): Section {
-    if (row.pinned) return Section.Pinned
-    val t = (row.updated * 1000).toLong()
-    val days = (startOfToday - t) / 86_400_000.0
-    return when {
-        t >= startOfToday -> Section.Today
-        days < 1 -> Section.Yesterday
-        days < 7 -> Section.Week
-        else -> Section.Older
-    }
-}
-
 private sealed interface Dialog {
     data class Rename(val row: SessionRow) : Dialog
     data class Delete(val row: SessionRow) : Dialog
@@ -138,39 +130,65 @@ private sealed interface Dialog {
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
+fun Sidebar(
+    graph: AppGraph,
+    list: LazyListState = rememberLazyListState(),
+    onPanel: ((Page) -> Unit)? = null,
+    branchControl: @Composable (SessionRow, DrawerLayout) -> Unit = { _,_ -> },
+    children: (LazyListScope.(SessionRow, DrawerLayout, Int) -> Unit)? = null,
+    roots: ((List<SessionRow>, DrawerLayout) -> List<SessionRow>)? = null,
+    searchResults: (LazyListScope.(DrawerLayout) -> Unit)? = null,
+    onClose: () -> Unit,
+) {
     val s = graph.chats
     val c = C.colors
     var dialog by remember { mutableStateOf<Dialog?>(null) }
-    var searching by remember { mutableStateOf(false) }
+    val appearance = graph.store.drawerAppearance
+    val layout = appearance.layout
+    val original = layout == DrawerLayout.Original
+    val scopeId = graph.store.activeId
+    val profile = graph.profile
+    var searching by rememberSaveable(scopeId,profile) { mutableStateOf(false) }
+    var focusSearch by remember { mutableStateOf(false) }
+    val fieldVisible = searching || layout.searchFirst
+    var detailKey by rememberSaveable(scopeId,profile) { mutableStateOf<String?>(null) }
     var filterMenu by remember { mutableStateOf(false) }
     var profilesSheet by remember { mutableStateOf(false) }
     if (profilesSheet) app.hermesandroid.settings.ProfilesSheet(graph) { profilesSheet = false }
-    fun go(page: Page) { graph.page = page; onClose() }
+    fun go(page: Page) { if (onPanel != null) onPanel(page) else { graph.page = page; onClose() } }
     fun open(id: String, title: String, profile: String? = null) { graph.chat.open(id, title, profile); onClose() }
     val connected by graph.client.connected.collectAsStateWithLifecycle()
     val lastError by graph.client.lastError.collectAsStateWithLifecycle()
-    val waiting = graph.requests.mapNotNull { it.params.str("session_id") }.toSet()
-    val list = rememberLazyListState()
-    val nearEnd by remember { derivedStateOf { list.layoutInfo.visibleItemsInfo.lastOrNull()?.index?.let { it >= list.layoutInfo.totalItemsCount - 5 } == true } }
-    LaunchedEffect(nearEnd) { if (nearEnd) s.loadMore() }
-    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+    val waiting by remember(graph) { derivedStateOf { graph.requests.mapNotNull { it.params.str("session_id") }.toSet() } }
+    // A style/metadata change, a restored anchor, or a new dataset must never page the network.
+    LaunchedEffect(list,s) {
+        snapshotFlow { list.isScrollInProgress && list.layoutInfo.visibleItemsInfo.lastOrNull()?.index?.let { it >= list.layoutInfo.totalItemsCount - 5 } == true }
+            .collect { if (it) s.loadMore() }
+    }
+    Column(Modifier.fillMaxSize().then(if(original) Modifier else Modifier.background(c.canvas).imePadding()).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 10.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Wordmark(stringResource(R.string.app_name), CType.title3, Modifier.weight(1f))
             Box {
                 CapsuleIcon(AF.FilterList, stringResource(R.string.chatsscreen_filters), tint = if (s.filter != Filter.All) c.text else c.secondary, dot = if (graph.requests.isNotEmpty()) c.attention else null) { filterMenu = true }
                 FilterMenu(s, filterMenu) { filterMenu = false }
             }
-            CapsuleIcon(AF.Search, stringResource(R.string.chatsscreen_search), tint = if (searching) c.text else c.secondary) { searching = !searching; if (!searching) s.onQueryChange("") }
+            CapsuleIcon(AF.Search, stringResource(R.string.chatsscreen_search), tint = if (fieldVisible) c.text else c.secondary) {
+                if (fieldVisible && !layout.searchFirst) { searching=false;focusSearch=false;s.onQueryChange("") }
+                else { searching=true;focusSearch=true }
+            }
         }
-        if (searching) SearchField(s, profileTitle(graph.profile))
-        filterLabel(s.filter)?.let { label -> Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Pill(label, selected = true) { s.applyFilter(Filter.All) } } }
+        if (!original) DrawerShortcuts(graph.tasks.unread.size,graph.pulse.pending.size.takeIf { graph.hostPlugin.reports("pulse") }, ::go)
+        if (fieldVisible) SearchField(s, profileTitle(profile),focusSearch) { focusSearch=false }
+        if (!fieldVisible) filterLabel(s.filter)?.let { label -> Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Pill(label, selected = true) { s.applyFilter(Filter.All) } } }
         val startOfToday = remember { Calendar.getInstance().apply { set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis }
-        val visible = s.visible()
+        val visible by remember(s) { derivedStateOf { s.visible() } }
         val flat = s.filter == Filter.Archived || s.filter == Filter.Scheduled
-        val grouped = if (flat) mapOf(Section.Older to visible) else visible.groupBy { sectionOf(it, startOfToday) }
+        val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
+        val queried = s.query.isNotBlank()
+        val rootsOnly = remember(visible,layout,roots) { roots?.invoke(visible,layout) ?: visible }
+        val bands = remember(rootsOnly,layout,startOfToday,flat,queried,locale) { drawerBands(rootsOnly,layout,startOfToday,flat,queried,locale) }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(bottom = 12.dp)) {
-            if (!searching) {
+            if (original && !searching) {
                 row("nav") {
                     Column(Modifier.padding(top = 4.dp, bottom = 8.dp)) {
                         NavRow(AF.Compose, stringResource(R.string.chatsscreen_new_chat)) { graph.chat.openNew(); onClose() }
@@ -185,29 +203,52 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
             }
             if (!connected && lastError != null) row("conn") { ErrorState(lastError!!) }
             s.error?.let { row("err") { ErrorState(it) { s.refresh() } } }
-            Section.entries.forEach { section ->
-                val rows = grouped[section] ?: return@forEach
-                val isCollapsed = section.name in s.collapsed
-                if (!flat) row("h-${section.name}") {
-                    SectionHeader(stringResource(section.title), rows.size, isCollapsed) { if (isCollapsed) s.collapsed.remove(section.name) else s.collapsed.add(section.name) }
+            bands.forEach { (band,entries) ->
+                val foldable = original && band != Band.None
+                val collapsed = foldable && band.name in s.collapsed
+                if (band != Band.None) row("band:${band.name}") {
+                    if (foldable) SectionHeader(stringResource(band.title), entries.size, collapsed) {
+                        if (collapsed) s.collapsed.remove(band.name) else s.collapsed.add(band.name)
+                    } else Row(Modifier.fillMaxWidth().background(c.raised).padding(horizontal=12.dp,vertical=4.dp),horizontalArrangement=Arrangement.SpaceBetween) {
+                        Text(stringResource(band.title),style=CType.caption.semibold(),color=layout.tint)
+                        Text(when { layout == DrawerLayout.Radar -> stringResource(R.string.drawer_signals)
+                            layout == DrawerLayout.Ledger && appearance.activityCount -> stringResource(R.string.drawer_counts)
+                            else -> entries.size.toString() },style=CType.caption,color=c.secondary)
+                    }
                 }
-                if (!isCollapsed || flat) rows(rows, key = { it.id }) { row -> SidebarRow(s, row, row.id in waiting, { dialog = it }) { open(row.id, row.title, row.profile) } }
+                if (!collapsed) {
+                    @Composable fun render(entry: DrawerEntry) {
+                        val chat = entry.row; val key = chat.drawerKey(scopeId,profile)
+                        SidebarRow(s,chat,chat.id in waiting && (chat.profile ?: profile) == profile,{ dialog=it },
+                            entry,appearance,detailKey == key,{ detailKey=if(detailKey == key) null else key },
+                            graph.chat.storedId == chat.id && (graph.chat.chatProfile ?: profile) == (chat.profile ?: profile),
+                            (chat.profile ?: profile) == profile && connected, { branchControl(chat,layout) }) { open(chat.id,chat.title,chat.profile) }
+                    }
+                    if (children == null) rows(entries,key={it.row.drawerKey(scopeId,profile)}) { render(it) }
+                    else for (entry in entries) {
+                        row(entry.row.drawerKey(scopeId,profile)) { render(entry) }
+                        children(entry.row,layout,entry.number)
+                    }
+                }
             }
-            if (s.searchHits.isNotEmpty() || s.searching) {
-                row("h-search") { SectionHeader(stringResource(R.string.chatsscreen_in_messages), s.searchHits.size, collapsed = false) {} }
-                rows(s.searchHits, key = { "hit-" + it.id }) { hit -> SearchHitRow(hit) { open(hit.id, hit.title ?: "Chat") } }
+            if(searchResults != null) searchResults(layout)
+            else if (s.searchHits.isNotEmpty() || s.searching) {
+                row("h-search") { Text(stringResource(R.string.chatsscreen_in_messages),style=CType.headline,color=c.text,modifier=Modifier.padding(12.dp)) }
+                rows(s.searchHits, key = { "hit-" + it.id }) { hit -> SearchHitRow(hit,layout) { open(hit.id, hit.title ?: "Chat") } }
                 if (s.searching) row("searching") { Box(Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(18.dp), color = c.accent, strokeWidth = 1.5.dp) } }
             }
             if (visible.isEmpty() && s.searchHits.isEmpty()) {
                 if (s.refreshing) row("loading") { Skeleton(6) }
                 else row("empty") {
-                    if (s.filter == Filter.All) EmptyState(AF.Chats, stringResource(R.string.chatsscreen_no_chats), hint = stringResource(R.string.chatsscreen_no_chats_hint))
+                    if (queried) EmptyState(AF.Search, stringResource(R.string.chatsscreen_no_match), action=stringResource(R.string.drawer_clear)) { s.onQueryChange("") }
+                    else if (s.filter == Filter.All) EmptyState(AF.Chats, stringResource(R.string.chatsscreen_no_chats), hint = stringResource(R.string.chatsscreen_no_chats_hint))
                     else EmptyState(AF.FilterList, stringResource(R.string.chatsscreen_no_match), action = stringResource(R.string.chatsscreen_remove_filter)) { s.applyFilter(Filter.All) }
                 }
             }
         }
         Divider(inset = 0.dp)
-        Row(
+        if (!original) DrawerFooter(layout,profile,graph.avatars[profile],{go(Page.Settings)},{profilesSheet=true},{graph.chat.openNew();onClose()})
+        else Row(
             Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 10.dp).clip(Radii.pill)
                 .pressable(haptic = Haptic.Light, onLongClick = { profilesSheet = true }) { go(Page.Settings) }.padding(4.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -239,7 +280,9 @@ private fun NavRow(icon: ImageVector, label: String, count: Int = 0, onClick: ()
 /** A chat in the sidebar: glyph and title; approval, work or unread on the right; long press for every action. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, onDialog: (Dialog) -> Unit, onClick: () -> Unit) {
+private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, onDialog: (Dialog) -> Unit,
+                       entry: DrawerEntry, appearance: DrawerAppearance, expanded: Boolean, toggleDetail: ()->Unit,
+                       selected: Boolean, activeOwner: Boolean, branch: @Composable ()->Unit, onClick: () -> Unit) {
     val c = C.colors
     val view = LocalView.current
     val runState = s.running[row.id]
@@ -261,8 +304,7 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
             if (dir == SwipeToDismissBoxValue.StartToEnd) s.setPinned(current, !current.pinned) else s.setArchived(current, !current.archived)
         },
     ) { Box {
-        Row(
-            Modifier.fillMaxWidth()
+        val gestures = Modifier.fillMaxWidth()
                 // What the swipe does, offered to TalkBack (which can't swipe a row) as the row's own actions.
                 .semantics {
                     customActions = listOf(
@@ -271,7 +313,11 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
                     )
                 }
                 .combinedClickable(onClick = { Haptic.Light.perform(view); onClick() }, onLongClick = { Haptic.Medium.perform(view); menu = true })
-                .padding(horizontal = 22.dp, vertical = 10.dp),
+        if(appearance.layout != DrawerLayout.Original) DrawerRowBody(entry,appearance,
+            DrawerSignals(needsApproval,unread,runState.takeIf { activeOwner },row.id in s.starred,s.botOf(row),selected),
+            expanded,toggleDetail,gestures,branch)
+        else Column { Row(
+            gestures.padding(horizontal = 22.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Icon(sourceStyle(row.source, c).first, null, tint = c.tertiary, modifier = Modifier.size(16.dp))
@@ -283,6 +329,9 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
                 unread -> Box(Modifier.size(6.dp).clip(CircleShape).background(c.accent))
                 row.id in s.starred -> Icon(AF.Star, null, tint = c.tertiary, modifier = Modifier.size(11.dp))
             }
+        }
+        if(appearance.modelPhase || appearance.activityCount) Column(Modifier.padding(horizontal=22.dp)) { DrawerMetadata(row,appearance,runState.takeIf {activeOwner}) }
+        branch()
         }
         SessionMenu(menu, { menu = false }, s, row, unread, onDialog)
     } }
@@ -385,7 +434,9 @@ private fun filterLabel(f: Filter) = when (f) {
 }
 
 @Composable
-private fun SearchField(s: ChatsState, profile: String) {
+private fun SearchField(s: ChatsState, profile: String, requestFocus: Boolean, consumed: ()->Unit) {
+    val focus = remember { FocusRequester() }; val ime = LocalSoftwareKeyboardController.current
+    LaunchedEffect(requestFocus) { if(requestFocus) { focus.requestFocus();ime?.show();consumed() } }
     val c = C.colors
     Row(
         Modifier
@@ -413,7 +464,7 @@ private fun SearchField(s: ChatsState, profile: String) {
         Box(Modifier.weight(1f)) {
             val hint = stringResource(R.string.chatsscreen_search_in, profile)
             if (s.query.isEmpty()) Text(hint, style = CType.subheadline, color = c.secondary)
-            BasicTextField(s.query, s::onQueryChange, singleLine = true, textStyle = CType.subheadline.copy(color = c.text), cursorBrush = SolidColor(c.accent), modifier = Modifier.fillMaxWidth().semantics { contentDescription = hint })
+            BasicTextField(s.query, s::onQueryChange, singleLine = true, textStyle = CType.subheadline.copy(color = c.text), cursorBrush = SolidColor(c.accent), modifier = Modifier.focusRequester(focus).fillMaxWidth().semantics { contentDescription = hint })
         }
         if (s.query.isNotEmpty()) Box(Modifier.size(32.dp).pressable(label = stringResource(R.string.chatsscreen_clear)) { s.onQueryChange("") }, contentAlignment = Alignment.Center) {
             Icon(AF.Cancel, null, tint = c.secondary, modifier = Modifier.size(17.dp))
@@ -485,7 +536,7 @@ private fun SessionRowView(s: ChatsState, row: SessionRow, needsApproval: Boolea
 
 /** Snippet with Hermes' `>>>match<<<` marks shown as accent semibold runs. */
 @Composable
-private fun SearchHitRow(hit: SearchHit, onClick: () -> Unit) {
+internal fun SearchHitRow(hit: SearchHit, layout: DrawerLayout, onClick: () -> Unit) {
     val c = C.colors
     val snippet = buildAnnotatedString {
         var rest = hit.snippet.replace('\n', ' ')
@@ -498,9 +549,15 @@ private fun SearchHitRow(hit: SearchHit, onClick: () -> Unit) {
             rest = rest.substring(b + 3)
         }
     }
-    Column(Modifier.fillMaxWidth().pressable(haptic = Haptic.Light, onClick = onClick).padding(start = 66.dp, end = 16.dp, top = 10.dp, bottom = 10.dp)) {
+    var inspecting by rememberSaveable(hit.id,hit.snippet) { mutableStateOf(false) }
+    val lens = layout == DrawerLayout.Lens
+    Column(Modifier.fillMaxWidth().background(if(lens) layout.tint.copy(alpha=.06f) else Color.Transparent)
+        .heightIn(min=48.dp).clickable { if(lens) inspecting=!inspecting else onClick() }
+        .padding(start = if(layout == DrawerLayout.Original) 66.dp else 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp)) {
         Text(hit.title ?: "Chat", style = CType.subheadline.semibold(), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(snippet, style = CType.footnote, color = c.secondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        Text(snippet, style = if(lens) CType.body else CType.footnote, color = c.secondary,
+            maxLines = if(inspecting) Int.MAX_VALUE else if(lens) 3 else 1, overflow = TextOverflow.Ellipsis)
+        if(lens && inspecting) TextButton(onClick) { Text(stringResource(R.string.drawer_open)) }
     }
 }
 

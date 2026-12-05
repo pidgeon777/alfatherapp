@@ -223,6 +223,15 @@ class Store(context: Context, private val encrypted: Boolean = true) {
     var chatAutoScroll: Boolean
         get() = settings.getBoolean("chatAutoScroll", true)
         set(v) = settings.edit().putBoolean("chatAutoScroll", v).apply()
+    private val observedDrawer = androidx.compose.runtime.mutableStateOf(app.hermesandroid.sessions.DrawerAppearance(
+            app.hermesandroid.sessions.DrawerLayout.fromId(settings.getString("drawer.layout", null)),
+            settings.getBoolean("drawer.modelPhase", false), settings.getBoolean("drawer.activityCount", false),
+        ))
+    var drawerAppearance: app.hermesandroid.sessions.DrawerAppearance
+        get() = observedDrawer.value
+        set(v) { observedDrawer.value = v; settings.edit().putString("drawer.layout", v.layout.id)
+            .putBoolean("drawer.modelPhase", v.modelPhase).putBoolean("drawer.activityCount", v.activityCount).apply() }
+
     var haptics: Boolean
         get() = settings.getBoolean("haptics", true)
         set(v) = settings.edit().putBoolean("haptics", v).apply()

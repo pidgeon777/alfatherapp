@@ -41,9 +41,12 @@ data class SessionRow(
     val source: String,
     val pinned: Boolean,
     val archived: Boolean = false,
-    val messageCount: Int = 0,
+    val messageCount: Int? = null,
     /** Owning profile: the default profile's list merges every profile's chats (a helper bot's Discord channel…). */
     val profile: String? = null,
+    val model: String? = null,
+    /** Only timestamps actually supplied as activity (not the creation fallback used for ordering). */
+    val lastActivity: Double? = null,
 )
 
 /** One hit of `/api/sessions/search`: the chat (its live tip) and a snippet with `>>>match<<<` marks. */
@@ -547,7 +550,9 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
                 id, title, preview?.takeIf { it != title },
                 if (updated > 4e10) updated / 1000 else updated,
                 s.str("source") ?: "chat", s.bool("pinned") == true, s.bool("archived") == true,
-                s.num("message_count")?.toInt() ?: 0, s.str("profile"),
+                s.num("message_count")?.takeIf { it >= 0 && it <= Int.MAX_VALUE && it % 1 == 0.0 }?.toInt(), s.str("profile"),
+                (s["model"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
+                (s.num("last_active") ?: s.num("updated_at"))?.takeIf { it > 0 && it.isFinite() }?.let { if (it > 4e10) it / 1000 else it },
             )
         }
 

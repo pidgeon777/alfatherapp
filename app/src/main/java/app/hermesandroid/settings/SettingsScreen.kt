@@ -51,7 +51,7 @@ enum class SettingsPageId(@StringRes val title: Int) {
     Memory(R.string.settingsscreen_page_memory), Advanced(R.string.settingsscreen_page_advanced), Capabilities(R.string.settingsscreen_page_capabilities),
     HostPlugin(R.string.settingsscreen_page_host_plugin), Files(R.string.settingsscreen_page_files), Notifications(R.string.settingsscreen_page_notifications),
     Voice(R.string.settingsscreen_page_voice), Phone(R.string.settingsscreen_page_phone), Location(R.string.settingsscreen_page_location),
-    Health(R.string.settingsscreen_page_health), Alerts(R.string.settingsscreen_page_alerts),
+    Health(R.string.settingsscreen_page_health), Alerts(R.string.settingsscreen_page_alerts), Appearance(R.string.drawer_appearance),
 }
 
 @Composable
@@ -82,6 +82,7 @@ private fun SettingsSubPage(graph: AppGraph, p: SettingsPageId, bottomInset: Dp,
             }
             SettingsPageId.Model -> ModelPage(graph)
             SettingsPageId.Chat -> ChatSettingsPage(graph)
+            SettingsPageId.Appearance -> ConversationAppearanceSettings(graph.store)
             SettingsPageId.Memory -> MemoryPage(graph)
             SettingsPageId.Advanced -> {
                 app.hermesandroid.settings.Help(stringResource(R.string.settingsscreen_advanced_help))
@@ -162,6 +163,7 @@ private fun SettingsHome(graph: AppGraph, bottomInset: Dp, onBack: () -> Unit, o
             }
             SettingsGroup("App", AF.Tune) {
                 SettingsRow(AF.Tune, stringResource(R.string.device_route_options), first = true) { sheet = SettingsSheet.HomeOptions }
+                SettingsRow(AF.GridView, stringResource(R.string.drawer_appearance), detail = stringResource(R.string.drawer_list)) { open(SettingsPageId.Appearance) }
                 SettingsRow(AF.Person, stringResource(R.string.settingsscreen_profiles), detail = stringResource(R.string.settingsscreen_profiles_detail, graph.profiles.size)) { sheet = SettingsSheet.Profiles }
                 SettingsRow(
                     AF.Notifications, stringResource(R.string.settingsscreen_page_notifications),
