@@ -546,7 +546,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             if (composerSlot == ComposerSlot.PendingBot) require(!r.str("stored_session_id").isNullOrBlank()) { "Missing bot session id" }
             val stored = r.str("stored_session_id")?.takeIf(String::isNotBlank)
             if (pendingSend != null) {
-                require(runtime.isNotBlank() && stored != null) { "Missing session identity" }
+                require(runtime.isNotBlank() && (stored != null || !client.sessionAuthority && sending?.pick==null)) { "Missing session identity" }
                 require(r["info"].obj()?.str("profile_name")?.let { it==pickerProfile }!=false)
             }
             if (sending?.pick != null) {
