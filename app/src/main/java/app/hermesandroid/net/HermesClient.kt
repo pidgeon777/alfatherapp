@@ -220,29 +220,35 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
         store.username = r.str("user_id") ?: r.str("provider") ?: "OAuth"
     }
 
-    private suspend fun refreshOAuth() {
+    private suspend fun refreshOAuth(dashboard: String? = null) {
+        checkDashboard(dashboard)
         val t = runCatching { json.parseToJsonElement(store.oauthTokens).obj() }.getOrNull() ?: throw HttpError(401, tr(R.string.hermesclient_sign_in_again))
-        val r = tokenRequest("/auth/native/refresh", buildJsonObject { put("refresh_token", t.str("refresh_token").orEmpty()); put("provider", t.str("provider").orEmpty()) })
+        val r = tokenRequest("/auth/native/refresh", buildJsonObject { put("refresh_token", t.str("refresh_token").orEmpty()); put("provider", t.str("provider").orEmpty()) }, dashboard)
+        checkDashboard(dashboard)
         store.oauthTokens = r.toString()
     }
 
-    private suspend fun tokenRequest(path: String, body: JsonObject): JsonObject {
+    private suspend fun tokenRequest(path: String, body: JsonObject, dashboard: String? = null): JsonObject {
+        checkDashboard(dashboard)
+        val target = base + path
         val (code, text) = withContext(Dispatchers.IO) {
-            tokenHttp.newCall(Request.Builder().url(base + path).post(body.toString().toRequestBody(jsonType)).build()).execute().use { it.code to it.body.string() }
+            checkDashboard(dashboard)
+            tokenHttp.newCall(Request.Builder().url(target).post(body.toString().toRequestBody(jsonType)).build()).execute().use { it.code to it.body.string() }
         }
         val o = runCatching { json.parseToJsonElement(text).obj() }.getOrNull()
         if (code !in 200..299 || o?.str("access_token") == null) throw HttpError(code, o?.str("detail") ?: tr(R.string.hermesclient_sign_in_incomplete, code))
         return o
     }
 
-    private suspend fun passwordLogin() {
+    private suspend fun passwordLogin(dashboard: String? = null) {
+        checkDashboard(dashboard)
         val body = buildJsonObject {
             put("provider", "basic")
             put("username", store.username)
             put("password", store.password)
         }
         try {
-            rest("POST", "/auth/password-login", body, reauth = false)
+            rest("POST", "/auth/password-login", body, reauth = false, dashboard = dashboard)
         } catch (e: HttpError) {
             throw when (e.code) {
                 401 -> HttpError(401, tr(R.string.hermesclient_wrong_credentials))
@@ -252,18 +258,27 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
         }
     }
 
+    private fun checkDashboard(dashboard: String?) {
+        if (dashboard != null && dashboard != store.activeId) throw CancellationException("Dashboard changed")
+    }
+
     /** One REST call. A 401 means the session died: sign in again with the saved password and retry once. */
-    suspend fun rest(method: String, path: String, body: JsonObject? = null, reauth: Boolean = true, timeoutSec: Long = 30): JsonElement {
+    suspend fun rest(method: String, path: String, body: JsonObject? = null, reauth: Boolean = true, timeoutSec: Long = 30, dashboard: String? = null): JsonElement {
+        checkDashboard(dashboard)
+        val target = base + path // pin before dispatch; a late worker must never construct a URL for the next server
         // Parsed here too: callers run on the main thread, and a history or a data-URL reply is megabytes of JSON.
         val (code, parsed) = withContext(Dispatchers.IO) {
+            checkDashboard(dashboard)
             val reqBody = body?.toString()?.toRequestBody(jsonType) ?: if (method == "POST") ByteArray(0).toRequestBody(null) else null
             val client = if (timeoutSec == 30L) http else http.newBuilder().readTimeout(timeoutSec, TimeUnit.SECONDS).build()
-            client.newCall(Request.Builder().url(base + path).method(method, reqBody).build()).execute().use { it.code to it.body.string() }
+            client.newCall(Request.Builder().url(target).method(method, reqBody).build()).execute().use { it.code to it.body.string() }
                 .let { (code, text) -> code to runCatching { json.parseToJsonElement(text) }.getOrNull() }
         }
+        checkDashboard(dashboard)
         if (code == 401 && reauth) {
-            if (store.oauthTokens.isNotEmpty()) refreshOAuth() else passwordLogin()
-            return rest(method, path, body, reauth = false, timeoutSec = timeoutSec)
+            if (store.oauthTokens.isNotEmpty()) refreshOAuth(dashboard) else passwordLogin(dashboard)
+            checkDashboard(dashboard)
+            return rest(method, path, body, reauth = false, timeoutSec = timeoutSec, dashboard = dashboard)
         }
         if (code !in 200..299) {
             throw HttpError(code, parsed.obj()?.str("detail") ?: tr(R.string.hermesclient_server_error, code), parsed.obj()?.str("code"))

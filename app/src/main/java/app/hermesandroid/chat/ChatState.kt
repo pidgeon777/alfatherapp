@@ -32,8 +32,6 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -143,8 +141,15 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         private set
     var loadingOlder by mutableStateOf(false)
         private set
-    private var historyOffset = 0
-    private var historyLock = Mutex()
+    var remainingOlder by mutableStateOf<Long?>(null)
+        private set
+    var historyProgress by mutableStateOf(0L)
+        private set
+    private var window = HistoryWindow()
+    private var olderJob: Job? = null
+    private var cachedKeys = emptySet<Long>()
+    // Results precede their calls in backwards pagination. Keep unmatched results only until the call arrives.
+    private val pendingHistoryResults = HashMap<String, String>()
 
     // Composer
     var draftField by mutableStateOf(androidx.compose.ui.text.input.TextFieldValue())
@@ -355,12 +360,13 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         remember()
         graph.chats.markSeen(stored)
         val file = cacheFile(stored)
+        val openingLimit = graph.store.historyOpen.toLong()
         val generation = opened
         viewScope.launch {
             // Saved chats open at once (read-only until the server answers); the file is read off the main thread.
-            withContext(cacheIO) { readCache(file) }?.takeIf { generation == opened && storedId == stored && messages.isEmpty() }
-                ?.let { cached -> messages.addAll(cached); nextKey = (cached.maxOfOrNull { it.key } ?: 0) + 1; offline = true }
-            runCatching { loadHistory(stored, older = false) }.onFailure { if (isActive && messages.isEmpty()) addSystem(tr(R.string.chatstate_history_failed, it.message.toString()), error = true) }
+            withContext(cacheIO) { readCache(file) }?.takeIf { sameHistory(stored, generation) && messages.isEmpty() }
+                ?.let { cached -> cachedKeys = cached.mapTo(HashSet()) { it.key }; messages.addAll(cached); nextKey = (cached.maxOfOrNull { it.key } ?: 0) + 1; offline = true }
+            runCatching { readHistoryPage(stored, generation, false, openingLimit) }.onFailure { if (isActive && sameHistory(stored, generation) && messages.isEmpty()) addSystem(tr(R.string.chatstate_history_failed, it.message.toString()), error = true) }
             if (isActive && client.connected.value && runtimeId == null) resume(stored) // otherwise the connect hook resumes it
         }
     }
@@ -390,7 +396,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             if (existing != null) {
                 resolveBot(existing)
                 remember()
-                runCatching { loadHistory(existing, older = false) }
+                runCatching { readHistoryPage(existing, opened, false, graph.store.historyOpen.toLong()) }
                 if (client.connected.value) resume(existing)
             } else {
                 create(buildJsonObject {
@@ -507,8 +513,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         takeoverOffered = false
         hasOlder = false
         loadingOlder = false
-        historyLock = Mutex()
-        historyOffset = 0
+        window = HistoryWindow(); olderJob = null; cachedKeys = emptySet(); pendingHistoryResults.clear()
+        remainingOlder = null; historyProgress = 0
         offline = false
         workerChat = false
         draft = ""
@@ -574,53 +580,60 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     // ---- history ----
 
-    fun loadOlder() {
+    /** A null one-shot target means all, never a request for an unbounded server page. */
+    fun loadOlder(quantity: Long? = graph.store.historyTap.toLong(), onPrepend: () -> Unit = {}) {
         val stored = storedId ?: return
-        if (loadingOlder || !hasOlder) return
-        viewScope.launch { runCatching { loadHistory(stored, older = true) } }
-    }
-
-    private suspend fun loadHistory(stored: String, older: Boolean) {
+        if (loadingOlder || !hasOlder || (quantity != null && quantity <= 0)) return
         val generation = opened
-        historyLock.withLock {
-            if (opened == generation && storedId == stored && (!older || hasOlder)) readHistoryPage(stored, older, generation)
+        loadingOlder = true; historyProgress = 0
+        val job = viewScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                while (hasOlder && (quantity == null || historyProgress < quantity)) {
+                    val desired = minOf(quantity?.minus(historyProgress) ?: Long.MAX_VALUE, remainingOlder ?: Long.MAX_VALUE)
+                    val n = readHistoryPage(stored, generation, true, desired, onPrepend)
+                    historyProgress += n
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { if (sameHistory(stored, generation)) { remainingOlder = null; graph.notify(tr(R.string.history_interrupted)) } }
+            finally { if (generation == opened) { loadingOlder = false; olderJob = null } }
         }
+        olderJob = job; job.start()
     }
+    fun cancelOlder() { olderJob?.cancel() }
+    private fun sameHistory(stored: String, generation: Int) = opened == generation && isOpen && storedId == stored &&
+        boundOwner == activeOwner() && graph.activeDashboard == graph.store.activeId
 
-    suspend fun goToHistoryStart(scrollToStart: suspend () -> Unit) {
-        val generation = opened
-        val stored = storedId
-        jumpToHistoryStart({ opened == generation && storedId == stored }, { stored != null && hasOlder },
-            { loadHistory(checkNotNull(stored), older = true) }, scrollToStart)
-    }
+    suspend fun goToHistoryStart(scrollToStart: suspend () -> Unit) = scrollToStart()
 
-    private suspend fun readHistoryPage(stored: String, older: Boolean, generation: Int) {
-        loadingOlder = older
-        try {
-            val id = URLEncoder.encode(stored, "UTF-8")
-            val offset = if (older) historyOffset else 0
-            val r = client.rest("GET", scoped("/api/sessions/$id/messages?limit=$PAGE&offset=$offset&order=latest&include_compacted=true&inline_images=false")).obj()
-            val rows = (r?.get("messages") as? JsonArray).orEmpty().mapNotNull { it.obj() }
-            if (storedId != stored || opened != generation) return
-            historyOffset = offset + rows.size
-            hasOlder = rows.size >= PAGE
-            val page = parseHistory(rows.sortedBy { it.num("id") ?: it.num("timestamp") ?: 0.0 })
-            if (older) {
-                messages.addAll(0, page)
-                if (current >= 0) current += page.size // an earlier page shifts the active streaming row
-            } else {
-                // The first server answer replaces the cached copy.
-                val live = messages.filter { it.rowId == null && !offline }
-                val kept = keepKeys(messages, page)
-                messages.clear()
-                messages.addAll(kept)
-                messages.addAll(live)
-                offline = false
-                current = -1
-            }
-        } finally {
-            if (opened == generation) loadingOlder = false
+    private suspend fun readHistoryPage(stored: String, generation: Int, older: Boolean, desired: Long, onPrepend: () -> Unit = {}): Int {
+        currentCoroutineContext().ensureActive()
+        if (!sameHistory(stored, generation)) throw kotlinx.coroutines.CancellationException("Chat changed")
+        val q = window.request(older, desired)
+        val profile = chatProfile ?: graph.profile
+        val id = URLEncoder.encode(stored, "UTF-8")
+        val path = client.withProfile("/api/sessions/$id/messages?limit=${q.limit}&offset=${q.offset}&order=latest&include_compacted=true&inline_images=false", profile)
+        val response = requireNotNull(client.rest("GET", path, dashboard = graph.activeDashboard).obj())
+        currentCoroutineContext().ensureActive()
+        if (!sameHistory(stored, generation)) throw kotlinx.coroutines.CancellationException("Chat changed")
+        val accepted = window.validate(q, response, profile)
+        val page = parseHistory(accepted.rows)
+        window.commit(accepted)
+        remainingOlder = accepted.remaining
+        hasOlder = remainingOlder != 0L
+        if (!hasOlder) pendingHistoryResults.clear()
+        if (older) {
+            messages.addAll(0, page)
+            if (current >= 0) current += page.size
+            onPrepend()
+        } else {
+            val streamingKey = messages.getOrNull(current)?.key
+            val live = if (offline) messages.filter { it.key !in cachedKeys } else messages.toList()
+            val kept = keepKeys(messages, page)
+            messages.clear(); messages.addAll(kept); messages.addAll(live)
+            offline = false; cachedKeys = emptySet()
+            current = if (streamingKey == null) -1 else messages.indexOfLast { it.key == streamingKey }
         }
+        return accepted.rows.size
     }
 
     private fun parseHistory(rows: List<JsonObject>): List<ChatMsg> {
@@ -629,7 +642,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             if (m.str("display_kind") == "hidden") continue
             val text = textOf(m["content"] ?: m["text"])
             val time = ((m.num("timestamp") ?: m.num("created_at") ?: 0.0) * 1000).toLong()
-            val rowId = m.num("id")?.toLong()
+            val rowId = m.str("id")?.toLongOrNull()
             val reaction = (m["reactions"] as? JsonArray)?.firstNotNullOfOrNull { it.obj()?.takeIf { r -> r.str("author") == USER_AUTHOR }?.str("emoji") }
             when (m.str("role")) {
                 "user" -> if (!text.startsWith("[Result:")) out += msg(Role.User, userWords(text)).copy(time = time, rowId = rowId, reaction = reaction)
@@ -638,12 +651,15 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     if (text.isNotBlank() || reasoningText.isNotBlank()) out += msg(Role.Assistant, text).copy(reasoning = reasoningText, time = time, rowId = rowId, reaction = reaction)
                     (m["tool_calls"] as? JsonArray).orEmpty().mapNotNull { it.obj() }.forEach { call ->
                         val fn = call["function"].obj()
-                        out += msg(Role.Tool, "").copy(toolName = fn?.str("name").orEmpty(), toolId = call.str("id").orEmpty(), args = fn?.str("arguments").orEmpty())
+                        val toolId = call.str("id").orEmpty()
+                        out += msg(Role.Tool, "").copy(toolName = fn?.str("name").orEmpty(), toolId = toolId,
+                            args = fn?.str("arguments").orEmpty(), result = pendingHistoryResults.remove(toolId).orEmpty())
                     }
                 }
                 "tool" -> {
                     val i = out.indexOfLast { it.role == Role.Tool && it.toolId == m.str("tool_call_id") }
                     if (i >= 0) out[i] = out[i].copy(result = text)
+                    else m.str("tool_call_id")?.takeIf(String::isNotBlank)?.let { pendingHistoryResults[it] = text }
                 }
                 "system" -> if (text.isNotBlank()) out += msg(Role.System, text).copy(time = time)
             }
@@ -1245,7 +1261,6 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         runCatching { json.decodeFromString(ListSerializer(ChatMsg.serializer()), file.readText()) }.getOrNull()
 
     companion object {
-        const val PAGE = 120
         const val CACHE_MESSAGES = 200
         const val MAX_ATTACHMENT_BYTES = 16L * 1024 * 1024
         const val USER_AUTHOR = "user"

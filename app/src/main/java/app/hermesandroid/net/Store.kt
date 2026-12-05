@@ -232,6 +232,16 @@ class Store(context: Context, private val encrypted: Boolean = true) {
         set(v) { observedDrawer.value = v; settings.edit().putString("drawer.layout", v.layout.id)
             .putBoolean("drawer.modelPhase", v.modelPhase).putBoolean("drawer.activityCount", v.activityCount).apply() }
 
+    var historyOpen: Int
+        get() = settings.getInt("history.open", 120).coerceIn(1, 500)
+        set(v) = settings.edit().putInt("history.open", v.coerceIn(1, 500)).apply()
+    var historyTap: Int
+        get() = settings.getInt("history.tap", 120).coerceIn(1, 500)
+        set(v) = settings.edit().putInt("history.tap", v.coerceIn(1, 500)).apply()
+    /** Zero delegates to the current Android accessibility/device timeout. */
+    var historyHoldMs: Int
+        get() = settings.getInt("history.holdMs", 0).coerceAtLeast(0)
+        set(v) = settings.edit().putInt("history.holdMs", v.coerceAtLeast(0)).apply()
     var haptics: Boolean
         get() = settings.getBoolean("haptics", true)
         set(v) = settings.edit().putBoolean("haptics", v).apply()

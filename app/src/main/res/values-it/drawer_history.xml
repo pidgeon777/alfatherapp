@@ -1,0 +1,26 @@
+<resources>
+    <string name="history_interrupted">Caricamento interrotto. I messaggi caricati sono stati conservati. Riprova o riapri la chat se la cronologia è cambiata.</string>
+    <string name="history_title">Cronologia</string>
+    <string name="history_help">I conteggi si riferiscono alle righe della cronologia, non alle bolle visibili.</string>
+    <string name="history_open">Righe all’apertura di una chat</string>
+    <string name="history_tap">Righe per tocco</string>
+    <string name="history_limits">Inserisci da 1 a 500 righe.</string>
+    <string name="history_hold">Pressione prolungata (ms)</string>
+    <string name="history_android">Durata di Android</string>
+    <string name="history_hold_help">Inserisci una durata positiva in millisecondi o usa la durata di Android.</string>
+    <string name="history_pick">Scegli quantità</string>
+    <string name="history_prompt">Quanti messaggi precedenti vuoi caricare?</string>
+    <string name="history_all">Tutti i rimanenti</string>
+    <string name="history_all_n">Tutti i rimanenti — %1$,d</string>
+    <string name="history_usual">Quantità abituale — %1$,d</string>
+    <string name="history_custom">Quantità personalizzata</string>
+    <string name="history_invalid">Inserisci un numero intero positivo.</string>
+    <string name="history_too_many">Restano solo %1$,d righe.</string>
+    <string name="history_cancel">Annulla</string>
+    <string name="history_load">Carica</string>
+    <string name="history_load_unknown">Carica messaggi precedenti (fino a %1$,d)</string>
+    <string name="history_load_known">Carica messaggi precedenti (%1$,d su %2$,d)</string>
+    <string name="history_progress">Caricate %1$,d righe precedenti</string>
+    <string name="history_say_known">Carica %1$,d dei %2$,d messaggi precedenti</string>
+    <string name="history_start">Inizio dei messaggi caricati</string>
+</resources>

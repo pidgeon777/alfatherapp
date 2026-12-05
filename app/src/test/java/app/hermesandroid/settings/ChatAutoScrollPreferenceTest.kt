@@ -14,6 +14,16 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29], application = HermesApp::class)
 class ChatAutoScrollPreferenceTest {
+    @Test fun historyDefaultsClampIndependentlyAndAndroidDurationCanBeRestored() {
+        fun reopen() = Store(RuntimeEnvironment.getApplication(), false)
+        val store = reopen()
+        assertEquals(120, store.historyOpen); assertEquals(120, store.historyTap); assertEquals(0, store.historyHoldMs)
+        store.historyOpen = 0; store.historyTap = 501; store.historyHoldMs = 700
+        val restored = reopen()
+        assertEquals(1, restored.historyOpen); assertEquals(500, restored.historyTap); assertEquals(700, restored.historyHoldMs)
+        restored.historyHoldMs = 0; restored.historyTap = 2
+        assertEquals(0, store.historyHoldMs); assertEquals(1, store.historyOpen); assertEquals(2, store.historyTap)
+    }
     @Test fun preferenceIsOnByDefaultAndSurvivesFreshGraphsOnBothServers() {
         val context = RuntimeEnvironment.getApplication()
         fun reopen() = AppGraph(context, Store(context, false))

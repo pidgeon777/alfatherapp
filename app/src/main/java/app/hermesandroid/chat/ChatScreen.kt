@@ -155,7 +155,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     var sheet by remember { mutableStateOf<Sheet?>(null) }
 
     val atBottom by remember(list) { derivedStateOf { !list.canScrollForward } }
-    val showStart by remember(list) { derivedStateOf { showJumpToStart(list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset, s.hasOlder) } }
+    val showStart by remember(list) { derivedStateOf { showJumpToStart(list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset) } }
     var jumpingToStart by remember(list) { mutableStateOf(false) }
     // On a preference change, attach only if the reader is already at the exact end. OFF never
     // positions the list, including on history load. A new chat gets its own list and latch.
@@ -202,7 +202,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
             val layoutToFollow = if (!atEnd && following && !list.isScrollInProgress && !jumpingToStart) list.layoutInfo else null
             (atEnd && !jumpingToStart) to layoutToFollow
         }.collect { (atEnd, layout) ->
-            if (atEnd) following = true
+            if (atEnd && !s.loadingOlder) following = true
             else if (layout != null && following && !jumpingToStart && !list.isScrollInProgress) {
                 val end = layout.totalItemsCount - 1
                 if (end >= 0) list.scrollToItem(end, Int.MAX_VALUE / 2)
@@ -227,8 +227,18 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                     ) {
                         if (s.hasOlder) row("older") {
                             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                if (s.loadingOlder) CircularProgressIndicator(Modifier.size(18.dp), color = c.accent, strokeWidth = 2.dp)
-                                else SettingsButton(stringResource(R.string.chatscreen_load_older)) { s.loadOlder() }
+                                if (s.loadingOlder) Spacer(Modifier.height(96.dp)) else HistoryControls(graph.store.historyTap, s.remainingOlder, graph.store.historyHoldMs) { quantity ->
+                                    following = false
+                                    s.loadOlder(quantity) {
+                                        // layoutInfo still describes the viewport before this prepend. Anchor a *message*,
+                                        // not the disappearing load button. Re-evaluate each page if the reader moves.
+                                        val anchor = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key is Long }
+                                        if (anchor != null) {
+                                            val index = s.messages.indexOfFirst { it.key == anchor.key }
+                                            if (index >= 0) list.requestScrollToItem(index + (if (s.hasOlder) 1 else 0), -anchor.offset)
+                                        }
+                                    }
+                                }
                             }
                         }
                         if (s.offline) row("offline") { StatusLine(stringResource(R.string.chatscreen_offline), c.secondary, AF.Sync) }
@@ -247,6 +257,14 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                         }
                         if (s.running) row("working", glide = false) { WorkingLine(s.chatProfile ?: graph.profile, s.turnStartedAt, s.messages.lastOrNull(), s.statusText, graph.profiles) }
                         else s.statusText?.let { row("status", glide = false) { StatusLine(it, c.secondary, AF.Sync) } }
+                    }
+                    if (s.loadingOlder) {
+                        androidx.compose.material3.Surface(modifier = Modifier.align(Alignment.TopCenter)) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(stringResource(R.string.history_progress, s.historyProgress))
+                                androidx.compose.material3.TextButton(onClick = s::cancelOlder) { Text(stringResource(R.string.history_cancel)) }
+                            }
+                        }
                     }
                     if (showStart || jumpingToStart) {
                         TranscriptJumpButton(Modifier.align(Alignment.TopEnd).padding(end = 18.dp, top = 14.dp),

@@ -125,6 +125,39 @@ class TranscriptAutoScrollTest {
         val name = host.get().getString(resource)
         node.config.getOrNull(SemanticsActions.OnClick)?.label == name || name in node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
     }
+    @Test fun historyRowOffersSecondaryActionAndNoLoadBeforeConfirmation() {
+        mount(); graph.changeChatAutoScroll(false)
+        chat.javaClass.getDeclaredMethod("setHasOlder", Boolean::class.javaPrimitiveType).apply { isAccessible = true }.invoke(chat, true)
+        settle()
+        val row = nodes().singleOrNull { it.config.getOrNull(SemanticsActions.OnLongClick)?.label == "Choose quantity" }
+        assertNotNull("history row must expose a named long-click action to accessibility", row)
+        assertTrue(row!!.config[SemanticsActions.OnLongClick].action!!.invoke()); settle()
+        assertEquals(0L, chat.historyProgress); assertFalse(chat.loadingOlder)
+    }
+    @Test fun configuredHoldOpensAllByDefaultAndReleaseDoesNotAlsoTap() {
+        host = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        graph = AppGraph(host.get().applicationContext, Store(host.get(), false))
+        val selections = mutableListOf<Long?>()
+        scope.launch { recomposer.runRecomposeAndApplyChanges() }
+        host.get().setContentView(ComposeView(host.get()).apply {
+            setParentCompositionContext(recomposer); setContent { AfTheme { HistoryControls(12, 700, 800) { selections += it } } }
+        }); settle()
+        fun named(value: String) = android.view.inspector.WindowInspector.getGlobalWindowViews().asSequence().flatMap(::roots)
+            .flatMap { walk(it.semanticsOwner.rootSemanticsNode) }.firstOrNull { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == value } }
+        val center = checkNotNull(named("Load earlier messages (12 of 700)")).boundsInWindow.center
+        fun press(frames: Int) {
+            val down = android.os.SystemClock.uptimeMillis(); touch(android.view.MotionEvent.ACTION_DOWN, down, center.x, center.y)
+            settle(frames); touch(android.view.MotionEvent.ACTION_UP, down, center.x, center.y); settle()
+        }
+        press(38); assertEquals(listOf(12L), selections) // longer than Android default but shorter than 800 ms
+        press(60); assertEquals(listOf(12L), selections)
+        val all = checkNotNull(named("All remaining — 700")); assertTrue(all.config[SemanticsProperties.Selected])
+        checkNotNull(named("Cancel")).config[SemanticsActions.OnClick].action!!.invoke(); settle()
+        assertEquals(listOf(12L), selections)
+        checkNotNull(named("Choose quantity")).config[SemanticsActions.OnClick].action!!.invoke(); settle()
+        checkNotNull(named("Load")).config[SemanticsActions.OnClick].action!!.invoke(); settle()
+        assertEquals(listOf(12L, null), selections)
+    }
     private fun history() { repeat(24) { chat.messages += ChatMsg(it.toLong(), Role.User, "History $it") }; settle() }
     private fun append(id: Int) { chat.messages += ChatMsg(id.toLong(), Role.User, "History $id"); settle() }
 

@@ -609,6 +609,7 @@ fun ChatSettingsPage(graph: AppGraph) {
     Card(null, AF.Chat) {
         SwitchRow(stringResource(R.string.configpages_auto_scroll), stringResource(R.string.configpages_auto_scroll_help), graph.chatAutoScroll, onChange = graph::changeChatAutoScroll)
     }
+    HistorySettings(graph.store)
     Card(stringResource(R.string.configpages_vibration), AF.Vibration) {
         SwitchRow(stringResource(R.string.configpages_haptics), stringResource(R.string.configpages_haptics_help), DisplayPrefs.haptics) { graph.setHaptics(it) }
     }

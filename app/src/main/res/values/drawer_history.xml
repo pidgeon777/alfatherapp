@@ -1,0 +1,26 @@
+<resources>
+    <string name="history_interrupted">History interrupted. Loaded messages were kept. Retry, or reopen the chat if its history changed.</string>
+    <string name="history_title">History</string>
+    <string name="history_help">Counts refer to history rows, not visible chat bubbles.</string>
+    <string name="history_open">Rows when opening a chat</string>
+    <string name="history_tap">Rows per tap</string>
+    <string name="history_limits">Enter 1–500 rows.</string>
+    <string name="history_hold">Long press (ms)</string>
+    <string name="history_android">Android duration</string>
+    <string name="history_hold_help">Enter a positive duration in milliseconds, or use Android duration.</string>
+    <string name="history_pick">Choose quantity</string>
+    <string name="history_prompt">How many earlier messages do you want to load?</string>
+    <string name="history_all">All remaining</string>
+    <string name="history_all_n">All remaining — %1$,d</string>
+    <string name="history_usual">Usual quantity — %1$,d</string>
+    <string name="history_custom">Custom quantity</string>
+    <string name="history_invalid">Enter a positive whole number.</string>
+    <string name="history_too_many">Only %1$,d remaining.</string>
+    <string name="history_cancel">Cancel</string>
+    <string name="history_load">Load</string>
+    <string name="history_load_unknown">Load earlier messages (up to %1$,d)</string>
+    <string name="history_load_known">Load earlier messages (%1$,d of %2$,d)</string>
+    <string name="history_progress">Loaded %1$,d earlier rows</string>
+    <string name="history_say_known">Load %1$,d of %2$,d earlier messages</string>
+    <string name="history_start">Start of loaded messages</string>
+</resources>
