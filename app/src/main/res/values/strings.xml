@@ -6,4 +6,12 @@
     <string name="shortcut_talk">Talk</string>
     <string name="shortcut_talk_long">Talk with Gemini Live</string>
     <string name="widget_description">Follow your latest chat, start a new one or talk live.</string>
+    <string name="picker_last_context">Last known context %1$d%%</string>
+    <string name="picker_default_effort">Use model’s default thinking level</string>
+    <string name="picker_disconnected">Connect to the verified account to load models.</string>
+    <string name="picker_default">Default: %1$s</string>
+    <string name="picker_no_effort">Thinking levels unavailable for this model</string>
+    <string name="picker_requested_effort">Requested Hermes level. The gateway must verify the effective route before the first turn.</string>
+    <string name="picker_inherit">Use profile defaults</string>
+    <string name="picker_refresh">Refresh models</string>
 </resources>

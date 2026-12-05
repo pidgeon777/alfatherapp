@@ -37,6 +37,7 @@ private fun ChatOwner.composerKey(slot: ComposerSlot) = when (slot) {
 @Serializable internal data class DraftFile(val uri: String, val name: String, val mime: String, val size: Long)
 @Serializable internal data class LocalComposer(
     val text: String = "", val start: Int = 0, val end: Int = 0, val files: List<DraftFile> = emptyList(), val cwd: String? = null,
+    val pick: DraftPick? = null,
 ) {
     fun field() = TextFieldValue(text, TextRange(start.coerceIn(0, text.length), end.coerceIn(0, text.length)))
     fun attachments() = files.map { Attachment(Uri.parse(it.uri), it.name, it.mime, it.size) }

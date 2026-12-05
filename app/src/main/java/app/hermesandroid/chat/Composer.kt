@@ -122,11 +122,12 @@ internal fun Composer(s: ChatState, profile: String, onModel: () -> Unit, onCont
                 }
                 Box(Modifier.weight(1f)) { ModelPill(s, onModel) }
                 val working by remember(s) { derivedStateOf { s.subagents.count { it.status == "running" } } }
-                if (working > 0) Row(Modifier.pressable(label = stringResource(R.string.composer_agents), onClick = onAgents), verticalAlignment = Alignment.CenterVertically) {
+                val cached = s.cachedAgents?.takeIf { working==0 && it>0 }
+                if (working > 0 || cached != null) Row(Modifier.pressable(label = stringResource(R.string.composer_agents), onClick = onAgents), verticalAlignment = Alignment.CenterVertically) {
                     Icon(AF.Group, null, tint = c.accent, modifier = Modifier.size(15.dp))
-                    Text("$working", style = CType.data.semibold(), color = c.accent)
+                    Text(if(cached!=null) "~$cached" else "$working", style = CType.data.semibold(), color = c.accent)
                 }
-                ContextRing(s.contextPercent, onContext)
+                ContextRing(s.contextPercent, s.percentCached, onContext)
                 key(s.opened, s.graph.activeDashboard, voice.ownerKey, voice.recordingId,
                     voice.isTranscribingHere, voice.isRecordingElsewhere, voice.canStart) {
                     val gate = rememberVoiceGate(s, voice)
@@ -171,8 +172,8 @@ private fun ModelPill(s: ChatState, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         if (s.yolo) Icon(AF.RemoveModerator, "YOLO", tint = c.orange, modifier = Modifier.size(13.dp))
-        Text(modelLabel(s.model), style = CType.subheadline.medium(), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-        s.reasoning?.let { Text(reasoningLabel(it), style = CType.subheadline, color = c.secondary, maxLines = 1) }
+        Text(if (s.localPicker && s.visiblePick == null && s.pickerModel != null) stringResource(R.string.picker_default,modelLabel(s.pickerModel)) else modelLabel(s.pickerModel), style = CType.subheadline.medium(), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+        s.pickerEffort?.let { Text(reasoningLabel(it), style = CType.subheadline, color = c.secondary, maxLines = 1) }
     }
 }
 
@@ -424,10 +425,10 @@ private fun MainButton(s: ChatState, gate: VoiceGate, transcribing: Boolean) {
 
 /** The well has the same painted diameter as the adjacent buttons. Text scales until it would hit the arc. */
 @Composable
-internal fun ContextRing(percent: Int?, onClick: () -> Unit) {
+internal fun ContextRing(percent: Int?, cached: Boolean = false, onClick: () -> Unit) {
     val c = C.colors
     val used = percent?.coerceIn(0, 100)
-    val label = if (used == null) stringResource(R.string.composer_context_unknown) else stringResource(R.string.composer_context, used)
+    val label = if (cached && used!=null) stringResource(R.string.picker_last_context,used) else if (used == null) stringResource(R.string.composer_context_unknown) else stringResource(R.string.composer_context, used)
     val ink = when {
         used == null -> c.secondary
         used <= 50 -> androidx.compose.ui.graphics.lerp(c.success, c.yellow, used / 50f)
@@ -445,7 +446,7 @@ internal fun ContextRing(percent: Int?, onClick: () -> Unit) {
         }
         val maxSize = with(androidx.compose.ui.platform.LocalDensity.current) { (if (used == 100) 11.dp else 13.dp).toSp() }
         val size = minOf(CType.data.fontSize.value, maxSize.value).sp
-        Text(used?.toString() ?: "—", style = CType.data.semibold().copy(fontSize = size, lineHeight = size),
+        Text(if(cached && used != null) "~$used" else used?.toString() ?: "—", style = CType.data.semibold().copy(fontSize = size, lineHeight = size),
             maxLines = 1, softWrap = false, color = c.text, modifier = Modifier.clearAndSetSemantics {})
     }
 }

@@ -186,7 +186,8 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         check(!origin.worker && !origin.phoneControl && !draft.text.trimStart().startsWith('/'))
         val stored = (job.address.slot as? ComposerSlot.Stored)?.id
         val result = call(if (stored == null) "session.create" else "session.resume", buildJsonObject {
-            put("cols", 96); put("source", "desktop")
+            if (chat.graph.client.sessionAuthority && stored==null) { put("source","gui"); (job.address.slot as? ComposerSlot.Fresh)?.let { put("request_id",it.key) } }
+            else { put("cols", 96); put("source", "desktop") }
             if (stored != null) { put("session_id", stored); put("omit_messages", true) }
             else draft.cwd?.let { put("cwd", it) }
         }, 60_000).jsonObject
@@ -203,6 +204,10 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         } else chat.attachDictationRuntime(job.address, sid)
         ready()
         val busy = result.bool("running") ?: info?.bool("running") ?: if (stored == null) false else error("Unknown busy state")
+        draft.pick?.let { pick ->
+            require(!busy); val target=chat.targetFor(result,sid,resolved,job.address.owner.profile)
+            chat.applyPick(pick,target,{ chat.showing(job.address) },::ready); ready()
+        }
         val text = chat.stageDictation(draft, sid) { method, params, timeout -> call(method, params, timeout) }
         ready()
         val steer = busy && origin.busy == BusyAction.Steer
@@ -213,9 +218,10 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         val method = when { steer -> "session.steer"; redirect -> "session.redirect"; else -> "prompt.submit" }
         job.issued = true
         val ack = call(method, buildJsonObject {
-            put("session_id", sid); put("text", wire); if (busy && !steer && !redirect) put("queued", true)
+            put("session_id", sid); put("text", wire); if (chat.graph.client.sessionAuthority && method=="prompt.submit") put("submission_id",transmitting.getValue(job.address)); if (busy && !steer && !redirect) put("queued", true)
         }, 180_000).obj()
-        check(ack?.str("status") in setOf("streaming", "queued", "steered", "redirected", "ok", "accepted"))
+        check(if (draft.pick!=null) acceptedFirstPrompt(ack,sid,chat.graph.client.sessionAuthority)
+            else ack?.str("status") in setOf("streaming", "queued", "steered", "redirected", "ok", "accepted"))
         // Someone may already be typing their next message. Never clear it on receipt.
         chat.replaceDictation(job.address, draft, LocalComposer(cwd = draft.cwd))
         chat.acceptedDictation(job.address, sid, text, origin.council, steer)

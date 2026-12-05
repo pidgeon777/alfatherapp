@@ -142,6 +142,19 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
 
     /** Single consumer (AppGraph); unlimited so streamed deltas are never dropped. */
     val inbox = Channel<Any>(Channel.UNLIMITED)
+    internal data class AuthenticatedOrigin(val device: String, val origin: String, val principal: String)
+    internal var authenticatedOrigin  : AuthenticatedOrigin? = null
+        private set
+    private fun origin() = store.activeId.let { id -> store.recordingPrincipal(id)?.let { AuthenticatedOrigin(id,base,it) } }
+    private var checkedAt = -1L
+    private var checkedOrigin: AuthenticatedOrigin? = null
+    internal fun matchesOrigin(a: AuthenticatedOrigin): Boolean {
+        val revision=store.identityChanges.value
+        if(checkedAt!=revision) { checkedOrigin=origin(); checkedAt=revision }
+        return checkedOrigin==a
+    }
+    @Volatile internal var sessionAuthority = false
+        private set
     val connected = MutableStateFlow(false)
     private val liveDashboard = MutableStateFlow<String?>(null)
     val connectedDashboard: kotlinx.coroutines.flow.StateFlow<String?> get() = liveDashboard
@@ -326,6 +339,8 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
 
     private suspend fun openSocket() {
         val dashboard = store.activeId
+        sessionAuthority = false
+        val identity = origin()
         val ticket = rest("POST", "/api/auth/ws-ticket").obj()?.str("ticket") ?: throw IOException(tr(R.string.hermesclient_no_ticket))
         val gate = CompletableDeferred<Unit>()
         ready = gate
@@ -339,6 +354,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
         val caps = call("client.capabilities", buildJsonObject { put("server_requests", true) }, scoped = false).obj()
         declinesNotShown = caps?.bool("declines_not_shown") ?: false
         if (ws !== socket || store.activeId != dashboard) return
+        authenticatedOrigin = identity?.takeIf(::matchesOrigin)
         liveDashboard.value = dashboard
         connected.value = true
         startPing(socket)
@@ -377,6 +393,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     private fun dropSocket(socket: WebSocket?) {
         if (socket == null || ws !== socket) return
         ws = null
+        authenticatedOrigin = null
         liveDashboard.value = null
         connected.value = false
         pingJob?.cancel()
@@ -386,8 +403,8 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     }
 
     private inner class Listener : WebSocketListener() {
-        override fun onMessage(webSocket: WebSocket, text: String) = handle(text)
-        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = handle(bytes.utf8())
+        override fun onMessage(webSocket: WebSocket, text: String) { if (ws===webSocket) handle(text) }
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) { if(ws===webSocket) handle(bytes.utf8()) }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             lastError.value = response?.let { tr(R.string.hermesclient_ws_refused, it.code) } ?: t.message
@@ -417,7 +434,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     private fun handle(text: String) = parseFrames(text).forEach { f ->
         when (f) {
             is HermesEvent -> {
-                if (f.type == "gateway.ready") ready?.complete(Unit)
+                if (f.type == "gateway.ready") { sessionAuthority = f.payload.bool("session_authority") == true; ready?.complete(Unit) }
                 inbox.trySend(f)
             }
             is ServerRequest -> inbox.trySend(f)

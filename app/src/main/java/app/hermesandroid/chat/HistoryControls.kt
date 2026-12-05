@@ -42,30 +42,26 @@ internal fun HistoryControls(usual: Int, remaining: Long?, holdMs: Int, onLoad: 
     val spoken = if (remaining == null) label else stringResource(R.string.history_say_known, n, remaining)
     val narrow = LocalConfiguration.current.screenWidthDp < 600 || LocalDensity.current.fontScale > 1.3f
     Box {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            val tap by rememberUpdatedState { onLoad(n) }
-            val longPress by rememberUpdatedState { Haptic.Medium.perform(view); choosing = true }
-            Box(Modifier.heightIn(min = 48.dp).semantics(mergeDescendants = true) {
-                role = Role.Button
-                onClick(spoken) { tap(); true }; onLongClick(choose) { longPress(); true }
-            }.onKeyEvent {
-                if (it.key !in listOf(Key.Enter, Key.NumPadEnter, Key.Spacebar, Key.DirectionCenter)) false
-                else { if (it.type == KeyEventType.KeyUp) tap(); true }
-            }.focusable().pointerInput(duration) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(); down.consume()
-                    // A release/cancellation is distinct from a timeout; dragging out must do neither.
-                    val outcome = withTimeoutOrNull(duration) {
-                        val up = waitForUpOrCancellation(); up?.consume(); up != null
-                    }
-                    if (outcome == true) tap() else if (outcome == null) {
-                        longPress(); waitForUpOrCancellation()?.consume()
-                    }
+        val tap by rememberUpdatedState { onLoad(n) }
+        val longPress by rememberUpdatedState { Haptic.Medium.perform(view); choosing = true }
+        Box(Modifier.heightIn(min = 48.dp).semantics(mergeDescendants = true) {
+            role = Role.Button
+            onClick(spoken) { tap(); true }; onLongClick(choose) { longPress(); true }
+        }.onKeyEvent {
+            if (it.key !in listOf(Key.Enter, Key.NumPadEnter, Key.Spacebar, Key.DirectionCenter)) false
+            else { if (it.type == KeyEventType.KeyUp) tap(); true }
+        }.focusable().pointerInput(duration) {
+            awaitEachGesture {
+                val down = awaitFirstDown(); down.consume()
+                // A release/cancellation is distinct from a timeout; dragging out must do neither.
+                val outcome = withTimeoutOrNull(duration) {
+                    val up = waitForUpOrCancellation(); up?.consume(); up != null
                 }
-            }.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) { Text(label, color = C.colors.text) }
-            // Focusable alternate entry point for keyboard, switch access and readers unable to hold.
-            TextButton(onClick = { choosing = true }, modifier = Modifier.heightIn(min = 48.dp)) { Text(choose) }
-        }
+                if (outcome == true) tap() else if (outcome == null) {
+                    longPress(); waitForUpOrCancellation()?.consume()
+                }
+            }
+        }.padding(horizontal = 12.dp), contentAlignment = Alignment.Center) { Text(label, color = C.colors.text) }
         if (choosing) {
             val dismiss = { choosing = false }
             val submit: (Long?) -> Unit = { if (choosing) { choosing = false; onLoad(it) } }

@@ -160,6 +160,7 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
 
     private val listeners = CopyOnWriteArrayList<(HermesEvent) -> Unit>()
 
+    internal val modelCatalog = app.hermesandroid.chat.ModelCatalog(this)
     val login by lazy { LoginState(this) }
     private val chatsLoaded = lazy { ChatsState(this, context) }
     val chats by chatsLoaded
@@ -260,6 +261,7 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
             connectWork = scope.launch {
                 // QuickChat/watch also bind their runtime ids to this socket generation.
                 connectedEpoch++
+                modelCatalog.load(if (chatLoaded.isInitialized()) chat.chatProfile ?: profile else profile)
                 if (route.page == RootPage.Chat || (chatLoaded.isInitialized() && chat.running)) {
                     loadProfiles()
                     hostPlugin.refresh()
@@ -282,6 +284,8 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
             }
         }
     }
+
+    internal fun unlisten(listener: (HermesEvent) -> Unit) { listeners.remove(listener) }
 
     fun listen(listener: (HermesEvent) -> Unit) {
         listeners += listener
@@ -459,6 +463,7 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
         if (chatLoaded.isInitialized()) modules.leaveDevice(this)
         client.profile = name
         profile = name
+        modelCatalog.load(name)
         chats.profileChanged()
         if (route.page == RootPage.Chat) modules.restoreChat(this)
     }

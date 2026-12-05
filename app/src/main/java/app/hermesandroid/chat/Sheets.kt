@@ -33,6 +33,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -83,7 +84,6 @@ internal val REASONING = listOf(
 /** An effort's name ("high" → "High"); an unknown one as it comes. */
 internal fun reasoningLabel(value: String) = REASONING.firstOrNull { it.first == value }?.second?.let { tr(it) } ?: value.replaceFirstChar { it.uppercase() }
 
-private data class Provider(val slug: String, val title: String, val current: Boolean, val models: List<Pair<String, String?>>)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -123,26 +123,16 @@ fun AfSheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
 fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
     val c = C.colors
     val scope = rememberCoroutineScope()
-    val providers = remember { mutableStateListOf<Provider>() }
-    var loading by remember { mutableStateOf(true) }
-    var open by remember { mutableStateOf<String?>(null) }
-    var picked by remember { mutableStateOf(s.model to s.provider) }
-    /** Confirmation text for an expensive model, with the model it is about. */
-    var confirm by remember { mutableStateOf<Pair<String, Pair<String, String>>?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) {
-        val r = s.modelOptions()
-        (r?.get("providers") as? JsonArray).orEmpty().mapNotNull { it.obj() }.forEach { p ->
-            val slug = p.str("slug") ?: p.str("id") ?: p.str("name") ?: return@forEach
-            val models = (p["models"] as? JsonArray).orEmpty().mapNotNull { m ->
-                (m as? JsonPrimitive)?.contentOrNull?.let { it to null } ?: m.obj()?.let { o -> (o.str("id") ?: o.str("model") ?: o.str("name"))?.let { it to o.str("label") } }
-            }
-            providers += Provider(slug, p.str("name") ?: slug, p.bool("is_current") == true, models)
-        }
-        if (picked.first == null) picked = r?.str("model") to r?.str("provider")
-        open = picked.second ?: providers.firstOrNull { it.current }?.slug
-        loading = false
-    }
+    val profile = s.pickerProfile
+    val connection by s.graph.client.connected.collectAsState()
+    val identity by s.graph.store.identityChanges.collectAsState()
+    val catalog = remember(connection,identity,s.inventory) { s.inventory }
+    val providers = catalog?.providers.orEmpty()
+    val picked = s.pickerModel to s.pickerProvider
+    var open by remember(s.opened, catalog) { mutableStateOf(picked.second ?: providers.firstOrNull()?.slug) }
+    var confirm by remember(s.opened) { mutableStateOf<Pair<String, Pair<String, String>>?>(null) }
+    var error by remember(s.opened) { mutableStateOf<String?>(null) }
+    LaunchedEffect(s.opened, profile, s.graph.connectedEpoch) { s.graph.modelCatalog.load(profile) }
 
     // Every pick applies at once (a separate "apply" button sat below the model list, and closing the sheet
     // without reaching it silently dropped the choice).
@@ -152,7 +142,6 @@ fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
     }
     fun pickModel(m: String, p: String, confirmed: Boolean = false) = run {
         s.setModel(m, p, confirmed)?.let { confirm = it to (m to p); return@run }
-        picked = m to p
     }
 
     AfSheet(onDismiss) {
@@ -161,11 +150,17 @@ fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
             error?.let { item { app.hermesandroid.ui.components.ErrorState(it, inset = 0.dp) } }
             item {
                 SettingsGroup(stringResource(R.string.sheets_reasoning), AF.Psychology) {
+                    if (s.canInherit && s.visiblePick?.effort!=null) TextButton({ s.resetRequestedEffort() }) { Text(stringResource(R.string.picker_default_effort)) }
+                    if (catalog?.option(picked.second,picked.first)?.let { it.reasoning != false && it.levels == null } == true)
+                        Text(stringResource(R.string.picker_requested_effort),style=CType.footnote,color=c.secondary,modifier=Modifier.padding(12.dp))
                     Row(Modifier.horizontalScroll(rememberScrollState()).padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        REASONING.forEach { (value, label) ->
-                            val sel = s.reasoning == value
+                        val option = catalog?.option(picked.second,picked.first)
+                        val efforts = option?.efforts.orEmpty()
+                        if (efforts.isEmpty()) Text(stringResource(R.string.picker_no_effort),style=CType.footnote,color=c.secondary)
+                        efforts.forEach { value ->
+                            val sel = s.pickerEffort == value
                             Text(
-                                stringResource(label),
+                                reasoningLabel(value),
                                 style = if (sel) CType.subheadline.semibold() else CType.subheadline,
                                 color = if (sel) c.onAccent else c.text,
                                 modifier = Modifier.heightIn(min = 36.dp).clip(CircleShape)
@@ -180,7 +175,12 @@ fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
             }
             item {
                 SettingsGroup(stringResource(R.string.sheets_model), AF.Memory) {
-                    if (loading) Text(stringResource(R.string.sheets_loading), style = CType.footnote, color = c.secondary, modifier = Modifier.padding(16.dp))
+                    if (s.canInherit) TextButton({ s.inheritPick() }) { Text(stringResource(R.string.picker_inherit)) }
+                    if (!connection || s.graph.modelCatalog.owner(profile)==null) Text(stringResource(R.string.picker_disconnected),style=CType.footnote,color=c.secondary)
+                    else if (catalog == null && !s.graph.modelCatalog.failed(profile)) Text(stringResource(R.string.sheets_loading), style = CType.footnote, color = c.secondary, modifier = Modifier.padding(16.dp))
+                    if (connection && (s.graph.modelCatalog.failed(profile) || catalog != null)) TextButton({ s.graph.modelCatalog.load(profile,true) }) {
+                        Text(stringResource(if (s.graph.modelCatalog.failed(profile)) R.string.controls_retry else R.string.picker_refresh))
+                    }
                     providers.forEachIndexed { i, p ->
                         if (i > 0) app.hermesandroid.ui.components.Divider(inset = 46.dp)
                         val expanded = open == p.slug
@@ -213,7 +213,7 @@ fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
                 }
             }
             item {
-                SettingsGroup(stringResource(R.string.sheets_execution), AF.Tune) {
+                if (!s.localPicker) SettingsGroup(stringResource(R.string.sheets_execution), AF.Tune) {
                     ToggleRow(stringResource(R.string.sheets_fast_mode), stringResource(R.string.sheets_fast_mode_detail), s.fast) { on -> run { s.setOption("fast", if (on) "fast" else "normal") } }
                     app.hermesandroid.ui.components.Divider(inset = 16.dp)
                     ToggleRow("YOLO", stringResource(R.string.sheets_yolo_detail), s.yolo) { on -> run { s.setOption("yolo", if (on) "1" else "0") } }
@@ -302,7 +302,7 @@ fun SubagentsSheet(s: ChatState, onDismiss: () -> Unit) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(AF.Group, null, tint = c.accent)
                     Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.sheets_agents_title, s.subagents.count { it.status == "running" }), style = CType.headline, color = c.text, modifier = Modifier.weight(1f))
+                    Text(if (s.agentsKnown) stringResource(R.string.sheets_agents_title, s.subagents.count { it.status == "running" }) else stringResource(R.string.composer_agents), style = CType.headline, color = c.text, modifier = Modifier.weight(1f))
                 }
             }
             paused?.let { p ->
@@ -312,7 +312,7 @@ fun SubagentsSheet(s: ChatState, onDismiss: () -> Unit) {
                     }
                 }
             }
-            if (s.subagents.isEmpty()) item { Text(stringResource(R.string.sheets_no_agents), style = CType.subheadline, color = c.secondary) }
+            if (s.subagents.isEmpty() && s.agentsKnown) item { Text(stringResource(R.string.sheets_no_agents), style = CType.subheadline, color = c.secondary) }
             rows(s.subagents, key = { it.id }) { a ->
                 var steer by remember(a.id) { mutableStateOf("") }
                 Column(Modifier.fillMaxWidth().settingsCard(RoundedCornerShape(22.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

@@ -131,6 +131,11 @@ class TranscriptAutoScrollTest {
         settle()
         val row = nodes().singleOrNull { it.config.getOrNull(SemanticsActions.OnLongClick)?.label == "Choose quantity" }
         assertNotNull("history row must expose a named long-click action to accessibility", row)
+        chat.messages += ChatMsg(150,Role.User,"First visible message"); settle()
+        val first=textTop("First visible message")
+        val only=nodes().single { it.config.getOrNull(SemanticsActions.OnLongClick)?.label=="Choose quantity" }
+        assertTrue("Only normal transcript spacing and bubble padding after the control", first - only.boundsInRoot.bottom in 0f..42f)
+        assertFalse(nodes().any { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text=="Choose quantity" } })
         assertTrue(row!!.config[SemanticsActions.OnLongClick].action!!.invoke()); settle()
         assertEquals(0L, chat.historyProgress); assertFalse(chat.loadingOlder)
     }
@@ -154,7 +159,8 @@ class TranscriptAutoScrollTest {
         val all = checkNotNull(named("All remaining — 700")); assertTrue(all.config[SemanticsProperties.Selected])
         checkNotNull(named("Cancel")).config[SemanticsActions.OnClick].action!!.invoke(); settle()
         assertEquals(listOf(12L), selections)
-        checkNotNull(named("Choose quantity")).config[SemanticsActions.OnClick].action!!.invoke(); settle()
+        assertNull("No permanent second row", named("Choose quantity"))
+        checkNotNull(named("Load earlier messages (12 of 700)")).config[SemanticsActions.OnLongClick].action!!.invoke(); settle()
         checkNotNull(named("Load")).config[SemanticsActions.OnClick].action!!.invoke(); settle()
         assertEquals(listOf(12L, null), selections)
     }

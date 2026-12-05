@@ -154,7 +154,11 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     // "scrolled back" stopped the jump to the end.
     val list = remember(s.opened) { LazyListState() }
     val scope = rememberCoroutineScope()
-    var sheet by remember { mutableStateOf<Sheet?>(null) }
+    var sheet by remember(s.opened) { mutableStateOf<Sheet?>(null) }
+    s.priceQuestion?.let { q -> androidx.compose.material3.AlertDialog(onDismissRequest={ q.answer.complete(false) },
+        title={ Text(stringResource(R.string.sheets_confirm_model)) }, text={ Text(q.message) },
+        confirmButton={ androidx.compose.material3.TextButton({ q.answer.complete(true) }) { Text(stringResource(R.string.sheets_change)) } },
+        dismissButton={ androidx.compose.material3.TextButton({ q.answer.complete(false) }) { Text(stringResource(R.string.sheets_cancel)) } }) }
 
     val atBottom by remember(list) { derivedStateOf { !list.canScrollForward } }
     val showStart by remember(list) { derivedStateOf { showJumpToStart(list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset) } }
@@ -232,7 +236,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                     ) {
                         if (s.hasOlder) row("older") {
                             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                if (s.loadingOlder) Spacer(Modifier.height(96.dp)) else HistoryControls(graph.store.historyTap, s.remainingOlder, graph.store.historyHoldMs) { quantity ->
+                                if (s.loadingOlder) Spacer(Modifier.height(48.dp)) else HistoryControls(graph.store.historyTap, s.remainingOlder, graph.store.historyHoldMs) { quantity ->
                                     following = false
                                     s.loadOlder(quantity) {
                                         // layoutInfo still describes the viewport before this prepend. Anchor a *message*,
