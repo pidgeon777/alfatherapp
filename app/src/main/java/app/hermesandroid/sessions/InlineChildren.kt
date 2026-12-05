@@ -1,0 +1,173 @@
+package app.hermesandroid.sessions
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.hermesandroid.AppGraph
+import app.hermesandroid.R
+import app.hermesandroid.ui.icons.AF
+import app.hermesandroid.ui.theme.C
+import app.hermesandroid.ui.theme.CType
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.*
+
+// Length-prefixed tuple; Compose lazy keys must be Bundle-saveable. Never use titles or tokens.
+private fun keyOf(vararg parts: String) = parts.joinToString("") { "${it.length}:$it" }
+private fun DelegateKey.localKey() = keyOf(profile,runtimeOwner.orEmpty(),id)
+internal fun SessionRow.delegateRowKey() = keyOf(profile.orEmpty(),id)
+internal fun delegateActivityOnly(isOpen: Boolean, runtime: String?, stored: String?, observed: Boolean) =
+    isOpen && !runtime.isNullOrBlank() && stored.isNullOrBlank() && observed
+
+/** Emit once, not once per section. This is intentionally not tied to an arbitrary stored root. */
+internal fun LazyListScope.delegateCoverage(drawer: DelegateDrawer) {
+    if (drawer.activityOnly) item(key="tree-activity-only") {
+        Text(stringResource(R.string.delegate_runtime_only),Modifier.padding(16.dp),style=CType.footnote,color=C.colors.secondary)
+    }
+}
+
+internal fun offerDelegateProbe(tree: DelegateTree?, binding: DelegateBinding?, hasEvents: Boolean) = binding != null && !hasEvents && tree != null && binding.root !in tree.children && binding.root in tree.roots
+internal data class DelegateDrawer(val tree: DelegateTree?, val roots: List<SessionRow>, val host: DelegateHost?,
+    val expanded: Set<DelegateKey>, val toggle: (DelegateKey) -> Unit, val open: (DelegateKey,DelegateKey) -> Unit,
+    val binding: DelegateBinding?, val runtimeNotice: Boolean, val loading: Boolean, val unavailable: Boolean,
+    val offerProbe: Boolean, val probing: Boolean, val activityOnly: Boolean, val probe: () -> Unit)
+
+/** Call once per drawer, BEFORE grouping by day/project. The supplied rows are the filtered catalog, not all history. */
+@Composable internal fun rememberDelegateDrawer(graph: AppGraph, visible: List<SessionRow>): DelegateDrawer {
+    val identity by graph.store.identityChanges.collectAsStateWithLifecycle()
+    val host = remember(identity,graph.activeDashboard,graph.profile,graph.signedIn,graph.chats.delegateCatalogHost) {
+        graph.delegateHost()?.takeIf { it == graph.chats.delegateCatalogHost }
+    }
+    val scope = rememberCoroutineScope(); val profile = graph.profile
+    val activeSocket by graph.client.connectedDashboard.collectAsStateWithLifecycle()
+    val binding = if (activeSocket == host?.dashboard && host != null) graph.delegateBinding(host) else null
+    val roster = remember(host,profile,binding) { DelegateRoster(scope, {
+        host?.takeIf { it == graph.delegateHost() }?.let { graph.delegateBinding(it) }
+    }) { b -> graph.client.call("subagent.list",buildJsonObject { put("session_id",b.runtime); put("profile",b.root.profile) }) as JsonObject } }
+    DisposableEffect(roster) { onDispose { roster.collapse() } }
+    val events = if (binding != null) graph.chat.delegateObservation.records.toMap() else emptyMap()
+    val tree = remember(host,visible,binding,events,roster.records) { host?.let {
+        buildDelegateTree(it,visible,binding?.root,roster.records + events.values)
+    } }
+    // Key the entire state group, including restored values, by verified account and selected profile.
+    val namespace = keyOf(host?.dashboard.orEmpty(),host?.endpoint.orEmpty(),host?.account.orEmpty(),profile)
+    return key(namespace) {
+        var probing by remember(binding) { mutableStateOf(false) }
+        var saved by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+        val expandable = remember(tree,binding,events.isNotEmpty()) { tree?.children?.keys.orEmpty() + listOfNotNull(binding?.root?.takeIf { events.isNotEmpty() }) }
+        val expanded = remember(saved,expandable) { val tokens = saved.toHashSet(); expandable.filterTo(mutableSetOf()) { it.localKey() in tokens } }
+        val rootOpen = binding != null && binding.root in expanded
+        LaunchedEffect(roster,binding,rootOpen,probing) { if (binding != null && (rootOpen || probing)) roster.expand(binding) else roster.collapse() }
+        var target by remember { mutableStateOf<Pair<DelegateKey,DelegateKey>?>(null) }
+        target?.takeIf { (child,_) -> child.host == host }?.let { (child,parent) -> key(child,parent) {
+            DelegateHistoryDialog(graph,child,parent,profile) { target = null }
+        } }
+        val roots = remember(visible,tree) { visible.distinctBy { it.profile to it.id }.filter { row ->
+            host == null || row.profile == null || DelegateKey.stored(host,row.profile,row.id) !in tree?.parent.orEmpty()
+        } }
+        DelegateDrawer(tree,roots,host,expanded,{ k -> val next = ArrayList(saved); if (!next.remove(k.localKey())) next.add(k.localKey()) else if (k == binding?.root) probing = false; saved = next },
+            { child,parent -> if (graph.delegateHost() == host && host == graph.chats.delegateCatalogHost && graph.profile == profile) target = child to parent },
+            binding,events.isNotEmpty(),roster.loading,roster.unavailable,
+            offerDelegateProbe(tree,binding,events.isNotEmpty()),probing,
+            host != null && activeSocket == host.dashboard && delegateActivityOnly(graph.chat.isOpen,graph.chat.runtimeId,graph.chat.storedId,graph.chat.subagents.isNotEmpty()),{ if (binding != null) {
+                probing = !probing
+                val next = ArrayList(saved); next.remove(binding.root.localKey()); if (probing) next.add(binding.root.localKey()); saved = next
+            } })
+    }
+}
+
+/** In the existing LazyColumn, replace only the rows(...) emission. Ordinary root contents/actions are the caller's. */
+internal fun LazyListScope.inlineChildren(rows: List<SessionRow>, drawer: DelegateDrawer,
+                                          rootContent: @Composable (SessionRow) -> Unit) {
+    val t = drawer.tree
+    rows.forEach { row ->
+        val root = drawer.host?.let { h -> row.profile?.let { DelegateKey.stored(h,it,row.id) } }
+        val isBound = root != null && root == drawer.binding?.root
+        val canExpand = root != null && (t?.children?.containsKey(root) == true || (isBound && drawer.runtimeNotice))
+        val isExpanded = root in drawer.expanded
+        item(key = "tree-root:"+row.delegateRowKey()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (canExpand && root != null) DelegateDisclosure(row.title,isExpanded) { drawer.toggle(root) }
+                Box(Modifier.weight(1f)) {
+                    // A detached subagent may be an orphan or a legacy import. Never route it through the composer.
+                    if (!row.treeHistoryOnly) rootContent(row) else {
+                        val parent = (row.delegateParentId ?: row.treeCandidateParent)?.takeIf { root != null && root !in t?.unplaced.orEmpty() }?.let { root?.copy(id=it) }
+                        InlineDelegateRow(row.title,0,false,false,{},if (root != null && parent != null) ({ drawer.open(root,parent) }) else null)
+                    }
+                }
+            }
+        }
+        if (isBound && drawer.offerProbe && root != null) item(key="tree-probe:"+root.localKey()) {
+            Column {
+                TextButton(onClick=drawer.probe) { Text(stringResource(if (drawer.probing) R.string.delegate_close else R.string.delegate_probe)) }
+                if (drawer.probing) {
+                    if (drawer.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    else Text(stringResource(if (drawer.unavailable) R.string.delegate_roster_unavailable else R.string.delegate_no_evidence),Modifier.padding(horizontal=16.dp),style=CType.footnote,color=C.colors.secondary)
+                }
+            }
+        }
+        if (root == null || t == null || !isExpanded) return@forEach
+        item(key = "tree-note:"+root.localKey()) { Text(stringResource(if (isBound && drawer.unavailable) R.string.delegate_roster_unavailable else R.string.delegate_partial),modifier=Modifier.padding(horizontal=16.dp),style=CType.footnote,color=C.colors.secondary) }
+        if (isBound && drawer.loading) item(key="tree-loading:"+root.localKey()) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+        val items = t.flatten(root,drawer.expanded).drop(1)
+        items(items,key = { "tree-child:"+it.first.localKey() }) { (child,level) ->
+            val parent = t.snapshotParent(child)
+            InlineDelegateRow(t.labels[child] ?: stringResource(R.string.delegate_unnamed),level,t.children.containsKey(child),child in drawer.expanded,
+                { drawer.toggle(child) },parent?.let { { drawer.open(child,it) } })
+        }
+        if (isBound && t.unplaced.any { it.runtimeOwner == root.id }) item(key="tree-unplaced:"+root.localKey()) {
+            Text(stringResource(R.string.delegate_unplaced),Modifier.padding(16.dp),style=CType.footnote,color=C.colors.secondary)
+        }
+    }
+}
+
+@Composable private fun DelegateDisclosure(label: String, expanded: Boolean, toggle: () -> Unit) {
+    IconButton(onClick=toggle,modifier=Modifier.size(48.dp)) { Icon(if (expanded) AF.ExpandMore else AF.KeyboardArrowRight,
+        stringResource(if (expanded) R.string.delegate_collapse else R.string.delegate_expand,label),tint=C.colors.secondary) }
+}
+@Composable internal fun InlineDelegateRow(label: String, level: Int, hasChildren: Boolean, expanded: Boolean, toggle: () -> Unit, open: (() -> Unit)?) {
+    Row(Modifier.fillMaxWidth().padding(start=(level.coerceIn(0,3)*10).dp),verticalAlignment=Alignment.CenterVertically) {
+        if (hasChildren) DelegateDisclosure(label,expanded,toggle)
+        val link = stringResource(R.string.delegate_read)
+        Column(Modifier.weight(1f).then(if (open == null) Modifier else Modifier.clickable(role=Role.Button,onClickLabel=link,onClick=open))
+            .heightIn(min=48.dp).padding(horizontal=12.dp,vertical=5.dp),verticalArrangement=Arrangement.Center) {
+            Text(label,style=CType.callout,color=C.colors.text)
+            Text(stringResource(if(open==null) R.string.delegate_info else if (level == 0) R.string.delegate_verify else R.string.delegate_level,level),style=CType.footnote,color=C.colors.secondary)
+        }
+    }
+}
+
+@Composable private fun DelegateHistoryDialog(graph: AppGraph, child: DelegateKey, parent: DelegateKey, selectedProfile: String, close: () -> Unit) {
+    var offset by remember { mutableIntStateOf(0) }; var page by remember(offset) { mutableStateOf<DelegatePage?>(null) }; var failed by remember(offset) { mutableStateOf(false) }
+    LaunchedEffect(offset) {
+        try { page = delegateHistory(child,parent,offset,{ graph.profile == selectedProfile && graph.delegateHost() == child.host && graph.chats.delegateCatalogHost == child.host }) {
+            graph.client.rest("GET",it,reauth=false) as JsonObject
+        } } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
+    }
+    AlertDialog(onDismissRequest=close,title={ Text(stringResource(R.string.delegate_snapshot)) },
+        text={ Column {
+            when {
+                failed -> Text(stringResource(R.string.delegate_history_unavailable))
+                page == null -> CircularProgressIndicator()
+                else -> {
+                    val p = checkNotNull(page)
+                    LazyColumn(Modifier.weight(1f,fill=false)) {
+                        if (p.messages.isEmpty()) item { Text(stringResource(R.string.delegate_empty)) }
+                        items(p.messages) { msg -> Column(Modifier.padding(vertical=8.dp)) {
+                            Text(stringResource(if(msg.role=="user") R.string.delegate_user else R.string.delegate_assistant),style=CType.footnote); Text(msg.text,style=CType.callout)
+                        } }
+                    }
+                    if(p.returned >= DELEGATE_PAGE) TextButton(onClick={ offset+=p.returned }) { Text(stringResource(R.string.delegate_older)) }
+                }
+            }
+            if(offset>0) TextButton(onClick={ offset=(offset-DELEGATE_PAGE).coerceAtLeast(0) }) { Text(stringResource(R.string.delegate_newer)) }
+        } },confirmButton={ TextButton(onClick=close) { Text(stringResource(R.string.delegate_close)) } })
+}

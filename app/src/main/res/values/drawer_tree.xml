@@ -1,0 +1,23 @@
+<resources>
+    <string name="delegate_expand">Expand delegates: %1$s</string>
+    <string name="delegate_collapse">Collapse delegates: %1$s</string>
+    <string name="delegate_read">Open read-only history</string>
+    <string name="delegate_partial">Only observed delegates are shown. History may be incomplete.</string>
+    <string name="delegate_roster_unavailable">Runtime roster unavailable. Showing observed delegates only.</string>
+    <string name="delegate_info">Activity only · no verified history</string>
+    <string name="delegate_level">Delegate · level %1$d · read history</string>
+    <string name="delegate_snapshot">Delegate history · read only</string>
+    <string name="delegate_history_unavailable">Cannot verify this child’s history in the selected account and profile.</string>
+    <string name="delegate_empty">No user or assistant text on this page.</string>
+    <string name="delegate_user">User</string>
+    <string name="delegate_assistant">Assistant</string>
+    <string name="delegate_older">Older messages</string>
+    <string name="delegate_newer">Newer messages</string>
+    <string name="delegate_close">Close</string>
+    <string name="delegate_unnamed">Delegated task</string>
+    <string name="delegate_unplaced">Other observed activity has no verified parent.</string>
+    <string name="delegate_probe">Check current delegates</string>
+    <string name="delegate_no_evidence">No verified relationship in this snapshot. Older delegates may be missing.</string>
+    <string name="delegate_runtime_only">Delegate activity in the open runtime. No verified parent history to open.</string>
+    <string name="delegate_verify">Check read-only history</string>
+</resources>

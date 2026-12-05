@@ -11,6 +11,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.annotation.StringRes
 import app.hermesandroid.AppGraph
+import app.hermesandroid.sessions.delegateHost
 import app.hermesandroid.R
 import app.hermesandroid.tr
 import app.hermesandroid.net.HermesEvent
@@ -168,6 +169,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     var showModelPicker by mutableStateOf(false)
 
     val subagents = mutableStateListOf<Subagent>()
+    internal val delegateObservation = app.hermesandroid.sessions.DelegateObservation()
+    private fun attestDelegation(reply: JsonObject) {
+        delegateObservation.attach(graph.delegateHost()?.let { host ->
+            app.hermesandroid.sessions.attestedDelegateBinding(host,chatProfile ?: graph.profile,storedId,graph.connectedEpoch,opened,reply)
+        })
+    }
 
     private var current = -1 // index of the assistant message receiving deltas
     private var turnHadText = false
@@ -460,6 +467,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     composerSlot = ComposerSlot.Stored(id)
                 }
             }
+            attestDelegation(r)
             remember(); saveComposer()
             applyInfo(r["info"].obj())
             afterAttach()
@@ -497,6 +505,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         unsentCreate = null
         composerSlot = null
         runtimeId = null
+        delegateObservation.attach(null)
         messages.clear()
         attachments.clear()
         council = false
@@ -537,6 +546,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             ).obj() ?: return
             if (storedId != stored) return // user left while we waited
             runtimeId = r.str("session_id")
+            attestDelegation(r)
             running = r.bool("running") ?: false
             applyInfo(r["info"].obj())
             graph.adoptOpenRequests(r["open_requests"] as? JsonArray)
@@ -1214,7 +1224,11 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             }
             "background.complete", "btw.complete" -> (p.str("text") ?: p.str("result"))?.let { addSystem(it, label = if (e.type == "btw.complete") NOTE_BTW else NOTE_BACKGROUND) }
         }
-        if (e.type.startsWith("subagent.")) onSubagentEvent(p)
+        if (e.type.startsWith("subagent.")) {
+            delegateObservation.binding?.takeIf { it.runtime == e.sessionId && it.epoch == graph.connectedEpoch && it.view == opened }
+                ?.let { delegateObservation.event(it,p) }
+            onSubagentEvent(p)
+        }
     }
 
     private fun onSubagentEvent(p: JsonObject) {

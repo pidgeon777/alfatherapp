@@ -1,0 +1,23 @@
+<resources>
+    <string name="delegate_expand">Espandi deleghe: %1$s</string>
+    <string name="delegate_collapse">Comprimi deleghe: %1$s</string>
+    <string name="delegate_read">Apri storico in sola lettura</string>
+    <string name="delegate_partial">Sono mostrate solo le deleghe osservate. Lo storico può essere incompleto.</string>
+    <string name="delegate_roster_unavailable">Elenco runtime non disponibile. Sono mostrate solo le deleghe osservate.</string>
+    <string name="delegate_info">Solo attività · storico non verificato</string>
+    <string name="delegate_level">Delega · livello %1$d · leggi storico</string>
+    <string name="delegate_snapshot">Storico delega · sola lettura</string>
+    <string name="delegate_history_unavailable">Impossibile verificare lo storico del figlio per questo account e profilo.</string>
+    <string name="delegate_empty">Nessun testo utente o assistente in questa pagina.</string>
+    <string name="delegate_user">Utente</string>
+    <string name="delegate_assistant">Assistente</string>
+    <string name="delegate_older">Messaggi precedenti</string>
+    <string name="delegate_newer">Messaggi successivi</string>
+    <string name="delegate_close">Chiudi</string>
+    <string name="delegate_unnamed">Attività delegata</string>
+    <string name="delegate_unplaced">Altre attività osservate non hanno un padre verificato.</string>
+    <string name="delegate_probe">Verifica deleghe correnti</string>
+    <string name="delegate_no_evidence">Nessuna relazione verificata in questa istantanea. Le deleghe precedenti potrebbero mancare.</string>
+    <string name="delegate_runtime_only">Attività delegata nel runtime aperto. Non è disponibile uno storico verificato del padre.</string>
+    <string name="delegate_verify">Verifica storico in sola lettura</string>
+</resources>

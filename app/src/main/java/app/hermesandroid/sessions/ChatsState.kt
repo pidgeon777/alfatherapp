@@ -47,6 +47,9 @@ data class SessionRow(
     val model: String? = null,
     /** Only timestamps actually supplied as activity (not the creation fallback used for ordering). */
     val lastActivity: Double? = null,
+    val delegateParentId: String? = null,
+    val treeEndReason: String? = null,
+    val treeCandidateParent: String? = null,
 )
 
 /** One hit of `/api/sessions/search`: the chat (its live tip) and a snippet with `>>>match<<<` marks. */
@@ -71,7 +74,7 @@ sealed interface Filter {
 /** The Chats list for the active profile. */
 /** Sources kept out of Chats: cron runs live in Tareas > Programadas; board workers, tool runs and one-shots are internal
  *  (Hermes' INTERNAL_LISTING_SOURCES, which a custom exclude list would otherwise replace). */
-private const val HIDDEN = "cron,kanban,tool,oneshot"
+private const val HIDDEN = "cron,kanban,tool,oneshot,subagent"
 
 class ChatsState(private val graph: AppGraph, private val context: Context) {
     private val client = graph.client
@@ -85,6 +88,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     private fun ensureOwner() { if (owner != activeOwner()) clear() }
     private val prefs = context.getSharedPreferences("chats", Context.MODE_PRIVATE)
 
+    internal var delegateCatalogHost by mutableStateOf<DelegateHost?>(null); private set
     val sessions = mutableStateListOf<SessionRow>()
     var error by mutableStateOf<String?>(null)
         private set
@@ -143,6 +147,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
         projectsLoaded = false
         lanes.clear()
         pending.clear()
+        delegateCatalogHost = null
         loadLocal()
         sessions.clear()
         running.clear()
@@ -162,12 +167,14 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     fun refresh() {
         ensureOwner()
         if (!graph.signedIn) return
+        val host = graph.delegateHost()
         val request = ++pageRequest
         refreshing = true
         viewScope.launch {
             try {
                 val rows = page(0)
-                if (!valid() || request != pageRequest) return@launch
+                if (!valid() || request != pageRequest || host != graph.delegateHost()) return@launch
+                delegateCatalogHost = host
                 sessions.clear()
                 sessions.addAll(rows.withPending())
                 if (filter == Filter.All) app.hermesandroid.sharesheet.publishChatShortcuts(context, listed, graph.profile, graph.store.activeId)
@@ -192,8 +199,9 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
             runCatching {
                 val rows = page(sessions.size)
                 if (!valid() || request != pageRequest) return@launch
-                val known = sessions.map { it.id }.toSet()
-                sessions.addAll(rows.filter { it.id !in known }.withPending())
+                if (delegateCatalogHost != graph.delegateHost()) return@launch
+                val known = sessions.mapTo(mutableSetOf()) { it.profile to it.id }
+                sessions.addAll(rows.filter { known.add(it.profile to it.id) }.withPending())
                 hasMore = rows.size >= PAGE
                 seedSeen(rows)
             }
@@ -553,6 +561,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
                 s.num("message_count")?.takeIf { it >= 0 && it <= Int.MAX_VALUE && it % 1 == 0.0 }?.toInt(), s.str("profile"),
                 (s["model"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
                 (s.num("last_active") ?: s.num("updated_at"))?.takeIf { it > 0 && it.isFinite() }?.let { if (it > 4e10) it / 1000 else it },
+                delegateParent(s), s.wireText("end_reason"), treeCandidateParent(s),
             )
         }
 
