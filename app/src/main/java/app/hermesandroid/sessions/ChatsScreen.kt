@@ -2,13 +2,9 @@ package app.hermesandroid.sessions
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.imePadding
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import app.hermesandroid.ui.shell.ScrollRule
@@ -129,31 +125,20 @@ private sealed interface Dialog {
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun Sidebar(
-    graph: AppGraph,
-    list: LazyListState? = null,
-    onPanel: ((Page) -> Unit)? = null,
-    branchControl: @Composable (SessionRow, DrawerLayout) -> Unit = { _,_ -> },
-    children: (LazyListScope.(SessionRow, DrawerLayout, Int) -> Unit)? = null,
-    roots: ((List<SessionRow>, DrawerLayout) -> List<SessionRow>)? = null,
-    searchResults: (LazyListScope.(DrawerLayout) -> Unit)? = null,
-    onClose: () -> Unit,
-) {
+fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
     val s = graph.chats
     val identityRevision by graph.store.identityChanges.collectAsStateWithLifecycle()
-    val presentation = remember(identityRevision, graph.profile, s.drawer) { s.boundDrawer() }
-    androidx.compose.runtime.key(presentation) { SidebarContent(graph, presentation, list ?: presentation.list, onPanel, branchControl, children, roots, searchResults, onClose) }
+    val presentation = remember(identityRevision,graph.profile,s.drawer) { s.boundDrawer() }
+    androidx.compose.runtime.key(presentation) {
+        val eligible by remember(s) { derivedStateOf { s.eligible() } }
+        val delegate = rememberDelegateDrawer(graph,eligible)
+        SidebarContent(graph,presentation,eligible,delegate,onClose)
+    }
 }
 
-@Composable
-private fun SidebarContent(graph: AppGraph, presentation: DrawerPresentation,
-    list: LazyListState,
-    onPanel: ((Page) -> Unit)? = null,
-    branchControl: @Composable (SessionRow, DrawerLayout) -> Unit = { _,_ -> },
-    children: (LazyListScope.(SessionRow, DrawerLayout, Int) -> Unit)? = null,
-    roots: ((List<SessionRow>, DrawerLayout) -> List<SessionRow>)? = null,
-    searchResults: (LazyListScope.(DrawerLayout) -> Unit)? = null,
-    onClose: () -> Unit) {
+@Composable private fun SidebarContent(graph: AppGraph, presentation: DrawerPresentation,
+    eligible: List<SessionRow>, delegate: DelegateDrawer, onClose: () -> Unit) {
+    val list = presentation.list
     val s = graph.chats
     val c = C.colors
     var dialog by remember { mutableStateOf<Dialog?>(null) }
@@ -167,13 +152,18 @@ private fun SidebarContent(graph: AppGraph, presentation: DrawerPresentation,
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
     val ime = LocalSoftwareKeyboardController.current
     fun leaveSearch() { focusSearch = false; focus.clearFocus(); ime?.hide() }
-    val fieldVisible = searching || layout.searchFirst
-    var detailKey by rememberSaveable(scopeId,profile) { mutableStateOf<String?>(null) }
+    val fieldVisible = searching || layout.searchFirst || s.query.isNotEmpty()
+    val details = presentation.expandedDetails
     var filterMenu by remember { mutableStateOf(false) }
     var profilesSheet by remember { mutableStateOf(false) }
     if (profilesSheet) app.hermesandroid.settings.ProfilesSheet(graph) { profilesSheet = false }
-    fun go(page: Page) { leaveSearch(); if (onPanel != null) onPanel(page) else { graph.openDrawerPanel(page); onClose() } }
-    fun open(id: String, title: String, profile: String? = null) { leaveSearch(); graph.chat.open(id, title, profile); onClose() }
+    fun go(page: Page) { leaveSearch(); graph.openDrawerPanel(page); onClose() }
+    fun open(id: String, title: String, owner: String? = null) {
+        leaveSearch()
+        val row = s.sessions.firstOrNull { it.id == id && (it.profile ?: profile) == (owner ?: profile) }
+        if (row?.treeHistoryOnly == true) { delegate.historyAction(row)?.invoke(); return }
+        graph.chat.open(id,title,owner); onClose()
+    }
     val connected by graph.client.connected.collectAsStateWithLifecycle()
     val lastError by graph.client.lastError.collectAsStateWithLifecycle()
     val waiting by remember(graph) { derivedStateOf { graph.requests.mapNotNull { it.params.str("session_id") }.toSet() } }
@@ -198,15 +188,32 @@ private fun SidebarContent(graph: AppGraph, presentation: DrawerPresentation,
         if (fieldVisible) SearchField(s, profileTitle(profile),searchFocus(focusSearch) { focusSearch=false })
         if (!fieldVisible) filterLabel(s.filter)?.let { label -> Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Pill(label, selected = true) { s.applyFilter(Filter.All) } } }
         val startOfToday = remember { Calendar.getInstance().apply { set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis }
-        val visible by remember(s) { derivedStateOf { s.visible() } }
+        val visible = remember(eligible,s.query) { eligible.filter { s.query.isBlank() || it.matchesDrawerTitle(s.query.trim()) } }
         val activeSearch = fieldVisible && s.query.isNotBlank()
-        val eligible = if (activeSearch) s.eligible() else emptyList()
         val loaded = rememberLoadedResults(graph, activeSearch, eligible)
         val remote = if (activeSearch) s.remoteHits(eligible) else emptyList()
         val flat = s.filter == Filter.Archived || s.filter == Filter.Scheduled
         val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
         val queried = s.query.isNotBlank()
-        val rootsOnly = remember(visible,layout,roots) { roots?.invoke(visible,layout) ?: visible }
+        val rootsOnly = remember(visible,activeSearch,delegate.roots,delegate.tree) {
+            if (!activeSearch) delegate.roots else {
+                val matched = visible.mapTo(hashSetOf()) { it.profile to it.id }
+                val parent = delegate.tree?.parent.orEmpty()
+                // Emit each matching subtree once, even when only a grandparent and a leaf match.
+                val covered = mutableMapOf<DelegateKey,Boolean>()
+                fun hasMatchedAncestor(key: DelegateKey): Boolean {
+                    var cursor = key; val path = mutableListOf<DelegateKey>()
+                    while (cursor !in covered) {
+                        val next = parent[cursor] ?: break
+                        path += cursor
+                        if ((next.profile to next.id) in matched) { path.forEach { covered[it]=true }; return true }
+                        cursor = next
+                    }
+                    val found = covered[cursor] == true; path.forEach { covered[it]=found }; return found
+                }
+                visible.filter { row -> delegate.key(row)?.let { !hasMatchedAncestor(it) } != false }
+            }
+        }
         val bands = remember(rootsOnly,layout,startOfToday,flat,queried,locale) { drawerBands(rootsOnly,layout,startOfToday,flat,queried,locale) }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(bottom = 12.dp)) { presentation.rows(this) {
             if (original && !searching) {
@@ -224,11 +231,16 @@ private fun SidebarContent(graph: AppGraph, presentation: DrawerPresentation,
             }
             if (!connected && lastError != null) row("conn") { ErrorState(lastError!!) }
             s.error?.let { row("err") { ErrorState(it) { s.refresh() } } }
-            if (activeSearch && visible.isNotEmpty()) row("search:titles") { Eyebrow(stringResource(R.string.drawer_search_titles)) }
+            delegateCoverage(delegate)
+            if (original && activeSearch && visible.isNotEmpty()) row("search:titles") { Eyebrow(stringResource(R.string.drawer_search_titles)) }
+            if (layout == DrawerLayout.Lens && activeSearch) row("lens:counts") {
+                Text(stringResource(R.string.drawer_lens_counts,loaded.size,remote.size),
+                    Modifier.padding(horizontal=16.dp,vertical=6.dp),style=CType.callout,color=layout.tint)
+            }
             bands.forEach { (band,entries) ->
-                val foldable = original && band != Band.None
+                val foldable = original && !activeSearch && band != Band.None
                 val collapsed = foldable && band.name in s.collapsed
-                if (band != Band.None) row("band:${band.name}") {
+                if (band != Band.None && !(original && activeSearch)) row("band:${band.name}") {
                     if (foldable) SectionHeader(stringResource(band.title), entries.size, collapsed) {
                         if (collapsed) s.collapsed.remove(band.name) else s.collapsed.add(band.name)
                     } else Row(Modifier.fillMaxWidth().background(c.raised).padding(horizontal=12.dp,vertical=4.dp),horizontalArrangement=Arrangement.SpaceBetween) {
@@ -241,20 +253,26 @@ private fun SidebarContent(graph: AppGraph, presentation: DrawerPresentation,
                 if (!collapsed) {
                     @Composable fun render(entry: DrawerEntry) {
                         val chat = entry.row; val key = chat.drawerKey(scopeId,profile)
+                        if (chat.treeHistoryOnly) {
+                            Row(verticalAlignment=Alignment.CenterVertically) {
+                                delegate.Branch(chat)
+                                InlineDelegateRow(chat.title,0,false,false,{},delegate.historyAction(chat))
+                            }
+                            return
+                        }
                         SidebarRow(s,chat,chat.id in waiting && (chat.profile ?: profile) == profile,{ dialog=it },
-                            entry,appearance,detailKey == key,{ detailKey=if(detailKey == key) null else key },
+                            entry,appearance,details[key] == true,{ val wasOpen = details[key] == true; details.clear(); if (!wasOpen) details[key] = true },
                             graph.chat.storedId == chat.id && (graph.chat.chatProfile ?: profile) == (chat.profile ?: profile),
-                            (chat.profile ?: profile) == profile && connected, { branchControl(chat,layout) }) { open(chat.id,chat.title,chat.profile) }
+                            (chat.profile ?: profile) == profile && connected, { delegate.Branch(chat) }) { open(chat.id,chat.title,chat.profile) }
                     }
-                    if (children == null) rows(entries,key={it.row.drawerKey(scopeId,profile)}) { render(it) }
+                    if (delegate.tree?.children.isNullOrEmpty() && delegate.binding == null) rows(entries,key={it.row.drawerKey(scopeId,profile)}) { render(it) }
                     else for (entry in entries) {
                         row(entry.row.drawerKey(scopeId,profile)) { render(entry) }
-                        children(entry.row,layout,entry.number)
+                        delegateChildren(entry.row,delegate,layout,entry.number)
                     }
                 }
             }
-            if(searchResults != null) searchResults(layout)
-            else if (activeSearch) searchResults(graph,loaded,remote,{ leaveSearch(); onClose() },::open,layout)
+            if (activeSearch) searchResults(graph,loaded,remote,{ leaveSearch(); onClose() },::open,layout)
             if (visible.isEmpty() && remote.isEmpty() && loaded.isEmpty() && !s.searching && !s.searchFailed) {
                 if (s.refreshing) row("loading") { Skeleton(6) }
                 else row("empty") {
@@ -338,6 +356,7 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
             gestures.padding(horizontal = 22.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            branch()
             Icon(sourceStyle(row.source, c).first, null, tint = c.tertiary, modifier = Modifier.size(16.dp))
             Text(row.title, style = if (unread) CType.callout.medium() else CType.callout, color = if (unread) c.text else c.text.copy(alpha = 0.8f), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             s.botOf(row)?.let { Text(it, style = CType.footnote.medium(), color = c.secondary, maxLines = 1) }
@@ -349,7 +368,6 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
             }
         }
         if(appearance.modelPhase || appearance.activityCount) Column(Modifier.padding(horizontal=22.dp)) { DrawerMetadata(row,appearance,runState.takeIf {activeOwner}) }
-        branch()
         }
         SessionMenu(menu, { menu = false }, s, row, unread, onDialog)
     } }

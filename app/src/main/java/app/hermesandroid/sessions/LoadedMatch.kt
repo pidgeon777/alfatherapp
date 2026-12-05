@@ -13,7 +13,7 @@ import kotlinx.coroutines.ensureActive
 internal data class SearchThread(val dashboard: String, val profile: String, val id: String) {
     val key = listOf(dashboard, profile, id).joinToString("") { "${it.length}:$it" }
 }
-internal fun ChatState.searchThread(): SearchThread? = composerAddress()?.let { address ->
+internal fun ChatState.searchThread(): SearchThread? = composerAddress()?.takeIf { currentSearchOwner() }?.let { address ->
     (address.slot as? ComposerSlot.Stored)?.let { SearchThread(address.owner.dashboard,address.owner.profile,it.id) }
 }
 internal data class LoadedMatch(val thread: SearchThread, val generation: Int, val row: Long, val role: Role,

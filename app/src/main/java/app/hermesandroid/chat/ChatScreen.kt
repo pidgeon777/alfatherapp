@@ -163,13 +163,14 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     // positions the list, including on history load. A new chat gets its own list and latch.
     var following by remember(list, autoScrollEnabled) { mutableStateOf(autoScrollEnabled && !list.canScrollForward) }
     var viewportY by remember(list) { mutableStateOf<Float?>(null) }
-    val searchLanding = rememberSearchLanding(graph,list,{ viewportY }) { following = false; jumpingToStart = false }
+    var searchReading by remember(list,autoScrollEnabled) { mutableStateOf(false) }
+    val searchLanding = rememberSearchLanding(graph,list,{ viewportY }) { searchReading = true; following = false; jumpingToStart = false }
     val readerScroll = remember(list, autoScrollEnabled) {
         object : NestedScrollConnection {
             // Observe what the list actually consumed, after touch slop and bounds clamping.
             // This runs inside the gesture, before a streaming remeasure can reclaim the pixel.
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (consumed.y != 0f) following = autoScrollEnabled && !list.canScrollForward
+                if (consumed.y != 0f) { searchReading = false; following = autoScrollEnabled && !list.canScrollForward }
                 return Offset.Zero
             }
         }
@@ -202,7 +203,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
         // The measured list, not the token stream, knows about Markdown reflow, tools, padding
         // and the IME. No animation to cancel on the next token; no work while idle or detached.
         snapshotFlow {
-            val atEnd = !list.canScrollForward && graph.chats.selection == null
+            val atEnd = !list.canScrollForward && !searchReading && graph.chats.selection == null
             val layoutToFollow = if (!atEnd && following && graph.chats.selection == null && !list.isScrollInProgress && !jumpingToStart) list.layoutInfo else null
             (atEnd && !jumpingToStart) to layoutToFollow
         }.collect { (atEnd, layout) ->
@@ -239,7 +240,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                                         val anchor = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key is Long }
                                         if (anchor != null) {
                                             val index = s.messages.indexOfFirst { it.key == anchor.key }
-                                            if (index >= 0) list.requestScrollToItem(index + (if (s.hasOlder) 1 else 0), -anchor.offset)
+                                            if (index >= 0) list.requestScrollToItem(index + s.transcriptPrefixRows(), -anchor.offset)
                                         }
                                     }
                                 }
@@ -280,7 +281,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                     Appear(!atBottom, Modifier.align(Alignment.BottomEnd), resize = false) {
                         TranscriptJumpButton(Modifier.padding(end = 18.dp, bottom = 14.dp), AF.ArrowDownward,
                             stringResource(R.string.chatscreen_scroll_end)) {
-                            jumpingToStart = false
+                            searchReading = false; jumpingToStart = false
                             scope.launch {
                                 val end = list.layoutInfo.totalItemsCount - 1
                                 if (end >= 0) {

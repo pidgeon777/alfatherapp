@@ -1,5 +1,6 @@
 package app.hermesandroid.sessions
 
+import okhttp3.ResponseBody.Companion.toResponseBody
 import app.hermesandroid.AppGraph
 import app.hermesandroid.net.Store
 import app.hermesandroid.HermesApp
@@ -148,7 +149,11 @@ class DrawerSurfaceTest {
     @Test fun searchAndLensKeepResultsSeparateAndLensInspectsWithoutOpening() {
         show { Sidebar(graph) {} }
         graph.chats.sessions += SessionRow("id","Atlas",null,5.0,"chat",false)
-        graph.chats.query="Atl"; graph.chats.searchHits += SearchHit("result","Synthetic match","A >>>Atlas<<< B")
+        graph.store.baseUrl="http://127.0.0.1:1"
+        val http=okhttp3.OkHttpClient.Builder().addInterceptor { chain -> okhttp3.Response.Builder().request(chain.request())
+            .protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK").body("""{"results":[{"session_id":"result","profile":"default","source":"cli","archived":false,"role":"assistant","title":"Synthetic match","snippet":"A >>>Atlas<<< B"}]}""".toResponseBody()).build() }.build()
+        graph.client.javaClass.getDeclaredField("http").apply { isAccessible=true }.set(graph.client,http)
+        graph.chats.onQueryChange("Atl"); repeat(100) { settle(1); if(graph.chats.searching) Thread.sleep(2) }
         for(mode in listOf(DrawerLayout.Search,DrawerLayout.Lens)) {
             graph.store.drawerAppearance=DrawerAppearance(mode);settle()
             assertTrue(text("In titles").isNotEmpty());assertTrue(text("A Atlas B").isNotEmpty());assertTrue(text("Atlas").isNotEmpty())
@@ -170,13 +175,13 @@ class DrawerSurfaceTest {
         for (mode in DrawerLayout.entries) {
             graph.store.drawerAppearance=DrawerAppearance(mode,true,true);settle()
             if(mode.searchFirst) {
-                chats.query="Atlas";chats.searchHits += SearchHit("extra","Palette","Found >>>Atlas<<<");settle()
+                chats.query="Atlas";settle()
             }
             // Semantics + geometry, not tint or an artificial layout tag. Inspect actual production rows and controls.
             fingerprints[mode]=nodes().joinToString("|") { n ->
                 "${n.config.getOrNull(SemanticsProperties.Text)}:${n.config.getOrNull(SemanticsProperties.ContentDescription)}:${n.boundsInRoot}"
             }
-            if(mode.searchFirst) { chats.query="";chats.searchHits.clear();settle() }
+            if(mode.searchFirst) { chats.query="";settle() }
             assertSame(Filter.Voice,chats.filter);assertEquals("Rendering must not even schedule page()",before,request.getInt(chats))
         }
         assertEquals("Indistinguishable: ${fingerprints.entries.groupBy { it.value }.values.filter { it.size > 1 }.map { it.map { it.key } }}",11,fingerprints.values.distinct().size)
@@ -201,13 +206,14 @@ class DrawerSurfaceTest {
         bitmap.recycle()
     }
 
-    @Test fun verifiedChildHookPreservesRootAndShowsReadOnlyNestedPositionInLedger() {
+    @Test fun childRendererShowsReadOnlyNestedPositionInLedger() {
         val open=mutableStateOf(false);var history=0
         val parent=SessionRow("p","Parent",null,1.0,"chat",false)
-        show { Sidebar(graph,branchControl={row,_-> if(row.id==parent.id) androidx.compose.material3.TextButton({open.value=!open.value}) { androidx.compose.material3.Text("Branch") } },
-            children={row,mode,ordinal->if(row.id==parent.id && open.value) item("child:p:c") {
-                DrawerChildRow(mode,"Snapshot child",2,"$ordinal.1.1",true,openHistory={history++})
-            } }) {} }
+        show { androidx.compose.foundation.layout.Column {
+            androidx.compose.material3.TextButton({open.value=!open.value}) { androidx.compose.material3.Text("Branch") }
+            androidx.compose.material3.Text(parent.title)
+            if(open.value) DrawerChildRow(graph.store.drawerAppearance.layout,"Snapshot child",2,"1.1.1",true,openHistory={history++})
+        } }
         graph.chats.sessions += parent
         for(mode in listOf(DrawerLayout.Tree,DrawerLayout.Rail,DrawerLayout.Ledger)) {
             graph.store.drawerAppearance=DrawerAppearance(mode);settle();assertTrue(text("Snapshot child").isEmpty());click(text("Branch").single())

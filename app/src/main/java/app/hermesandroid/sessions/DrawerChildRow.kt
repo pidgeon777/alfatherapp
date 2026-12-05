@@ -36,9 +36,10 @@ import app.hermesandroid.ui.theme.*
                 } else drawLine(layout.tint,Offset(x,y),Offset(end,y),stroke)
             }
             branch()
-            Box(Modifier.weight(1f).then(if(openHistory!=null) Modifier.clickable(role=Role.Button,onClick=openHistory) else Modifier)
-                .heightIn(min=48.dp).padding(vertical=4.dp),contentAlignment=Alignment.CenterStart) {
+            Column(Modifier.weight(1f).then(if(openHistory!=null) Modifier.clickable(role=Role.Button,onClick=openHistory) else Modifier)
+                .heightIn(min=48.dp).padding(vertical=4.dp),verticalArrangement=Arrangement.Center) {
                 Text(title,style=CType.callout,color=C.colors.text,maxLines=2,overflow=TextOverflow.Ellipsis)
+                Text(androidx.compose.ui.res.stringResource(if(openHistory==null) app.hermesandroid.R.string.delegate_info else app.hermesandroid.R.string.delegate_level,depth),style=CType.footnote,color=C.colors.secondary)
             }
         }
         HorizontalDivider(color=C.colors.hairline)

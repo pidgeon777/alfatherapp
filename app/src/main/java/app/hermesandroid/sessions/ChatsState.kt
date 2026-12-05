@@ -113,7 +113,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     private val seen = mutableStateMapOf<String, Double>()
 
     private val remote = mutableStateListOf<RemoteMatch>()
-    private val lookup = DrawerLookup { path -> client.rest("GET", path, cancellable = true) }
+    private val lookup = DrawerLookup { path -> client.rest("GET", path, dashboard = owner.dashboard, cancellable = true) }
     internal var selection by mutableStateOf<LoadedMatch?>(null)
         private set
     var searchFailed by mutableStateOf(false)
@@ -128,7 +128,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     internal fun remoteHits(eligible: List<SessionRow>): List<RemoteMatch> {
         val admitted = eligible.mapTo(hashSetOf()) { (it.profile ?: owner.profile) to it.id }
         val titles = eligible.filter { it.matchesDrawerTitle(query.trim()) }.mapTo(hashSetOf()) { (it.profile ?: owner.profile) to it.id }
-        return remote.filter { it.id != graph.pulse.homeChatId && (it.content || (it.profile to it.id) !in titles) && it.allowed(filter, (it.profile to it.id) in admitted) }
+        return remote.filter { (it.source != "subagent" || (it.profile to it.id) in admitted) && it.id != graph.pulse.homeChatId && (it.content || (it.profile to it.id) !in titles) && it.allowed(filter, (it.profile to it.id) in admitted) }
     }
     var searching by mutableStateOf(false)
         private set

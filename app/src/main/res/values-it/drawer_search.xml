@@ -8,4 +8,5 @@
     <string name="drawer_search_gone">Occorrenza non più disponibile</string>
     <string name="drawer_search_failed">Ricerca nei messaggi non disponibile</string>
     <string name="drawer_search_busy">Ricerca nei messaggi…</string>
+    <string name="drawer_lens_counts">Occorrenze caricate: %1$d · Chat remote: %2$d</string>
 </resources>

@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -23,7 +22,6 @@ import kotlinx.serialization.json.*
 // Length-prefixed tuple; Compose lazy keys must be Bundle-saveable. Never use titles or tokens.
 private fun keyOf(vararg parts: String) = parts.joinToString("") { "${it.length}:$it" }
 private fun DelegateKey.localKey() = keyOf(profile,runtimeOwner.orEmpty(),id)
-internal fun SessionRow.delegateRowKey() = keyOf(profile.orEmpty(),id)
 internal fun delegateActivityOnly(isOpen: Boolean, runtime: String?, stored: String?, observed: Boolean) =
     isOpen && !runtime.isNullOrBlank() && stored.isNullOrBlank() && observed
 
@@ -61,9 +59,9 @@ internal data class DelegateDrawer(val tree: DelegateTree?, val roots: List<Sess
     val namespace = keyOf(host?.dashboard.orEmpty(),host?.endpoint.orEmpty(),host?.account.orEmpty(),profile)
     return key(namespace) {
         var probing by remember(binding) { mutableStateOf(false) }
-        var saved by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+        val saved = graph.chats.drawer.expandedParents
         val expandable = remember(tree,binding,events.isNotEmpty()) { tree?.children?.keys.orEmpty() + listOfNotNull(binding?.root?.takeIf { events.isNotEmpty() }) }
-        val expanded = remember(saved,expandable) { val tokens = saved.toHashSet(); expandable.filterTo(mutableSetOf()) { it.localKey() in tokens } }
+        val expanded = expandable.filterTo(mutableSetOf()) { saved[it.localKey()] == true }
         val rootOpen = binding != null && binding.root in expanded
         LaunchedEffect(roster,binding,rootOpen,probing) { if (binding != null && (rootOpen || probing)) roster.expand(binding) else roster.collapse() }
         var target by remember { mutableStateOf<Pair<DelegateKey,DelegateKey>?>(null) }
@@ -73,59 +71,69 @@ internal data class DelegateDrawer(val tree: DelegateTree?, val roots: List<Sess
         val roots = remember(visible,tree) { visible.distinctBy { it.profile to it.id }.filter { row ->
             host == null || row.profile == null || DelegateKey.stored(host,row.profile,row.id) !in tree?.parent.orEmpty()
         } }
-        DelegateDrawer(tree,roots,host,expanded,{ k -> val next = ArrayList(saved); if (!next.remove(k.localKey())) next.add(k.localKey()) else if (k == binding?.root) probing = false; saved = next },
+        DelegateDrawer(tree,roots,host,expanded,{ k -> if (saved.remove(k.localKey()) == null) saved[k.localKey()] = true else if (k == binding?.root) probing = false },
             { child,parent -> if (graph.delegateHost() == host && host == graph.chats.delegateCatalogHost && graph.profile == profile) target = child to parent },
             binding,events.isNotEmpty(),roster.loading,roster.unavailable,
             offerDelegateProbe(tree,binding,events.isNotEmpty()),probing,
             host != null && activeSocket == host.dashboard && delegateActivityOnly(graph.chat.isOpen,graph.chat.runtimeId,graph.chat.storedId,graph.chat.subagents.isNotEmpty()),{ if (binding != null) {
                 probing = !probing
-                val next = ArrayList(saved); next.remove(binding.root.localKey()); if (probing) next.add(binding.root.localKey()); saved = next
+                if (probing) saved[binding.root.localKey()] = true else saved.remove(binding.root.localKey())
             } })
     }
 }
 
-/** In the existing LazyColumn, replace only the rows(...) emission. Ordinary root contents/actions are the caller's. */
-internal fun LazyListScope.inlineChildren(rows: List<SessionRow>, drawer: DelegateDrawer,
-                                          rootContent: @Composable (SessionRow) -> Unit) {
-    val t = drawer.tree
-    rows.forEach { row ->
-        val root = drawer.host?.let { h -> row.profile?.let { DelegateKey.stored(h,it,row.id) } }
-        val isBound = root != null && root == drawer.binding?.root
-        val canExpand = root != null && (t?.children?.containsKey(root) == true || (isBound && drawer.runtimeNotice))
-        val isExpanded = root in drawer.expanded
-        item(key = "tree-root:"+row.delegateRowKey()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (canExpand && root != null) DelegateDisclosure(row.title,isExpanded) { drawer.toggle(root) }
-                Box(Modifier.weight(1f)) {
-                    // A detached subagent may be an orphan or a legacy import. Never route it through the composer.
-                    if (!row.treeHistoryOnly) rootContent(row) else {
-                        val parent = (row.delegateParentId ?: row.treeCandidateParent)?.takeIf { root != null && root !in t?.unplaced.orEmpty() }?.let { root?.copy(id=it) }
-                        InlineDelegateRow(row.title,0,false,false,{},if (root != null && parent != null) ({ drawer.open(root,parent) }) else null)
-                    }
-                }
+internal fun DelegateDrawer.key(row: SessionRow) = host?.let { h -> row.profile?.let { DelegateKey.stored(h,it,row.id) } }
+
+@Composable internal fun DelegateDrawer.Branch(row: SessionRow) {
+    val key = key(row) ?: return
+    if (tree?.children?.containsKey(key) == true || (key == binding?.root && runtimeNotice))
+        DelegateDisclosure(row.title,key in expanded) { toggle(key) }
+}
+
+/** A title hit may be a child even when its parent is outside the title matches. No composer fallback. */
+internal fun DelegateDrawer.historyAction(row: SessionRow): (() -> Unit)? {
+    val child = key(row) ?: return null
+    if (child in tree?.unplaced.orEmpty()) return null
+    val parent = tree?.snapshotParent(child) ?: row.treeCandidateParent?.let { child.copy(id=it) } ?: return null
+    return { open(child,parent) }
+}
+
+internal fun LazyListScope.delegateChildren(row: SessionRow, drawer: DelegateDrawer, layout: DrawerLayout, ordinal: Int) {
+    val root = drawer.key(row) ?: return
+    val t = drawer.tree ?: return
+    val isBound = root == drawer.binding?.root
+    if (isBound && drawer.offerProbe) item(key="tree-probe:"+root.localKey()) {
+        Column {
+            TextButton(onClick=drawer.probe) { Text(stringResource(if (drawer.probing) R.string.delegate_close else R.string.delegate_probe)) }
+            if (drawer.probing) {
+                if (drawer.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                else Text(stringResource(if (drawer.unavailable) R.string.delegate_roster_unavailable else R.string.delegate_no_evidence),Modifier.padding(horizontal=16.dp),style=CType.footnote,color=C.colors.secondary)
             }
         }
-        if (isBound && drawer.offerProbe && root != null) item(key="tree-probe:"+root.localKey()) {
-            Column {
-                TextButton(onClick=drawer.probe) { Text(stringResource(if (drawer.probing) R.string.delegate_close else R.string.delegate_probe)) }
-                if (drawer.probing) {
-                    if (drawer.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    else Text(stringResource(if (drawer.unavailable) R.string.delegate_roster_unavailable else R.string.delegate_no_evidence),Modifier.padding(horizontal=16.dp),style=CType.footnote,color=C.colors.secondary)
-                }
-            }
+    }
+    if (root !in drawer.expanded) return
+    item(key = "tree-note:"+root.localKey()) { Text(stringResource(if (isBound && drawer.unavailable) R.string.delegate_roster_unavailable else R.string.delegate_partial),modifier=Modifier.padding(horizontal=16.dp),style=CType.footnote,color=C.colors.secondary) }
+    if (isBound && drawer.loading) item(key="tree-loading:"+root.localKey()) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+    val visible = t.flatten(root,drawer.expanded).drop(1)
+    // Precompute sibling positions once per expanded subtree, not a siblings scan per rendered row.
+    val positions = mutableMapOf<DelegateKey,Int>()
+    val counters = mutableMapOf<DelegateKey,Int>()
+    val paths = mutableMapOf(root to ordinal.toString())
+    for ((key,depth) in visible) {
+        val parent = t.parent.getValue(key); val n = 1 + (counters[parent] ?: 0)
+        counters[parent] = n; positions[key] = n
+        paths[key] = if (depth <= 3) "${paths[parent]}.$n" else "….$n"
+    }
+    items(visible,key = { "tree-child:"+it.first.localKey() }) { (child,level) ->
+        val parent = t.parent.getValue(child)
+        val label = t.labels[child] ?: stringResource(R.string.delegate_unnamed)
+        DrawerChildRow(layout,label,level,paths.getValue(child),positions[child] == counters[parent],
+            openHistory=t.snapshotParent(child)?.let { { drawer.open(child,it) } }) {
+            if (child in t.children) DelegateDisclosure(label,child in drawer.expanded) { drawer.toggle(child) }
         }
-        if (root == null || t == null || !isExpanded) return@forEach
-        item(key = "tree-note:"+root.localKey()) { Text(stringResource(if (isBound && drawer.unavailable) R.string.delegate_roster_unavailable else R.string.delegate_partial),modifier=Modifier.padding(horizontal=16.dp),style=CType.footnote,color=C.colors.secondary) }
-        if (isBound && drawer.loading) item(key="tree-loading:"+root.localKey()) { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-        val items = t.flatten(root,drawer.expanded).drop(1)
-        items(items,key = { "tree-child:"+it.first.localKey() }) { (child,level) ->
-            val parent = t.snapshotParent(child)
-            InlineDelegateRow(t.labels[child] ?: stringResource(R.string.delegate_unnamed),level,t.children.containsKey(child),child in drawer.expanded,
-                { drawer.toggle(child) },parent?.let { { drawer.open(child,it) } })
-        }
-        if (isBound && t.unplaced.any { it.runtimeOwner == root.id }) item(key="tree-unplaced:"+root.localKey()) {
-            Text(stringResource(R.string.delegate_unplaced),Modifier.padding(16.dp),style=CType.footnote,color=C.colors.secondary)
-        }
+    }
+    if (isBound && t.unplaced.any { it.runtimeOwner == root.id }) item(key="tree-unplaced:"+root.localKey()) {
+        Text(stringResource(R.string.delegate_unplaced),Modifier.padding(16.dp),style=CType.footnote,color=C.colors.secondary)
     }
 }
 
@@ -149,7 +157,7 @@ internal fun LazyListScope.inlineChildren(rows: List<SessionRow>, drawer: Delega
     var offset by remember { mutableIntStateOf(0) }; var page by remember(offset) { mutableStateOf<DelegatePage?>(null) }; var failed by remember(offset) { mutableStateOf(false) }
     LaunchedEffect(offset) {
         try { page = delegateHistory(child,parent,offset,{ graph.profile == selectedProfile && graph.delegateHost() == child.host && graph.chats.delegateCatalogHost == child.host }) {
-            graph.client.rest("GET",it,reauth=false) as JsonObject
+            graph.client.rest("GET",it,reauth=false,dashboard=child.host.dashboard,cancellable=true) as JsonObject
         } } catch (e: CancellationException) { throw e } catch (_: Exception) { failed = true }
     }
     AlertDialog(onDismissRequest=close,title={ Text(stringResource(R.string.delegate_snapshot)) },

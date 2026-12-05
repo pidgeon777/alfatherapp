@@ -4,7 +4,6 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
@@ -17,7 +16,6 @@ import app.hermesandroid.tr
 import app.hermesandroid.sessions.*
 import app.hermesandroid.ui.theme.C
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal class SearchLanding(val match: LoadedMatch) {
@@ -25,6 +23,9 @@ internal class SearchLanding(val match: LoadedMatch) {
 }
 internal val LocalSearchLanding = compositionLocalOf<SearchLanding?> { null }
 internal val LocalSearchPart = compositionLocalOf { -1 }
+
+/** Prefix rows in the transcript's LazyColumn. Progress replaces the older control inside its row. */
+internal fun ChatState.transcriptPrefixRows() = (if (hasOlder) 1 else 0) + (if (offline) 1 else 0)
 
 /** No animation or paging. Account, generation, DB row and exact source must still match. */
 @Composable internal fun rememberSearchLanding(graph: AppGraph, list: LazyListState, viewportY: () -> Float?, detach: () -> Unit): SearchLanding? {
@@ -34,14 +35,34 @@ internal val LocalSearchPart = compositionLocalOf { -1 }
     LaunchedEffect(landing,thread,s.opened,list) {
         if (target == null || landing == null) return@LaunchedEffect
         try {
-            fun index() = target.locate(thread,s.opened,s.messages)
+            fun index() = target.locate(s.searchThread(),s.opened,s.messages)
             val idx = index()
             if (idx == null) { graph.notify(tr(R.string.drawer_search_gone)); return@LaunchedEffect }
-            detach(); list.scrollToItem(idx + (if(s.hasOlder) 1 else 0) + (if(s.offline) 1 else 0))
-            // Top of a tall bubble is not the selected word. The actual text layout supplies its line in window coordinates.
-            val y = withTimeoutOrNull(2000) { snapshotFlow { landing.wordY?.let { y -> viewportY()?.let { y - it } } }.first { it != null } }
-            if (y == null || index() == null) { graph.notify(tr(R.string.drawer_search_gone)); return@LaunchedEffect }
-            list.scrollBy(y - (list.layoutInfo.viewportSize.height * 0.3f)); delay(950)
+            detach()
+            val placed = withTimeoutOrNull(2400) {
+                // Markdown can reflow after a seek (especially a clamped seek near the end).
+                // Re-read the actual item key, viewport and glyph; never use a stale window Y.
+                var stable = 0
+                while (stable < 6) {
+                    withFrameNanos {}
+                    val i = index() ?: return@withTimeoutOrNull false
+                    val key = s.messages[i].key
+                    val info = list.layoutInfo
+                    val item = info.visibleItemsInfo.firstOrNull { it.key == key }
+                    if (item == null) {
+                        list.scrollToItem(i + s.transcriptPrefixRows()); stable = 0; continue
+                    }
+                    val y = landing.wordY?.let { word -> viewportY()?.let { word - it } } ?: continue
+                    val height = info.viewportSize.height
+                    val delta = y - height * .3f
+                    if ((y < 0 && list.canScrollBackward) || (y > height * .85f && list.canScrollForward)) {
+                        list.scrollBy(delta); stable = 0
+                    } else stable++
+                }
+                true
+            }
+            if (placed != true || index() == null) graph.notify(tr(R.string.drawer_search_gone))
+            else delay(950)
         } finally { graph.chats.finishSelection(target) }
     }
     return landing

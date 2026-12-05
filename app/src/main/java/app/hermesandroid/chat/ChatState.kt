@@ -272,6 +272,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         return true
     }
     private fun activeOwner() = ChatOwner(graph.store.activeId, graph.profile)
+    private var historyOwner: AppGraph.DrawerOwner? = null
+    internal fun currentSearchOwner() = historyOwner == graph.drawerOwner()
     private var boundOwner: ChatOwner? = null // fixed before opening; never derived from newly switched graph on close
     private val threadOwner get() = boundOwner?.let { ChatOwner(it.dashboard, chatProfile ?: it.profile) }
     private var draftCwd: String? = null
@@ -363,6 +365,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         composerSlot = ComposerSlot.Stored(stored)
         this.title = title
         boundOwner = activeOwner()
+        historyOwner = graph.drawerOwner()
         restoreComposer()
         remember()
         graph.chats.markSeen(stored)
@@ -374,7 +377,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             withContext(cacheIO) { readCache(file) }?.takeIf { sameHistory(stored, generation) && messages.isEmpty() }
                 ?.let { cached -> cachedKeys = cached.mapTo(HashSet()) { it.key }; messages.addAll(cached); nextKey = (cached.maxOfOrNull { it.key } ?: 0) + 1; offline = true }
             runCatching { readHistoryPage(stored, generation, false, openingLimit) }.onFailure { if (isActive && sameHistory(stored, generation) && messages.isEmpty()) addSystem(tr(R.string.chatstate_history_failed, it.message.toString()), error = true) }
-            if (isActive && client.connected.value && runtimeId == null) resume(stored) // otherwise the connect hook resumes it
+            if (isActive && sameHistory(stored,generation) && client.connected.value && runtimeId == null) resume(stored) // otherwise the connect hook resumes it
         }
     }
 
@@ -385,6 +388,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         graph.page = null
         chatProfile = profile.takeIf { it != graph.profile }
         boundOwner = activeOwner()
+        historyOwner = graph.drawerOwner()
         composerSlot = ComposerSlot.PendingBot
         restoreComposer()
         title = label
@@ -426,6 +430,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         close()
         isOpen = true
         boundOwner = activeOwner()
+        historyOwner = graph.drawerOwner()
         graph.page = null
         title = tr(R.string.chatstate_new_chat)
         composerSlot = slot
@@ -486,6 +491,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         remember()
         storedId?.let { id -> writeCache(id); if (boundOwner == activeOwner()) graph.chats.markSeen(id) }
         boundOwner = null
+        historyOwner = null
         draftCwd = null
         opened++
         viewJob.cancel()
@@ -611,7 +617,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     }
     fun cancelOlder() { olderJob?.cancel() }
     private fun sameHistory(stored: String, generation: Int) = opened == generation && isOpen && storedId == stored &&
-        boundOwner == activeOwner() && graph.activeDashboard == graph.store.activeId
+        boundOwner == activeOwner() && currentSearchOwner() && graph.activeDashboard == graph.store.activeId
 
     suspend fun goToHistoryStart(scrollToStart: suspend () -> Unit) = scrollToStart()
 
@@ -1083,6 +1089,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         close()
         isOpen = true
         boundOwner = activeOwner()
+        historyOwner = graph.drawerOwner()
         chatProfile = branchProfile
         title = branchTitle
         messages.addAll(seed)

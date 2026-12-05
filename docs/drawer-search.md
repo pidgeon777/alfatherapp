@@ -1,12 +1,8 @@
 # Ricerca nel drawer — integrazione Android
 
-Il tap esplicito sulla lente crea un solo `focusTicket`. Se NAV ripristina la query e il campo dopo Back, ripristinare `searching`, **non** il ticket; mantenere il campo senza focus fino alla prossima azione esplicita. Il click su un risultato nasconde la tastiera e libera il focus. La ricerca locale sul titolo usa la provenienza del titolo senza cambiare il titolo visualizzato.
+Il tap esplicito sulla lente dà focus e apre la tastiera una volta. Back dai pannelli conserva il campo e la query ma non il focus. Le undici viste condividono `rememberLoadedResults`, la ricerca remota cancellabile e il catalogo filtrato. Lente distingue i conteggi della finestra locale e delle chat remote; l’anteprima remota non è una posizione nel testo.
 
-## Innesti per la fusione
-
-- `sessions/ChatsScreen.kt`, `Sidebar`: la lente imposta `focusTicket`; il campo riceve `searchFocus(ticket, consumed)`. Quando il campo è presente, l'unico filtro visibile è quello al suo interno. Durante la ricerca, non attivare `loadMore` per prossimità al fondo. `rememberLoadedResults(graph, activeSearch, eligible)` va fuori dalla lambda lazy; `searchResults(...)` va dopo i titoli, indipendentemente dal layout. Tenere `remoteHits(eligible)` distinto da `visible()` per non escludere uno snippet di una chat già restituita per titolo.
-- `chat/ChatScreen.kt`: collegare `rememberSearchLanding` all'effettivo `LazyListState` e misurare `viewportY` della lista. Nell'effetto di follow, nessun riaggancio automatico mentre `graph.chats.selection != null`. Conservare i controlli manuali HISTORY: il callback `detach` sospende il follow e annulla eventuale salto concorrente. L'indice fisico conta soltanto i prefissi effettivamente presenti (controllo caricamento, stato offline). Se HISTORY cambia questi prefissi, adeguare il conteggio in `SearchLanding.kt`.
-- `ChatsState.select` non riapre una chat già caricata: verifica nuovamente dashboard, profilo, sessione, generazione, ruolo, ID riga e sorgente. Porta la chat in primo piano e pubblica il target, senza page fetch. Un tap su snippet è invece una normale apertura esplicita nel suo profilo, non un salto alla parola. La UI deve mantenere la dicitura **Apri chat**.
+La selezione locale verifica proprietario, profilo, sessione, generazione, ruolo, ID riga e testo, poi posiziona la parola già in memoria. I prefissi fisici dello storico sono condivisi con l’ancoraggio del prepend; il salto non richiede pagine né riapre la chat. I figli storici restano in sola lettura anche se individuati da una ricerca.
 
 ## Contratto verificato
 

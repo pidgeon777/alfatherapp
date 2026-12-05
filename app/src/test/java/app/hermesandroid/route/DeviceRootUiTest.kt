@@ -1,5 +1,6 @@
 package app.hermesandroid.route
 
+import okhttp3.ResponseBody.Companion.toResponseBody
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
@@ -206,6 +207,46 @@ class DeviceRootUiTest {
         assertFalse("session.create" in methods)
     }
 
+    private fun exerciseIntegratedTree(selectRail: Boolean) {
+        mount(HomeDestination.List)
+        val paths = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val extra = (1..80).joinToString(",") { i -> """{"id":"other-$i","profile":"default","title":"Demo other $i","source":"cli","last_active":$i}""" }
+        val transport = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request(); val path = req.url.encodedPath; paths += path
+            val body = when (path) {
+                "/api/profiles/sessions" -> """{"sessions":[{"id":"p","profile":"default","source":"cli","title":"Demo parent","pinned":true},{"id":"c","profile":"default","source":"subagent","parent_session_id":"p","title":"Demo worker"},$extra]}"""
+                "/api/sessions/c" -> """{"id":"c","profile":"default","parent_session_id":"p","model_config":{"_delegate_from":"p"}}"""
+                "/api/sessions/c/messages" -> """{"session_id":"c","profile":"default","messages":[{"role":"assistant","content":"Read-only fixture"}]}"""
+                else -> """{"results":[]}"""
+            }
+            okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK").body(body.toResponseBody()).build()
+        }.build()
+        graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.set(graph.client,transport)
+        socket(); tap(text("Lab").single()); graph.chats.refresh()
+        fun waitFor(condition: () -> Boolean) { repeat(150) { settle(1); if(condition()) return; Thread.sleep(3) }; assertTrue(condition()) }
+        waitFor { !graph.chats.refreshing && graph.chats.sessions.size == 82 }; settle()
+        if (selectRail) {
+            tap(drawerSettings()); tap(text("Appearance").single()); val before = paths.toList()
+            tap(text("06 · Rail").single()); assertEquals(before,paths.toList()); back(); back(); drawerSettings()
+        }
+        val generation = graph.chat.opened
+        assertFalse("A collapsed delegate must never be a composer row",text("Demo worker").any())
+        for (r in graph.chats.sessions.toList()) graph.chats.toggleStar(r)
+        graph.chats.applyFilter(app.hermesandroid.sessions.Filter.Starred)
+        tap(label("Search").single()); val field = nodes().single { SemanticsActions.SetText in it.config }
+        field.config[SemanticsActions.SetText].action!!.invoke(AnnotatedString("Demo")); settle()
+        tap(label("Expand delegates: Demo parent").single()); tap(text("Demo worker").single()); waitFor { text("Read-only fixture").any() }
+        assertEquals(listOf("/api/sessions/c","/api/sessions/c/messages"),paths.filter { it.startsWith("/api/sessions/c") }); assertEquals(generation,graph.chat.opened)
+        assertFalse(methods.contains("session.resume")); assertFalse(nodes().any { SemanticsActions.SetText in it.config }); tap(text("Close").single())
+        val state = graph.chats.drawer.list; state.requestScrollToItem(25,11); settle(); val anchor = state.layoutInfo.visibleItemsInfo.first().key to state.firstVisibleItemScrollOffset
+        tap(drawerSettings()); back(); assertEquals(anchor,state.layoutInfo.visibleItemsInfo.first().key to state.firstVisibleItemScrollOffset)
+        assertEquals("Demo",graph.chats.query); assertEquals(app.hermesandroid.sessions.Filter.Starred,graph.chats.filter)
+        assertFalse(nodes().single { SemanticsActions.SetText in it.config }.config.getOrNull(SemanticsProperties.Focused) == true)
+        state.requestScrollToItem(0); settle(); assertTrue(text("Demo worker").any()); assertTrue(label("Collapse delegates: Demo parent").any())
+    }
+    @Test fun integratedTreeOriginal() = exerciseIntegratedTree(false)
+    @Test fun integratedTreeRailChosenInSettings() = exerciseIntegratedTree(true)
+
     @Test fun drawerPanelTasks() = returnFromDrawerPanel(Page.Tasks)
     @Test fun drawerPanelBots() = returnFromDrawerPanel(Page.Bots, arrow = true)
     @Test fun drawerPanelProjects() = returnFromDrawerPanel(Page.Projects)
@@ -274,7 +315,7 @@ class DeviceRootUiTest {
                     if (request.url.encodedPath != "/api/sessions/search") return mockwebserver3.MockResponse.Builder().code(404).build()
                     val n = requests.incrementAndGet()
                     if (n == 1) { entered.countDown(); release.await(10, java.util.concurrent.TimeUnit.SECONDS) }
-                    return mockwebserver3.MockResponse.Builder().body("""{"results":[{"id":"answer-$n","snippet":"demo"}]}""").build()
+                    return mockwebserver3.MockResponse.Builder().body("""{"results":[{"session_id":"answer-$n","profile":"default","source":"cli","archived":false,"role":"assistant","snippet":"demo"}]}""").build()
                 }
             }
             server.start(); graph.store.baseUrl = server.url("/").toString(); settle()
@@ -285,12 +326,12 @@ class DeviceRootUiTest {
                 assertEquals("", graph.chats.query); assertTrue(label("Menu").single().boundsInWindow.width > 0)
                 graph.chats.onQueryChange("same query"); settle()
                 val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
-                while (graph.chats.searchHits.isEmpty() && System.nanoTime() < deadline) { Thread.sleep(5); settle(1) }
-                assertEquals(listOf("answer-2"), graph.chats.searchHits.map { it.id })
+                while (graph.chats.remoteHits(graph.chats.eligible()).isEmpty() && System.nanoTime() < deadline) { Thread.sleep(5); settle(1) }
+                assertEquals(listOf("answer-2"), graph.chats.remoteHits(graph.chats.eligible()).map { it.id })
                 release.countDown()
             } finally { release.countDown() }
         }
-        settle(); assertEquals(2, requests.get()); assertEquals(listOf("answer-2"), graph.chats.searchHits.map { it.id })
+        settle(); assertEquals(2, requests.get()); assertEquals(listOf("answer-2"), graph.chats.remoteHits(graph.chats.eligible()).map { it.id })
     }
     @Test fun drawerPanelSwitchingAwayAndBackDoesNotReviveOrigin() = scopeChange {
         graph.switchProfile("helper"); graph.switchProfile("default")
