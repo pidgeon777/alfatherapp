@@ -50,10 +50,11 @@ data class SessionRow(
     val delegateParentId: String? = null,
     val treeEndReason: String? = null,
     val treeCandidateParent: String? = null,
-)
+    val hasStoredTitle: Boolean = true,
+) {
+    fun matchesDrawerTitle(query: String) = hasStoredTitle && title.contains(query, ignoreCase = true)
+}
 
-/** One hit of `/api/sessions/search`: the chat (its live tip) and a snippet with `>>>match<<<` marks. */
-data class SearchHit(val id: String, val title: String?, val snippet: String)
 
 data class Project(val id: String, val title: String, val path: String?, val count: Int, val isHome: Boolean, val previews: List<SessionRow>)
 data class Lane(val id: String, val title: String, val path: String?, val sessions: List<SessionRow>)
@@ -106,10 +107,27 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     val starred = mutableStateListOf<String>()
     private val seen = mutableStateMapOf<String, Double>()
 
-    val searchHits = mutableStateListOf<SearchHit>()
+    private val remote = mutableStateListOf<RemoteMatch>()
+    private val lookup = DrawerLookup { path -> client.rest("GET", path, cancellable = true) }
+    internal var selection by mutableStateOf<LoadedMatch?>(null)
+        private set
+    var searchFailed by mutableStateOf(false)
+        private set
+    internal fun finishSelection(match: LoadedMatch) { if (selection === match) selection = null }
+    internal fun select(match: LoadedMatch): Boolean {
+        if (match.locate(graph.chat.searchThread(),graph.chat.opened,graph.chat.messages) == null) return false
+        graph.page = null
+        selection = match
+        return true
+    }
+    internal fun remoteHits(eligible: List<SessionRow>): List<RemoteMatch> {
+        val admitted = eligible.mapTo(hashSetOf()) { (it.profile ?: owner.profile) to it.id }
+        val titles = eligible.filter { it.matchesDrawerTitle(query.trim()) }.mapTo(hashSetOf()) { (it.profile ?: owner.profile) to it.id }
+        return remote.filter { it.id != graph.pulse.homeChatId && (it.content || (it.profile to it.id) !in titles) && it.allowed(filter, (it.profile to it.id) in admitted) }
+    }
     var searching by mutableStateOf(false)
         private set
-    private var searchJob: Job? = null
+
 
     var showProjects by mutableStateOf(false)
     val projects = mutableStateListOf<Project>()
@@ -134,7 +152,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
         jobs.cancel()
         jobs = SupervisorJob(graph.scope.coroutineContext[Job])
         owner = activeOwner()
-        searchJob = null
+        lookup.cancel(); selection = null; searchFailed = false
         error = null
         refreshing = false
         hasMore = false
@@ -151,7 +169,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
         loadLocal()
         sessions.clear()
         running.clear()
-        searchHits.clear()
+        remote.clear()
         projects.clear()
         openProject = null
     }
@@ -159,8 +177,10 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     // ---- loading ----
 
     fun applyFilter(f: Filter) {
+        if (f == filter) return
         val reload = (f == Filter.Archived || f == Filter.Scheduled || filter == Filter.Archived || filter == Filter.Scheduled) && f != filter
         filter = f
+        if (query.isNotBlank()) onQueryChange(query)
         if (reload) refresh()
     }
 
@@ -289,11 +309,12 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     /** The chats the list shows: the Pulse chat lives behind the Pulse page instead. */
     val listed get() = graph.pulse.homeChatId.let { pulse -> sessions.filter { it.id != pulse } }
 
-    fun visible(): List<SessionRow> {
-        val q = query.trim()
+    fun visible(): List<SessionRow> = eligible().let { rows -> query.trim().let { q -> if (q.isEmpty()) rows else rows.filter { it.matchesDrawerTitle(q) } } }
+
+    internal fun eligible(): List<SessionRow> {
         val waiting = graph.requests.mapNotNull { it.params.str("session_id") }.toSet()
         return listed.filter { row ->
-            (q.isEmpty() || row.title.contains(q, true) || row.preview?.contains(q, true) == true) && when (val f = filter) {
+            row.archived == (filter == Filter.Archived) && (row.source == "cron") == (filter == Filter.Scheduled) && when (val f = filter) {
                 Filter.All, Filter.Archived, Filter.Scheduled -> true
                 Filter.Starred -> row.id in starred
                 Filter.Unread -> isUnread(row)
@@ -440,23 +461,11 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     fun onQueryChange(q: String) {
         ensureOwner()
         query = q
-        searching = false
-        searchJob?.cancel()
-        searchHits.clear()
-        if (q.trim().length < 2) return
-        searchJob = viewScope.launch {
-            delay(350)
-            searching = true
-            runCatching {
-                val r = client.rest("GET", client.withProfile("/api/sessions/search?q=${URLEncoder.encode(q.trim(), "UTF-8")}&limit=20")).obj()
-                if (!valid() || query != q) return@launch
-                val shown = visible().map { it.id }.toSet()
-                searchHits.addAll((r?.get("results") as? JsonArray).orEmpty().mapNotNull { it.obj() }.mapNotNull { row ->
-                    val id = row.str("session_id") ?: row.str("id") ?: return@mapNotNull null
-                    if (id in shown) null else SearchHit(id, row.str("title")?.let(::readablePreview), row.str("snippet").orEmpty())
-                }.distinctBy { it.id })
-            }
-            if (valid() && query == q) searching = false
+        searching = q.trim().length >= 2
+        remote.clear(); searchFailed = false
+        val origin = owner; val dataset = filter
+        lookup.submit(viewScope, origin.profile, q, dataset, { origin == activeOwner() && filter == dataset && query == q }) { hits, failed ->
+            remote.addAll(hits); searching = false; searchFailed = failed
         }
     }
 
@@ -562,6 +571,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
                 (s["model"] as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content,
                 (s.num("last_active") ?: s.num("updated_at"))?.takeIf { it > 0 && it.isFinite() }?.let { if (it > 4e10) it / 1000 else it },
                 delegateParent(s), s.wireText("end_reason"), treeCandidateParent(s),
+                !s.str("title").isNullOrBlank(),
             )
         }
 

@@ -1,0 +1,11 @@
+<resources>
+    <string name="drawer_search_titles">Titles on this device</string>
+    <string name="drawer_search_loaded">Occurrences in loaded messages</string>
+    <string name="drawer_search_occurrence">Occurrence %1$d in message</string>
+    <string name="drawer_search_snippets">Message previews · one per chat</string>
+    <string name="drawer_search_metadata">Other matching chats</string>
+    <string name="drawer_search_open">Open chat</string>
+    <string name="drawer_search_gone">Occurrence no longer available</string>
+    <string name="drawer_search_failed">Message search unavailable</string>
+    <string name="drawer_search_busy">Searching messages…</string>
+</resources>

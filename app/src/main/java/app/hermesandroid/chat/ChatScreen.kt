@@ -2,6 +2,8 @@ package app.hermesandroid.chat
 
 import app.hermesandroid.ui.theme.rise
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.animation.Crossfade
 import app.hermesandroid.ui.theme.resumeKey
@@ -160,6 +162,8 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     // On a preference change, attach only if the reader is already at the exact end. OFF never
     // positions the list, including on history load. A new chat gets its own list and latch.
     var following by remember(list, autoScrollEnabled) { mutableStateOf(autoScrollEnabled && !list.canScrollForward) }
+    var viewportY by remember(list) { mutableStateOf<Float?>(null) }
+    val searchLanding = rememberSearchLanding(graph,list,{ viewportY }) { following = false; jumpingToStart = false }
     val readerScroll = remember(list, autoScrollEnabled) {
         object : NestedScrollConnection {
             // Observe what the list actually consumed, after touch slop and bounds clamping.
@@ -198,8 +202,8 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
         // The measured list, not the token stream, knows about Markdown reflow, tools, padding
         // and the IME. No animation to cancel on the next token; no work while idle or detached.
         snapshotFlow {
-            val atEnd = !list.canScrollForward
-            val layoutToFollow = if (!atEnd && following && !list.isScrollInProgress && !jumpingToStart) list.layoutInfo else null
+            val atEnd = !list.canScrollForward && graph.chats.selection == null
+            val layoutToFollow = if (!atEnd && following && graph.chats.selection == null && !list.isScrollInProgress && !jumpingToStart) list.layoutInfo else null
             (atEnd && !jumpingToStart) to layoutToFollow
         }.collect { (atEnd, layout) ->
             if (atEnd && !s.loadingOlder) following = true
@@ -220,7 +224,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                 Divider(inset = 0.dp)
                 Box(Modifier.weight(1f)) {
                     LazyColumn(
-                        Modifier.fillMaxSize().nestedScroll(readerScroll),
+                        Modifier.fillMaxSize().onGloballyPositioned { viewportY = it.positionInWindow().y }.nestedScroll(readerScroll),
                         state = list,
                         contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 18.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -246,9 +250,10 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                         // The agent's name heads a turn once; tool steps split a turn into several replies.
                         itemsIndexed(s.messages, key = { _, m -> m.key }) { index, m ->
                             Box(listItem()) {
-                                MessageItem(s, m, s.chatProfile ?: graph.profile,
+                                val marked = searchLanding?.takeIf { it.match.generation == s.opened && it.match.row == m.rowId && it.match.role == m.role && it.match.source == m.text }
+                                CompositionLocalProvider(LocalSearchLanding provides marked) { MessageItem(s, m, s.chatProfile ?: graph.profile,
                                     opensTurn = index == 0 || s.messages[index - 1].role == Role.User,
-                                    streaming = s.running && index == s.messages.lastIndex)
+                                    streaming = s.running && index == s.messages.lastIndex) }
                             }
                         }
                         s.pendingSend?.let { text -> row("pending", glide = false) { PendingBubble(text) { s.cancelPendingSend() } } }
@@ -443,7 +448,9 @@ private fun UserBubble(s: ChatState, m: ChatMsg) {
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (steer) Icon(AF.Navigation, null, tint = c.aura, modifier = Modifier.size(15.dp))
-                    Text(m.text, style = chatTextStyle(), color = c.text)
+                    val search = LocalSearchLanding.current
+                    if (search == null) Text(m.text, style = chatTextStyle(), color = c.text)
+                    else MarkedSearchText(AnnotatedString(m.text), chatTextStyle(), c.text, search)
                 }
             }
             MessageMenu(menu, { menu = false }, s, m)

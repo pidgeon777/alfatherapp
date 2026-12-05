@@ -1,0 +1,15 @@
+# Ricerca nel drawer — integrazione Android
+
+Il tap esplicito sulla lente crea un solo `focusTicket`. Se NAV ripristina la query e il campo dopo Back, ripristinare `searching`, **non** il ticket; mantenere il campo senza focus fino alla prossima azione esplicita. Il click su un risultato nasconde la tastiera e libera il focus. La ricerca locale sul titolo usa la provenienza del titolo senza cambiare il titolo visualizzato.
+
+## Innesti per la fusione
+
+- `sessions/ChatsScreen.kt`, `Sidebar`: la lente imposta `focusTicket`; il campo riceve `searchFocus(ticket, consumed)`. Quando il campo è presente, l'unico filtro visibile è quello al suo interno. Durante la ricerca, non attivare `loadMore` per prossimità al fondo. `rememberLoadedResults(graph, activeSearch, eligible)` va fuori dalla lambda lazy; `searchResults(...)` va dopo i titoli, indipendentemente dal layout. Tenere `remoteHits(eligible)` distinto da `visible()` per non escludere uno snippet di una chat già restituita per titolo.
+- `chat/ChatScreen.kt`: collegare `rememberSearchLanding` all'effettivo `LazyListState` e misurare `viewportY` della lista. Nell'effetto di follow, nessun riaggancio automatico mentre `graph.chats.selection != null`. Conservare i controlli manuali HISTORY: il callback `detach` sospende il follow e annulla eventuale salto concorrente. L'indice fisico conta soltanto i prefissi effettivamente presenti (controllo caricamento, stato offline). Se HISTORY cambia questi prefissi, adeguare il conteggio in `SearchLanding.kt`.
+- `ChatsState.select` non riapre una chat già caricata: verifica nuovamente dashboard, profilo, sessione, generazione, ruolo, ID riga e sorgente. Porta la chat in primo piano e pubblica il target, senza page fetch. Un tap su snippet è invece una normale apertura esplicita nel suo profilo, non un salto alla parola. La UI deve mantenere la dicitura **Apri chat**.
+
+## Contratto verificato
+
+Agent `b200f5bc60e31588ba2cb60e288029c4a54ba5fa`, `hermes_cli/web_routers/sessions.py:286–463,790–847`. `/api/sessions/search` deduplica per lineage, restituisce la sessione navigabile, il profilo e metadati/spezzone. `role` distingue il ramo FTS da titolo/ID; il testo marcato da solo non prova una riga. Non ci sono `message_id`, intervallo o cursore per quel match. `messages/around` accetta solo un **prompt** con ID verificato: non è una ricerca di occorrenze. L'app non chiama `around`, timeline o scansioni delle pagine per risolvere snippet. Il profilo remoto è quello interrogato; la lista dei titoli può aggregare più profili.
+
+Target locali: fino a 80 risultati sui soli messaggi già in memoria, da 2 unità UTF-16 dopo trim. Testo utente e paragrafi Markdown ordinari, con la stessa libreria usata dal renderer; al momento del disegno si ricontrolla il testo annotato prima di colorare il range semiaperto. URL non resi, markup, tool, parti speciali (tabelle, codice a blocchi, immagini, formule) e identità ambigue non sono destinazioni promesse. Il salto usa la misura della parola, non il primo match della bolla, e un'evidenziazione statica breve senza animazioni. Stato lettura locale e preferiti restano di proprietà del catalogo esistente.

@@ -23,6 +23,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.CompositionLocalProvider
+import com.mikepenz.markdown.annotator.annotatorSettings
+import com.mikepenz.markdown.annotator.buildMarkdownAnnotatedString
+import com.mikepenz.markdown.compose.elements.MarkdownParagraph
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -147,9 +151,9 @@ fun segments(text: String): List<Seg> {
 fun ReplyBody(text: String, scale: Float = 1f) {
     val parts = remember(text) { segments(text) }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        parts.forEach { seg ->
+        parts.forEachIndexed { index, seg ->
             when (seg) {
-                is Seg.Md -> AfMarkdown(seg.text, scale)
+                is Seg.Md -> CompositionLocalProvider(LocalSearchPart provides index) { AfMarkdown(seg.text, scale) }
                 is Seg.Math -> HtmlBlock(katexHtml(seg.tex), minHeight = 48)
                 is Seg.Mermaid -> HtmlBlock(mermaidHtml(seg.code), minHeight = 160)
                 is Seg.Media -> MediaBlock(seg.path)
@@ -190,14 +194,28 @@ fun AfMarkdown(text: String, scale: Float = 1f, color: Color = C.colors.text) {
             quote = body.copy(fontStyle = FontStyle.Italic), ordered = body, bullet = body, list = body,
             table = body.copy(fontSize = body.fontSize * 0.9f, lineHeight = body.lineHeight * 0.9f),
         ),
-        components = markdownComponents(codeBlock = highlightedCodeBlock, codeFence = fenceWithHeader, table = wrappingTable),
+        components = markdownComponents(paragraph = searchParagraph, codeBlock = highlightedCodeBlock, codeFence = fenceWithHeader, table = wrappingTable),
         padding = markdownPadding(listIndent = 14.dp),
         // The library defaults to fillMaxSize: in a bounded column it takes every pixel.
         modifier = Modifier.fillMaxWidth(),
     )
 }
 
-/** Fenced code with the library's header (the language and a copy button), as Claude's app shows it. */
+/** Ordinary paragraphs stay on the upstream renderer; only a proven target gets an extra span. */
+private val searchParagraph: com.mikepenz.markdown.compose.components.MarkdownComponent = { m ->
+    val landing = LocalSearchLanding.current
+    val hit = landing?.match
+    if (landing == null || hit == null || hit.part != LocalSearchPart.current || hit.paragraph != m.node.startOffset) {
+        MarkdownParagraph(m.content,m.node,style=m.typography.paragraph)
+    } else {
+        val settings = annotatorSettings()
+        val annotated = m.content.buildMarkdownAnnotatedString(m.node,m.typography.paragraph,settings)
+        if (annotated.text == hit.text) MarkedSearchText(annotated,m.typography.paragraph,C.colors.text,landing)
+        else MarkdownParagraph(m.content,m.node,style=m.typography.paragraph)
+    }
+}
+
+/** Fenced code with the library's header (the language and a copy button). */
 private val fenceWithHeader: com.mikepenz.markdown.compose.components.MarkdownComponent = { m ->
     com.mikepenz.markdown.compose.elements.MarkdownHighlightedCodeFence(m.content, m.node, m.typography.code, showHeader = true)
 }

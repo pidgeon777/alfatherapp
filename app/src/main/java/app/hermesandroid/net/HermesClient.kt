@@ -263,7 +263,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     }
 
     /** One REST call. A 401 means the session died: sign in again with the saved password and retry once. */
-    suspend fun rest(method: String, path: String, body: JsonObject? = null, reauth: Boolean = true, timeoutSec: Long = 30, dashboard: String? = null): JsonElement {
+    suspend fun rest(method: String, path: String, body: JsonObject? = null, reauth: Boolean = true, timeoutSec: Long = 30, dashboard: String? = null, cancellable: Boolean = false): JsonElement {
         checkDashboard(dashboard)
         val target = base + path // pin before dispatch; a late worker must never construct a URL for the next server
         // Parsed here too: callers run on the main thread, and a history or a data-URL reply is megabytes of JSON.
@@ -271,14 +271,15 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
             checkDashboard(dashboard)
             val reqBody = body?.toString()?.toRequestBody(jsonType) ?: if (method == "POST") ByteArray(0).toRequestBody(null) else null
             val client = if (timeoutSec == 30L) http else http.newBuilder().readTimeout(timeoutSec, TimeUnit.SECONDS).build()
-            client.newCall(Request.Builder().url(target).method(method, reqBody).build()).execute().use { it.code to it.body.string() }
+            val call = client.newCall(Request.Builder().url(target).method(method, reqBody).build())
+            (if (cancellable) call.readCancellable() else call.execute().use { it.code to it.body.string() })
                 .let { (code, text) -> code to runCatching { json.parseToJsonElement(text) }.getOrNull() }
         }
         checkDashboard(dashboard)
         if (code == 401 && reauth) {
             if (store.oauthTokens.isNotEmpty()) refreshOAuth(dashboard) else passwordLogin(dashboard)
             checkDashboard(dashboard)
-            return rest(method, path, body, reauth = false, timeoutSec = timeoutSec, dashboard = dashboard)
+            return rest(method, path, body, reauth = false, timeoutSec = timeoutSec, dashboard = dashboard, cancellable = cancellable)
         }
         if (code !in 200..299) {
             throw HttpError(code, parsed.obj()?.str("detail") ?: tr(R.string.hermesclient_server_error, code), parsed.obj()?.str("code"))
