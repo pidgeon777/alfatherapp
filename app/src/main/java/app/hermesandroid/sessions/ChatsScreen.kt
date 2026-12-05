@@ -43,7 +43,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -132,7 +131,7 @@ private sealed interface Dialog {
 @Composable
 fun Sidebar(
     graph: AppGraph,
-    list: LazyListState = rememberLazyListState(),
+    list: LazyListState? = null,
     onPanel: ((Page) -> Unit)? = null,
     branchControl: @Composable (SessionRow, DrawerLayout) -> Unit = { _,_ -> },
     children: (LazyListScope.(SessionRow, DrawerLayout, Int) -> Unit)? = null,
@@ -141,6 +140,21 @@ fun Sidebar(
     onClose: () -> Unit,
 ) {
     val s = graph.chats
+    val identityRevision by graph.store.identityChanges.collectAsStateWithLifecycle()
+    val presentation = remember(identityRevision, graph.profile, s.drawer) { s.boundDrawer() }
+    androidx.compose.runtime.key(presentation) { SidebarContent(graph, presentation, list ?: presentation.list, onPanel, branchControl, children, roots, searchResults, onClose) }
+}
+
+@Composable
+private fun SidebarContent(graph: AppGraph, presentation: DrawerPresentation,
+    list: LazyListState,
+    onPanel: ((Page) -> Unit)? = null,
+    branchControl: @Composable (SessionRow, DrawerLayout) -> Unit = { _,_ -> },
+    children: (LazyListScope.(SessionRow, DrawerLayout, Int) -> Unit)? = null,
+    roots: ((List<SessionRow>, DrawerLayout) -> List<SessionRow>)? = null,
+    searchResults: (LazyListScope.(DrawerLayout) -> Unit)? = null,
+    onClose: () -> Unit) {
+    val s = graph.chats
     val c = C.colors
     var dialog by remember { mutableStateOf<Dialog?>(null) }
     val appearance = graph.store.drawerAppearance
@@ -148,7 +162,7 @@ fun Sidebar(
     val original = layout == DrawerLayout.Original
     val scopeId = graph.store.activeId
     val profile = graph.profile
-    var searching by rememberSaveable(scopeId,profile) { mutableStateOf(false) }
+    val searching = presentation.searching
     var focusSearch by remember { mutableStateOf(false) }
     val focus = androidx.compose.ui.platform.LocalFocusManager.current
     val ime = LocalSoftwareKeyboardController.current
@@ -158,7 +172,7 @@ fun Sidebar(
     var filterMenu by remember { mutableStateOf(false) }
     var profilesSheet by remember { mutableStateOf(false) }
     if (profilesSheet) app.hermesandroid.settings.ProfilesSheet(graph) { profilesSheet = false }
-    fun go(page: Page) { leaveSearch(); if (onPanel != null) onPanel(page) else { graph.page = page; onClose() } }
+    fun go(page: Page) { leaveSearch(); if (onPanel != null) onPanel(page) else { graph.openDrawerPanel(page); onClose() } }
     fun open(id: String, title: String, profile: String? = null) { leaveSearch(); graph.chat.open(id, title, profile); onClose() }
     val connected by graph.client.connected.collectAsStateWithLifecycle()
     val lastError by graph.client.lastError.collectAsStateWithLifecycle()
@@ -176,8 +190,8 @@ fun Sidebar(
                 FilterMenu(s, filterMenu) { filterMenu = false }
             }
             CapsuleIcon(AF.Search, stringResource(R.string.chatsscreen_search), tint = if (fieldVisible) c.text else c.secondary) {
-                if (fieldVisible && !layout.searchFirst) { searching=false;leaveSearch();s.onQueryChange("") }
-                else { searching=true;focusSearch=true }
+                if (fieldVisible && !layout.searchFirst) { presentation.searching=false;leaveSearch();s.onQueryChange("") }
+                else { presentation.searching=true;focusSearch=true }
             }
         }
         if (!original) DrawerShortcuts(graph.tasks.unread.size,graph.pulse.pending.size.takeIf { graph.hostPlugin.reports("pulse") }, ::go)
@@ -194,7 +208,7 @@ fun Sidebar(
         val queried = s.query.isNotBlank()
         val rootsOnly = remember(visible,layout,roots) { roots?.invoke(visible,layout) ?: visible }
         val bands = remember(rootsOnly,layout,startOfToday,flat,queried,locale) { drawerBands(rootsOnly,layout,startOfToday,flat,queried,locale) }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(bottom = 12.dp)) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(bottom = 12.dp)) { presentation.rows(this) {
             if (original && !searching) {
                 row("nav") {
                     Column(Modifier.padding(top = 4.dp, bottom = 8.dp)) {
@@ -249,7 +263,7 @@ fun Sidebar(
                     else EmptyState(AF.FilterList, stringResource(R.string.chatsscreen_no_match), action = stringResource(R.string.chatsscreen_remove_filter)) { s.applyFilter(Filter.All) }
                 }
             }
-        }
+        } }
         Divider(inset = 0.dp)
         if (!original) DrawerFooter(layout,profile,graph.avatars[profile],{go(Page.Settings)},{profilesSheet=true},{graph.chat.openNew();onClose()})
         else Row(
@@ -385,7 +399,7 @@ fun ProjectsScreen(graph: AppGraph, onBack: () -> Unit) {
     var dialog by remember { mutableStateOf<Dialog?>(null) }
     LaunchedEffect(Unit) { s.loadProjects() }
     Column(Modifier.fillMaxSize()) {
-        PageBar(onBack, trailing = { if (s.openProject == null) CapsuleIcon(AF.Add, stringResource(R.string.chatsscreen_new_project)) { dialog = Dialog.NewProject } })
+        PageBar({ if (s.openProject != null) s.openProject = null else onBack() }, trailing = { if (s.openProject == null) CapsuleIcon(AF.Add, stringResource(R.string.chatsscreen_new_project)) { dialog = Dialog.NewProject } })
         val p = s.openProject
         if (p != null) ProjectPage(s, p, onOpen = { id, title -> graph.chat.open(id, title) }, onNewChat = { graph.chat.openNew(it) }, bottomInset = 0.dp) { dialog = it }
         else {

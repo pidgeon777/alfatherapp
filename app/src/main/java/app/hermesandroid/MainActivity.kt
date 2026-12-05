@@ -350,27 +350,33 @@ private fun ChatRoot(graph: AppGraph) {
                 }
             }
             // Keep the last page on screen while it slides away.
-            var shown by remember { mutableStateOf(graph.page) }
-            if (graph.page != null) shown = graph.page
+            var shown by remember { mutableStateOf(graph.panelVisit) }
+            graph.panelVisit?.let { shown = it }
             AnimatedVisibility(
                 graph.page != null,
                 // Picked in the sidebar it is already there under it (one motion: the sidebar closing); else it slides in.
                 enter = if (drawer.isOpen) EnterTransition.None else slideInHorizontally(Motion.page()) { it },
                 exit = slideOutHorizontally(Motion.page()) { it },
             ) {
-                PredictiveBackLayer(graph.page != null, onBack = { graph.page = null }) {
+                val visit = shown ?: return@AnimatedVisibility
+                val back = {
+                    if (graph.closePanel(visit)) {
+                        // Also reverse a close animation if Back arrived just after choosing a panel.
+                        drawerMotion?.cancel()
+                        drawerMotion = scope.launch { drawer.open() }
+                    }
+                }
+                PredictiveBackLayer(graph.panelVisit === visit && !imeOpen, onBack = back) {
                     Backdrop(Modifier.fillMaxSize())
                     Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                         CompositionLocalProvider(app.hermesandroid.ui.shell.LocalPageScrolled provides remember(shown) { mutableStateOf(false) }) {
-                            val back = { graph.page = null }
-                            when (shown) {
+                            when (visit.page) {
                                 Page.Tasks -> app.hermesandroid.tasks.TasksScreen(graph, bottomInset = 0.dp, onBack = back) { id, title, profile -> chat.open(id, title, profile) }
                                 Page.Bots -> app.hermesandroid.bots.BotsScreen(graph, bottomInset = 0.dp, onBack = back)
                                 Page.Settings -> SettingsScreen(graph, bottomInset = 0.dp, onBack = back)
                                 Page.Projects -> ProjectsScreen(graph, onBack = back)
                                 Page.Pulse -> app.hermesandroid.settings.PulseScreen(graph, onBack = back) { id -> chat.open(id, "Pulse") }
                                 Page.Artifacts -> ArtifactsPage(graph, 0.dp, onBack = back) { id, title -> chat.open(id, title) }
-                                null -> {}
                             }
                         }
                     }

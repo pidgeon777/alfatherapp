@@ -112,7 +112,36 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
     var profile by mutableStateOf(client.profile)
         private set
     /** The page over the home chat, null when the chat itself shows. */
-    var page by mutableStateOf<Page?>(null)
+    internal class PanelVisit(
+        val page: Page, val entry: Int, val origin: DrawerOwner?,
+        val presentation: app.hermesandroid.sessions.DrawerPresentation? = null,
+        val anchor: app.hermesandroid.sessions.DrawerPresentation.Anchor? = presentation?.capture(),
+    )
+    internal data class DrawerOwner(val dashboard: String, val endpoint: String, val principal: String, val profile: String)
+    internal fun drawerOwner(): DrawerOwner? {
+        val id = activeDashboard
+        val principal = store.recordingPrincipal(id) ?: return null
+        return DrawerOwner(id, store.baseUrl, principal, profile)
+    }
+    internal var panelVisit by mutableStateOf<PanelVisit?>(null)
+        private set
+    // A push, deep link or explicit chat selection never inherits a drawer origin, even for the same page.
+    var page: Page?
+        get() = panelVisit?.page
+        set(value) { panelVisit = value?.let { PanelVisit(it, route.entry, null) } }
+
+    fun openDrawerPanel(page: Page) {
+        val origin = if (page == Page.Pulse) null else drawerOwner()
+        panelVisit = PanelVisit(page, route.entry, origin, origin?.let { chats.boundDrawer() })
+    }
+
+    internal fun closePanel(visit: PanelVisit): Boolean {
+        if (panelVisit !== visit) return false
+        val restore = visit.origin != null && visit.entry == route.entry && visit.origin == drawerOwner() && visit.presentation === chats.drawer
+        if (restore) visit.anchor?.let(chats.drawer::restore)
+        panelVisit = null
+        return restore
+    }
     /** Bumped after every (re)connect so features can re-attach (resume the open chat, reload lists). */
     var connectedEpoch by mutableIntStateOf(0)
         private set

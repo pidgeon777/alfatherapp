@@ -81,12 +81,15 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     private val client = graph.client
     private fun activeOwner() = ChatOwner(graph.store.activeId, graph.profile)
     private var owner = activeOwner()
+    private var drawerOwner = graph.drawerOwner()
     private var jobs = SupervisorJob(graph.scope.coroutineContext[Job])
     private val viewScope get() = CoroutineScope(graph.scope.coroutineContext + jobs)
     private var revision = 0
     private var pageRequest = 0
-    private suspend fun valid() = currentCoroutineContext().isActive && owner == activeOwner()
-    private fun ensureOwner() { if (owner != activeOwner()) clear() }
+    private suspend fun valid() = currentCoroutineContext().isActive && owner == activeOwner() && drawerOwner == graph.drawerOwner()
+    private fun ensureOwner() { if (owner != activeOwner() || drawerOwner != graph.drawerOwner()) clear() }
+    /** Synchronous first-render guard; don't wait for the identity flow's collector to invalidate the old list. */
+    internal fun boundDrawer(): DrawerPresentation { ensureOwner(); return drawer }
     private val prefs = context.getSharedPreferences("chats", Context.MODE_PRIVATE)
 
     internal var delegateCatalogHost by mutableStateOf<DelegateHost?>(null); private set
@@ -101,6 +104,8 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     var filter by mutableStateOf<Filter>(Filter.All)
         private set
     val collapsed = mutableStateListOf<String>()
+    var drawer by mutableStateOf(DrawerPresentation())
+        private set
 
     /** Live runtime state from session.active_list, keyed by stored id. */
     val running = mutableStateMapOf<String, String>()
@@ -140,6 +145,11 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
 
     init {
         loadLocal()
+        // Account/endpoint edits (also from another Store) can keep the active slot and profile.
+        // Credential renewal for the same principal is not a catalog change. Never refresh just to restore UI.
+        graph.scope.launch {
+            graph.store.identityChanges.collect { ensureOwner() }
+        }
         graph.listen { if (it.type == "sessions.changed") refresh() }
         graph.scope.launch {
             snapshotFlow { graph.connectedEpoch }.collect { if (it > 0) refresh() }
@@ -153,12 +163,14 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
         jobs = SupervisorJob(graph.scope.coroutineContext[Job])
         owner = activeOwner()
         lookup.cancel(); selection = null; searchFailed = false
+        drawerOwner = graph.drawerOwner()
         error = null
         refreshing = false
         hasMore = false
         query = ""
         filter = Filter.All
         collapsed.clear()
+        drawer = DrawerPresentation()
         searching = false
         showProjects = false
         projectsError = null
@@ -463,8 +475,8 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
         query = q
         searching = q.trim().length >= 2
         remote.clear(); searchFailed = false
-        val origin = owner; val dataset = filter
-        lookup.submit(viewScope, origin.profile, q, dataset, { origin == activeOwner() && filter == dataset && query == q }) { hits, failed ->
+        val origin = owner; val dataset = filter; val principal = drawerOwner
+        lookup.submit(viewScope, origin.profile, q, dataset, { origin == activeOwner() && principal == graph.drawerOwner() && filter == dataset && query == q }) { hits, failed ->
             remote.addAll(hits); searching = false; searchFailed = failed
         }
     }
