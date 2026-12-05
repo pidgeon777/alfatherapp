@@ -4,6 +4,7 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.view.inspector.WindowInspector
+import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.BroadcastFrameClock
 import androidx.compose.runtime.Recomposer
@@ -15,6 +16,7 @@ import androidx.compose.ui.text.AnnotatedString
 import app.hermesandroid.*
 import app.hermesandroid.devices.*
 import app.hermesandroid.net.Store
+import app.hermesandroid.sessions.SessionRow
 import app.hermesandroid.ui.theme.AfTheme
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
@@ -75,7 +77,7 @@ class DeviceRootUiTest {
         if (view is RootForTest) yield(view)
         if (view is ViewGroup) for (i in 0 until view.childCount) yieldAll(roots(view.getChildAt(i)))
     }
-    private fun settle() = repeat(45) {
+    private fun settle(frames: Int = 45) = repeat(frames) {
         Snapshot.sendApplyNotifications()
         Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
         frame += 16_000_000L; clock.sendFrame(frame)
@@ -87,30 +89,95 @@ class DeviceRootUiTest {
     private fun label(value: String) = nodes().filter { value in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() }
     private fun tap(n: SemanticsNode) { assertTrue(n.config[SemanticsActions.OnClick].action!!.invoke()); settle() }
     private fun back() { host.get().onBackPressedDispatcher.onBackPressed(); settle() }
+    private fun cancelBackGesture() {
+        val dispatcher = host.get().onBackPressedDispatcher
+        dispatcher.dispatchOnBackStarted(BackEventCompat(0f, 160f, 0f, BackEventCompat.EDGE_LEFT)); settle()
+        dispatcher.dispatchOnBackProgressed(BackEventCompat(60f, 160f, 0.6f, BackEventCompat.EDGE_LEFT)); settle()
+        dispatcher.dispatchOnBackCancelled(); settle()
+    }
     @After fun close() {
         if (::host.isInitialized) host.pause().stop().destroy()
         recomposer.cancel(); scope.cancel()
         if (::graph.isInitialized) { graph.client.stop(); graph.scope.cancel() }
     }
 
-    @Test fun listPreferenceOpensDrawerAndBackPreservesComposerBeforeReturningHome() {
+    @Test fun backFromListPreferenceReturnsToCatalogThenHomeBackExits() {
         mount(HomeDestination.List); socket(); tap(text("Lab").single())
         assertEquals(RootPage.Chat, graph.route.page); assertTrue(graph.chat.isOpen)
         assertTrue(text("Tasks").single().boundsInWindow.width > 0)
         assertFalse(label("Menu").any())
+        back(); assertEquals(RootPage.Home, graph.route.page)
+        assertTrue(text("Lab").any()); assertFalse(exited)
+        back(); assertTrue(exited); assertFalse("session.create" in methods)
+    }
+
+    @Test fun backFromChatOpensTheDrawerWithoutReplacingTheDraftThenReturnsHome() {
+        mount(HomeDestination.Draft); socket(); tap(text("Lab").single())
         graph.chat.draft = "keep me"; val generation = graph.chat.opened
+        assertTrue(label("Menu").single().boundsInWindow.width > 0)
         back(); assertEquals(RootPage.Chat, graph.route.page)
+        assertTrue(text("Tasks").single().boundsInWindow.width > 0)
+        assertFalse(label("Menu").any())
+        assertEquals(generation, graph.chat.opened); assertEquals("keep me", graph.chat.draft)
+        back(); assertEquals(RootPage.Home, graph.route.page)
+        assertTrue(text("Lab").any()); assertFalse(exited)
+        assertFalse("session.create" in methods)
+    }
+
+    @Test fun cancelledBackGestureDoesNotLeaveChatOrTheConversationList() {
+        mount(HomeDestination.Draft); socket(); tap(text("Lab").single())
+        cancelBackGesture(); assertEquals(RootPage.Chat, graph.route.page)
+        assertTrue(label("Menu").single().boundsInWindow.width > 0)
+        back(); assertTrue(text("Tasks").single().boundsInWindow.width > 0)
+        cancelBackGesture(); assertEquals(RootPage.Chat, graph.route.page)
+        assertTrue(text("Tasks").single().boundsInWindow.width > 0)
+        back(); assertEquals(RootPage.Home, graph.route.page)
+    }
+
+    @Test fun theDrawerOpenedByBackSelectsAConversationAndClosesOverTheChat() {
+        mount(HomeDestination.Draft); socket(); tap(text("Lab").single())
+        graph.chats.sessions.add(SessionRow("fixture-session", "Fixture conversation", null, 1.0, "cli", false))
+        back(); tap(text("Fixture conversation").single())
+        assertEquals("fixture-session", graph.chat.storedId)
+        assertTrue(label("Menu").single().boundsInWindow.width > 0)
+        tap(label("Menu").single()); assertTrue(text("Fixture conversation").single().boundsInWindow.width > 0)
+        assertEquals("fixture-session", graph.chat.storedId)
+    }
+
+    @Test fun backDuringDrawerOpeningDoesNotSkipTheList() {
+        mount(HomeDestination.Draft); socket(); tap(text("Lab").single())
+        val dispatcher = host.get().onBackPressedDispatcher
+        dispatcher.onBackPressed(); settle(frames = 2)
+        back(); assertEquals(RootPage.Chat, graph.route.page)
+        assertTrue(text("Tasks").single().boundsInWindow.width > 0)
+        back(); assertEquals(RootPage.Home, graph.route.page)
+    }
+
+    @Test fun explicitDrawerDismissReturnsToTheSameComposer() {
+        mount(HomeDestination.Draft); socket(); tap(text("Lab").single())
+        graph.chat.draft = "keep me"; val generation = graph.chat.opened
+        back(); assertTrue(text("Tasks").single().boundsInWindow.width > 0)
+        val dismiss = nodes().single { it.config.getOrNull(SemanticsActions.Dismiss) != null }
+        assertTrue(dismiss.config[SemanticsActions.Dismiss].action!!.invoke()); settle()
+        assertEquals(RootPage.Chat, graph.route.page)
         assertTrue(label("Menu").single().boundsInWindow.width > 0)
         assertEquals(generation, graph.chat.opened); assertEquals("keep me", graph.chat.draft)
-        back(); assertTrue(text("Lab").any()); assertFalse(exited)
-        back(); assertTrue(exited); assertFalse("session.create" in methods)
+    }
+
+    @Test fun backClosesAnInnerPageBeforeOpeningTheConversationList() {
+        mount(HomeDestination.Draft); socket(); tap(text("Lab").single())
+        tap(label("Menu").single()); tap(text("Projects").single())
+        assertEquals(Page.Projects, graph.page)
+        back(); assertNull(graph.page)
+        assertTrue(label("Menu").single().boundsInWindow.width > 0)
+        back(); assertTrue(text("Projects").single().boundsInWindow.width > 0)
     }
 
     @Test fun draftPreferenceEntersAccessibleComposerWithoutRemoteCreation() {
         mount(HomeDestination.Draft); socket(); tap(text("Lab").single())
         assertTrue(graph.chat.isOpen); assertNull(graph.chat.storedId)
-        tap(label("Menu").single()); assertTrue(text("Tasks").any())
-        back(); assertTrue(label("Menu").any()); back(); assertTrue(text("Lab").any())
+        tap(label("Menu").single()); assertTrue(text("Tasks").single().boundsInWindow.width > 0)
+        back(); assertEquals(RootPage.Home, graph.route.page); assertTrue(text("Lab").any())
         assertFalse("session.create" in methods)
         // Positive control: this fixture would actually see an unwanted create on either navigation path.
         socket(); tap(text("Lab").single()); graph.chat.draft = "explicit send"; graph.chat.send(); settle()

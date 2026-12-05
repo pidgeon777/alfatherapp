@@ -30,12 +30,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import app.hermesandroid.ui.shell.PredictiveBackLayer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.zIndex
@@ -57,8 +60,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import app.hermesandroid.settings.SettingsScreen
 import app.hermesandroid.ui.components.AppIconArt
@@ -268,16 +273,38 @@ private fun ChatRoot(graph: AppGraph) {
     val initialDrawer = remember { if (graph.route.takeDrawer()) DrawerValue.Open else DrawerValue.Closed }
     val drawer = rememberDrawerState(initialDrawer)
     val scope = rememberCoroutineScope()
+    var drawerMotion by remember { mutableStateOf<Job?>(null) }
+    fun drawerMoving() = drawerMotion?.isActive == true || drawer.isAnimationRunning || drawer.currentValue != drawer.targetValue
+    val openDrawer: () -> Unit = {
+        if (drawer.isClosed && !drawerMoving()) drawerMotion = scope.launch { drawer.open() }
+    }
     // Whatever covers the chat (a page, the sidebar, a bot room, a call) takes the composer's keyboard with it.
     val focus = LocalFocusManager.current
     // targetValue: the keyboard goes as the sidebar starts opening, not after (isOpen flips only once it has settled).
     var composer by remember { mutableStateOf(0.dp) }
-    val covered = graph.page != null || drawer.targetValue == DrawerValue.Open || graph.bots.room != null || graph.showCall
+    fun hasOverlay() = graph.page != null || graph.bots.room != null || graph.showCall
+    val covered = hasOverlay() || drawer.isOpen || drawer.targetValue == DrawerValue.Open
     LaunchedEffect(covered) { if (covered) focus.clearFocus() }
-    // Back with the keyboard up closes the keyboard first. Android hands back to the newest handler, and the chat's
-    // or a page's (registered after the keyboard's) used to win: the chat reset or the page closed under the keyboard.
-    val imeOpen = WindowInsets.isImeVisible
-    BackHandler(enabled = !imeOpen && !covered && graph.notices.sheets == 0, onBack = graph::goHome)
+    val imeOpen by rememberUpdatedState(WindowInsets.isImeVisible)
+    fun handlesRootBack() = !imeOpen && !hasOverlay() && graph.notices.sheets == 0
+    val drawerBackProgress = remember { Animatable(0f) }
+    // Register before the page, room, call and IME handlers so the innermost surface still wins.
+    PredictiveBackHandler(enabled = handlesRootBack()) { events ->
+        val from = drawer.currentValue
+        val startedAtRest = !drawerMoving()
+        var committed = false
+        try {
+            events.collect { if (startedAtRest && from == DrawerValue.Open) drawerBackProgress.snapTo(it.progress) }
+            // A cancelled gesture never reaches here. A gesture that started during a drawer transition must not
+            // navigate the next surface, even if the drawer settles before the gesture commits.
+            if (startedAtRest && handlesRootBack() && !drawerMoving() && drawer.currentValue == from) {
+                committed = true
+                if (from == DrawerValue.Open) graph.goHome() else openDrawer()
+            }
+        } finally {
+            if (!committed) scope.launch { drawerBackProgress.animateTo(0f, Motion.page()) }
+        }
+    }
     // What the sidebar's frosted glass blurs: the chat, or a page just picked in the sidebar as it closes over it.
     val haze = rememberHazeState()
     // The notice sits over everything, the sidebar included (an archive there shows its Undo above the scrim). An open
@@ -290,9 +317,13 @@ private fun ChatRoot(graph: AppGraph) {
         scrimColor = Color.Black.copy(alpha = 0.45f),
         drawerContent = {
             val sheet = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp)
-            // With its state the sheet handles back itself, predictive gesture included.
+            // Do not install Material's competing back callback (it would close to chat). ModalNavigationDrawer
+            // still owns the same gestures, scrim and explicit dismiss action.
             ModalDrawerSheet(
-                drawerState = drawer,
+                modifier = Modifier.graphicsLayer {
+                    val scale = 1f - 0.06f * drawerBackProgress.value
+                    scaleX = scale; scaleY = scale
+                },
                 drawerContainerColor = Color.Transparent,
                 drawerShape = sheet,
                 windowInsets = androidx.compose.foundation.layout.WindowInsets(0),
@@ -301,7 +332,9 @@ private fun ChatRoot(graph: AppGraph) {
                     Box(Modifier.fillMaxSize().frosted(sheet)) {
                         app.hermesandroid.devices.DevicePanelBackdrop(Modifier.matchParentSize())
                         // A frame first: the picked chat or page composes while nothing moves, then the sidebar closes over it.
-                        Sidebar(graph) { scope.launch { withFrameNanos {}; drawer.close() } }
+                        Sidebar(graph) {
+                            drawerMotion = scope.launch { withFrameNanos {}; drawer.close() }
+                        }
                     }
                 }
             }
@@ -313,7 +346,7 @@ private fun ChatRoot(graph: AppGraph) {
             Box(if (covered) Modifier.clearAndSetSemantics {} else Modifier) {
                 val id = graph.activeDashboard
                 app.hermesandroid.devices.ProvideDeviceBackdrop(id, graph.looks.get(id), chat = true) {
-                    ChatScreen(graph, onMenu = { scope.launch { drawer.open() } }, onComposer = { composer = it })
+                    ChatScreen(graph, onMenu = openDrawer, onComposer = { composer = it })
                 }
             }
             // Keep the last page on screen while it slides away.
