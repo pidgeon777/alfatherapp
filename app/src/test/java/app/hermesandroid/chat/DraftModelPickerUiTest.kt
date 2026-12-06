@@ -48,7 +48,16 @@ class DraftModelPickerUiTest {
     private val historyGate = java.util.concurrent.CountDownLatch(1)
     @Volatile private var httpCatalog: String? = null
     private var heldHistory = false
+    private var contextFixture = false
+    private var autoResumeContext = true
     private var authority = true
+    private val countersOnly = """{"input":91234,"output":1234,"total":92468,"calls":7,"model":"plain"}"""
+    private fun breakdown(used: Long, max: Long, percent: Int) =
+        """{"categories":[{"id":"system_prompt","color":"blue","label":"System prompt","tokens":3200}],"estimated_total":3200,"context_used":$used,"context_max":$max,"context_percent":$percent,"context_estimated":true,"context_source":"local_estimate","model":"plain"}"""
+    private fun resumed(stored: String, runtime: String, profile: String = "default") = if (authority)
+        """{"session_id":"$runtime","stored_session_id":"$stored","messages":[],"messages_omitted":true,"running":false,"revision":1,"execution_generation":1,"info":{"desktop_protocol":"hermes-gateway-v1","profile_name":"$profile","model":"plain","provider":"proxy-fixture","reasoning_effort":"low","usage":$countersOnly}}"""
+    else
+        """{"session_id":"$runtime","resumed":"$stored","session_key":"$stored","message_count":12,"messages":[],"messages_omitted":true,"running":false,"status":"idle","info":{"profile_name":"$profile","model":"plain","provider":"proxy-fixture","reasoning_effort":"low","desktop_contract":8,"stored_session_id":"$stored","usage":$countersOnly}}"""
     private var drawer by mutableStateOf(true)
     private val catalog = """{"provider":"custom:proxy-fixture","model":"base","providers":[{"slug":"proxy-fixture","name":"Fixture Proxy","aliases":["custom:proxy-fixture"],"is_current":true,"models":["base","example(ext)","plain"],"capabilities":{"example(ext)":{"reasoning":true,"can_disable_reasoning":false},"plain":{"reasoning":false}}}]}"""
     private val calls get() = frames.groupBy { it.str("method") }
@@ -70,8 +79,12 @@ class DraftModelPickerUiTest {
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val r=Json.parseToJsonElement(text).jsonObject; frames.add(r)
                 when(r.str("method")) {
-                    "model.options", "session.create", "session.mutate", "session.info", "subagent.list", "session.usage", "config.set", "prompt.submit" -> Unit // delayed by the test
-                    "session.resume" -> if (r["params"].obj()?.str("session_id")=="existing") reply(r,"""{"session_id":"old-runtime","stored_session_id":"existing","info":{"model":"plain","provider":"proxy-fixture","reasoning_effort":"low"}}""")
+                    "model.options", "session.create", "session.mutate", "session.info", "subagent.list", "config.set", "prompt.submit" -> Unit // delayed by the test
+                    "session.usage", "session.context_breakdown" -> Unit
+                    "session.resume" -> if (autoResumeContext && r["params"].obj()?.str("session_id")=="existing") {
+                        if (contextFixture) reply(r,resumed("existing",if (authority) "existing" else "old-runtime"))
+                        else reply(r,"""{"session_id":"old-runtime","stored_session_id":"existing","info":{"model":"plain","provider":"proxy-fixture","reasoning_effort":"low"}}""")
+                    }
                     else -> reply(r,"{}")
                 }
             }
@@ -126,10 +139,134 @@ class DraftModelPickerUiTest {
         val verify=pending("session.info"); assertNull(calls["prompt.submit"]); reply(verify,"""{"desktop_protocol":"hermes-gateway-v1","profile_name":"default","model":"example(ext)","provider":"custom:proxy-fixture","reasoning_effort":"high","reasoning_effort_wire":"high"}""")
         val prompt=pending("prompt.submit"); val params=prompt["params"].obj()!!; assertFalse(params.str("submission_id").isNullOrBlank()); assertEquals("first turn",params.str("text")); reply(prompt,"""{"admission_id":"turn","ref":{"profile_id":"/fixture","session_id":"new"},"status":"started","outcome":null}"""); await("admitted and draft retired") { graph.chat.visiblePick==null }; assertEquals(1,calls.getValue("prompt.submit").size)
     }
+    @Test fun existingRingLoadsBreakdownWithoutOpeningMenuOrWaitingForHistory() {
+        contextFixture=true; heldHistory=true; httpCatalog=catalog; mount()
+        val started=System.nanoTime()
+        graph.chat.open("existing","Existing"); drawer=false
+        val unknown=host.get().getString(R.string.composer_context_unknown)
+        await("existing chat mounted with unknown context and a blocked history request") {
+            !drawer && button(unknown)!=null && urls.any { it.endsWith("/messages") }
+        }
+        val request=pending("session.context_breakdown")
+        assertEquals("existing",request["params"].obj()?.str("session_id"))
+        val released=System.nanoTime()
+        reply(request,breakdown(8192,32768,25))
+        await("authoritative percentage in the actual composer before history is released") {
+            button(host.get().getString(R.string.composer_context,25))!=null
+        }
+        println("CONTEXT fixture: opening to visible ${(System.nanoTime()-started)/1_000_000} ms; breakdown release to visible ${(System.nanoTime()-released)/1_000_000} ms; history gate still closed")
+        assertEquals(1L,historyGate.count)
+        assertEquals(1,calls.getValue("session.context_breakdown").size)
+        assertNull(calls["session.compress"]); assertNull(calls["session.mutate"]); assertNull(calls["prompt.submit"])
+    }
+    private fun contextMenu() {
+        tap(host.get().getString(R.string.chatscreen_more))
+        tap(host.get().getString(R.string.chatscreen_context_compress))
+    }
+    private fun hasText(text: String) = tree().any { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == text } }
+    @Test fun sidecarMenuAndRingJoinTheBlockedAutomaticRead() {
+        authority=false; contextFixture=true; httpCatalog=catalog; mount()
+        graph.chat.open("existing","Existing"); drawer=false
+        val request=pending("session.context_breakdown")
+        assertEquals("old-runtime",request["params"].obj()?.str("session_id"))
+        contextMenu(); await("first sheet mounted") { button(host.get().getString(R.string.sheets_compress_now))!=null }
+        dismissContextSheet()
+        val unknown=host.get().getString(R.string.composer_context_unknown)
+        tap(unknown)
+        await("ring opens the same sheet") { button(host.get().getString(R.string.sheets_compress_now))!=null }
+        repeat(12){tick()}
+        assertEquals(1,calls.getValue("session.context_breakdown").size)
+        reply(request,breakdown(8192,32768,25))
+        await("same used/max and category in the sheet") { hasText(host.get().getString(R.string.sheets_tokens,8192L,32768L)) && hasText("System prompt") }
+        assertEquals(25,graph.chat.contextPercent)
+        assertNull(calls["session.usage"]); assertNull(calls["session.compress"])
+    }
+    @Test fun coldSidecarRetriesOnlyOnceWhenItsAgentBecomesReady() {
+        authority=false; contextFixture=true; httpCatalog=catalog; mount(); graph.chat.open("existing","Existing"); drawer=false
+        val first=pending("session.context_breakdown")
+        val ready="""{"stored_session_id":"existing","profile_name":"default","desktop_contract":8,"model":"plain","usage":$countersOnly}"""
+        event("session.info","old-runtime",ready) // while the first read is still outstanding
+        repeat(10){tick()}; assertEquals(1,calls.getValue("session.context_breakdown").size)
+        reply(first,"""{"categories":[],"estimated_total":0,"context_max":0,"context_used":0,"context_percent":0,"model":"plain"}""")
+        await("one event-driven retry after agentless result") { calls["session.context_breakdown"]?.size == 2 }
+        assertNull(graph.chat.contextPercent)
+        reply(pending("session.context_breakdown"),breakdown(24576,32768,75))
+        await("sidecar measurement") { graph.chat.contextPercent==75 }
+        event("session.info","old-runtime",ready); repeat(12){tick()}
+        assertEquals(2,calls.getValue("session.context_breakdown").size); assertNull(calls["session.usage"])
+    }
+    @Test fun missingCapacityStaysUnknownAndDoesNotPoll() {
+        contextFixture=true; httpCatalog=catalog; mount(); graph.chat.open("existing","Existing"); drawer=false
+        val request=pending("session.context_breakdown")
+        contextMenu()
+        await("sheet joined the blocked request") { button(host.get().getString(R.string.sheets_compress_now))!=null }
+        reply(request,breakdown(0,0,0))
+        val unknown=host.get().getString(R.string.composer_context_unknown)
+        await("unknown is shown instead of zero tokens or endless loading") { hasText(unknown) }
+        assertNull(graph.chat.contextPercent); assertNull(graph.chat.contextAmount)
+        assertFalse(hasText(host.get().getString(R.string.sheets_tokens,0L,0L)))
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(60)); repeat(6){tick()}
+        assertEquals(1,calls.getValue("session.context_breakdown").size)
+        assertNull(calls["session.usage"])
+    }
+    @Test fun newUsageWinsAndManualRefreshStillShowsTheMeter() {
+        contextFixture=true; httpCatalog=catalog; mount(); graph.chat.open("existing","Existing"); drawer=false
+        val request=pending("session.context_breakdown")
+        contextMenu(); await("manual sheet mounted") { button(host.get().getString(R.string.sheets_compress_now))!=null }
+        event("message.complete","existing","""{"status":"completed","usage":{"context_used":13312,"context_max":32768,"context_percent":41}}""")
+        await("newest usage in ring and sheet") { graph.chat.contextPercent==41 && hasText(host.get().getString(R.string.sheets_tokens,13312L,32768L)) }
+        reply(request,breakdown(8192,32768,25)); repeat(12){tick()}
+        assertEquals(41,graph.chat.contextPercent)
+        assertFalse(hasText(host.get().getString(R.string.sheets_tokens,8192L,32768L)))
+        dismissContextSheet()
+        contextMenu(); await("reopening the menu starts one fresh read") { calls["session.context_breakdown"]?.size == 2 }
+        reply(pending("session.context_breakdown"),breakdown(16384,32768,50))
+        await("manual read stays available") { graph.chat.contextPercent==50 && hasText(host.get().getString(R.string.sheets_tokens,16384L,32768L)) }
+    }
+    @Test fun lateBreakdownFromAnotherViewOrProfileCannotPublish() {
+        autoResumeContext=false; httpCatalog=catalog; mount()
+        fun attach(stored: String, profile: String?, count: Int): JsonObject {
+            graph.chat.open(stored,stored,profile); drawer=false
+            await("resume $count") { calls["session.resume"]?.size==count }
+            reply(pending("session.resume"),resumed(stored,stored,profile ?: "default"))
+            await("breakdown $count") { calls["session.context_breakdown"]?.size==count }
+            return pending("session.context_breakdown")
+        }
+        val first=attach("existing",null,1); val second=attach("other",null,2)
+        assertNull(graph.chat.contextPercent)
+        reply(first,breakdown(8192,32768,25)); repeat(8){tick()}; assertNull(graph.chat.contextPercent)
+        val helper=attach("other","helper",3)
+        assertEquals("helper",helper["params"].obj()?.str("profile"))
+        reply(second,breakdown(16384,32768,50)); repeat(8){tick()}; assertNull(graph.chat.contextPercent)
+        reply(helper,breakdown(24576,32768,75)); await("helper is authoritative") { graph.chat.contextPercent==75 }
+        val normal=attach("other",null,4)
+        assertNull(graph.chat.contextPercent)
+        reply(normal,breakdown(4096,32768,12)); await("separate default profile result") { graph.chat.contextPercent==12 }
+    }
+    @Test fun changedAccountCannotReceiveDelayedBreakdownOrReuseItsCache() {
+        contextFixture=true; httpCatalog=catalog; mount(); graph.chat.open("existing","Existing"); drawer=false
+        reply(pending("session.context_breakdown"),breakdown(8192,32768,25)); await("first account value") { graph.chat.contextPercent==25 }
+        graph.chat.close(); graph.chat.open("existing","Existing"); assertEquals(25,graph.chat.contextPercent); assertTrue(graph.chat.percentCached)
+        await("refreshing the older cached value") { calls["session.context_breakdown"]?.size==2 }
+        val delayed=pending("session.context_breakdown")
+        graph.store.username="other"
+        reply(delayed,breakdown(16384,32768,50)); await("old account chat closed") { !graph.chat.isOpen }; assertNull(graph.chat.contextPercent)
+        graph.client.stop(); graph.client.start(); await("new account bound") { graph.connectedEpoch>=2 }
+        graph.chat.open("existing","Existing"); assertNull(graph.chat.contextPercent)
+        await("third independent read") { calls["session.context_breakdown"]?.size==3 }
+        reply(pending("session.context_breakdown"),breakdown(24576,32768,75)); await("new account value") { graph.chat.contextPercent==75 }
+    }
+    private fun dismissContextSheet() {
+        val dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog()
+        val decor = requireNotNull(dialog.window).decorView
+        decor.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_BACK))
+        decor.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP,KeyEvent.KEYCODE_BACK))
+        await("context sheet dismissed via Back") { button(host.get().getString(R.string.sheets_compress_now))==null }
+    }
     @Test fun existingMetadataDoesNotWaitForSlowHistoryAndWarmDraftDoesNotInherit() {
         authority=false; heldHistory=true; mount(); val start=System.nanoTime(); graph.chat.open("existing","Existing"); drawer=false
-        await("resume and indicators while transcript withheld") { graph.chat.model=="plain" && calls["subagent.list"] != null && calls["session.usage"] != null }
-        println("EXISTING fixture: model/effort after ${(System.nanoTime()-start)/1_000_000} ms while history held"); assertEquals("low",graph.chat.reasoning); reply(pending("subagent.list"),"""{"subagents":[{"subagent_id":"a","status":"running"},{"subagent_id":"b"}]}"""); reply(pending("session.usage"),"""{"context_used":27,"context_max":100}""")
+        await("resume and indicators while transcript withheld") { graph.chat.model=="plain" && calls["subagent.list"] != null && calls["session.context_breakdown"] != null }
+        println("EXISTING fixture: model/effort after ${(System.nanoTime()-start)/1_000_000} ms while history held"); assertEquals("low",graph.chat.reasoning); reply(pending("subagent.list"),"""{"subagents":[{"subagent_id":"a","status":"running"},{"subagent_id":"b"}]}"""); reply(pending("session.context_breakdown"),breakdown(27,100,27))
         await("correct active count and actual percent") { graph.chat.contextPercent==27 && graph.chat.subagents.count { it.status=="running" }==1 }
         println("EXISTING fixture: context and children after ${(System.nanoTime()-start)/1_000_000} ms while history held"); reply(pending("model.options"),catalog); tap("Model"); await("same host catalog in existing chat") { button("example(ext)")!=null }; assertEquals("plain",graph.chat.model)
         // Reopening the exact physical chat restores known indicators synchronously, not as fresh observations.
@@ -177,10 +314,10 @@ class DraftModelPickerUiTest {
     private fun event(type:String,sid:String,payload:String) { socket!!.send("""{"method":"event","params":{"type":"$type","session_id":"$sid","payload":$payload}}""") }
     @Test fun lateReadsCannotOverwriteUsageChildrenOrTranscriptDelta() {
         authority=false; heldHistory=true; mount(); graph.chat.open("existing","Existing"); drawer=false
-        val usage=pending("session.usage"); val agents=pending("subagent.list"); await("HTTP working") { urls.any { it.endsWith("/messages") } }
+        val usage=pending("session.context_breakdown"); val agents=pending("subagent.list"); await("HTTP working") { urls.any { it.endsWith("/messages") } }
         event("session.usage","old-runtime","""{"usage":{"context_used":42,"context_max":100}}""");event("subagent.complete","old-runtime","""{"subagent_id":"a","status":"completed"}""");event("message.delta","old-runtime","""{"text":"still here"}""")
         await("live events before snapshot") { graph.chat.contextPercent==42 && graph.chat.messages.any { it.text=="still here" } }
-        reply(usage,"""{"context_percent":12}""");reply(agents,"""{"subagents":[{"subagent_id":"a","status":"running"},{"subagent_id":"b","status":"running"}]}""");historyGate.countDown();await("snapshot merged") { graph.chat.subagents.size==2 };repeat(12){tick()}
+        reply(usage,breakdown(12,100,12));reply(agents,"""{"subagents":[{"subagent_id":"a","status":"running"},{"subagent_id":"b","status":"running"}]}""");historyGate.countDown();await("snapshot merged") { graph.chat.subagents.size==2 };repeat(12){tick()}
         assertEquals(42,graph.chat.contextPercent);assertEquals("completed",graph.chat.subagents.single { it.id=="a" }.status);assertEquals(1,graph.chat.messages.count { it.text=="still here" })
         graph.chat.open("other","Other"); assertNull(graph.chat.contextPercent);assertNull(graph.chat.model);assertTrue(graph.chat.subagents.isEmpty());event("session.info","old-runtime","""{"model":"old"}""");repeat(5){tick()};assertNull(graph.chat.model)
     }

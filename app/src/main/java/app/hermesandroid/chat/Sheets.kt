@@ -248,21 +248,35 @@ private fun ToggleRow(title: String, detail: String, value: Boolean, onChange: (
     }
 }
 
+internal data class ContextSheetRead(val epoch: Int, val runtime: String?, val request: kotlinx.coroutines.Deferred<JsonObject?>?)
+
 @Composable
-fun ContextSheet(s: ChatState, onDismiss: () -> Unit) {
+internal fun ContextSheet(s: ChatState, initial: ContextSheetRead?, onDismiss: () -> Unit) {
     val c = C.colors
-    var data by remember { mutableStateOf<JsonObject?>(null) }
-    var focus by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) { data = s.contextBreakdown() }
+    val view = s.opened
+    val runtime = s.runtimeId
+    val epoch = s.graph.connectedEpoch
+    var data by remember(view, runtime, epoch) { mutableStateOf<JsonObject?>(null) }
+    var loaded by remember(view, runtime, epoch) { mutableStateOf(false) }
+    var focus by remember(view) { mutableStateOf("") }
+    LaunchedEffect(view, runtime, epoch) {
+        if (runtime != null) {
+            val original = initial?.takeIf { it.epoch == epoch && it.runtime == runtime }?.request
+            data = (original ?: s.requestContext())?.await()
+            loaded = true
+        }
+    }
     AfSheet(onDismiss) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(stringResource(R.string.sheets_context), style = CType.headline, color = c.text)
+            val amount = s.contextAmount
+            if (amount != null) {
+                Text(stringResource(R.string.sheets_tokens, amount.used, amount.maximum), style = CType.title3.semibold(), color = c.text)
+            } else {
+                Text(stringResource(if (loaded) R.string.composer_context_unknown else R.string.sheets_loading), style = CType.footnote, color = c.secondary)
+            }
             val d = data
-            if (d == null) Text(stringResource(R.string.sheets_loading), style = CType.footnote, color = c.secondary)
-            else {
-                val used = (d.num("context_used") ?: d.num("estimated_total") ?: 0.0).toLong()
-                val max = (d.num("context_max") ?: 0.0).toLong()
-                Text(stringResource(R.string.sheets_tokens, used, max), style = CType.title3.semibold(), color = c.text)
+            if (d != null) {
                 Column(Modifier.fillMaxWidth().settingsCard(RoundedCornerShape(20.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     (d["categories"] as? JsonArray).orEmpty().mapNotNull { it.obj() }.forEach { cat ->
                         Row {

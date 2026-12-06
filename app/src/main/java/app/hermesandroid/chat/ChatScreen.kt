@@ -155,6 +155,11 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     val list = remember(s.opened) { LazyListState() }
     val scope = rememberCoroutineScope()
     var sheet by remember(s.opened) { mutableStateOf<Sheet?>(null) }
+    var contextRead by remember(s.opened) { mutableStateOf<ContextSheetRead?>(null) }
+    val showContext = {
+        contextRead = ContextSheetRead(graph.connectedEpoch, s.runtimeId, s.requestContext())
+        sheet = Sheet.Context
+    }
     s.priceQuestion?.let { q -> androidx.compose.material3.AlertDialog(onDismissRequest={ q.answer.complete(false) },
         title={ Text(stringResource(R.string.sheets_confirm_model)) }, text={ Text(q.message) },
         confirmButton={ androidx.compose.material3.TextButton({ q.answer.complete(true) }) { Text(stringResource(R.string.sheets_change)) } },
@@ -225,7 +230,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
         Box(Modifier.fillMaxSize()) {
             app.hermesandroid.ui.theme.Backdrop(Modifier.fillMaxSize())
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
-                ChatTopBar(s, s.chatProfile ?: graph.profile, connected, graph.client.lastError.collectAsStateWithLifecycle().value, graph.tasks.unread.isNotEmpty(), onMenu, onAgents = { sheet = Sheet.Agents }, onContext = { sheet = Sheet.Context }, onGateway = { sheet = Sheet.Gateway })
+                ChatTopBar(s, s.chatProfile ?: graph.profile, connected, graph.client.lastError.collectAsStateWithLifecycle().value, graph.tasks.unread.isNotEmpty(), onMenu, onAgents = { sheet = Sheet.Agents }, onContext = showContext, onGateway = { sheet = Sheet.Gateway })
                 Divider(inset = 0.dp)
                 Box(Modifier.weight(1f)) {
                     LazyColumn(
@@ -301,13 +306,13 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                     s.requests.forEach { RequestCard(s, it) }
                     graph.phone.changes.open.forEach { PhoneChangeCard(graph, it) }
                     DictationRecoveries(s.dictationDelivery)
-                    Composer(s, s.chatProfile ?: graph.profile, onModel = { sheet = Sheet.Model }, onContext = { sheet = Sheet.Context }, onAgents = { sheet = Sheet.Agents }, voice = s.composerDictation.binding())
+                    Composer(s, s.chatProfile ?: graph.profile, onModel = { sheet = Sheet.Model }, onContext = showContext, onAgents = { sheet = Sheet.Agents }, voice = s.composerDictation.binding())
                 }
             }
         }
         when (sheet) {
             Sheet.Model -> ModelPickerSheet(s) { sheet = null }
-            Sheet.Context -> ContextSheet(s) { sheet = null }
+            Sheet.Context -> ContextSheet(s, contextRead) { sheet = null; contextRead = null }
             Sheet.Agents -> SubagentsSheet(s) { sheet = null }
             Sheet.Gateway -> app.hermesandroid.settings.GatewaySheet(graph) { sheet = null }
             null -> {}

@@ -23,7 +23,11 @@ import app.hermesandroid.net.obj
 import app.hermesandroid.net.str
 import java.io.File
 import java.net.URLEncoder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
@@ -146,6 +150,30 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private var listFlight: Job? = null
     private var touchedDuringList: MutableSet<String>? = null
     private var usageVersion = 0L
+    internal var contextAmount by mutableStateOf<ContextAmount?>(null)
+        private set
+    private data class ContextBinding(val view: Int, val epoch: Int, val owner: ModelOwner, val stored: String?, val runtime: String)
+    private var contextFlight: Pair<ContextBinding, Deferred<JsonObject?>>? = null
+    private var sidecarReady = false
+    private var sidecarRetried = false
+
+    private fun contextBinding(): ContextBinding? {
+        val sid = runtimeId ?: return null
+        if (!isOpen || attachedEpoch != graph.connectedEpoch || !currentSearchOwner()) return null
+        val owner = graph.modelCatalog.owner(pickerProfile) ?: return null
+        if (indicatorKey?.host?.let { it != owner } == true) return null
+        return ContextBinding(opened, attachedEpoch, owner, storedId, sid)
+    }
+
+    private fun clearContextRead() {
+        contextFlight?.second?.cancel()
+        contextFlight = null
+        contextAmount = null
+        sidecarReady = false
+        sidecarRetried = false
+        usageVersion++
+    }
+
     private fun seedIndicators(stored: String) {
         val k=graph.modelCatalog.owner(pickerProfile)?.let { IndicatorKey(it,stored) } ?: return
         val h=lastIndicators[k] ?: return
@@ -157,7 +185,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         lastIndicators[k]=LastIndicators(model,provider,reasoning,contextPercent,if(agentsKnown) subagents.count { it.status=="running" } else if (agentsSnapshot) subagents.count { it.status=="running" }.takeIf { it>0 } else cachedAgents,indicatorGeneration)
     }
     private fun acceptUsage(payload: JsonObject?) {
-        payload?.let(::contextPercentOf)?.let { contextPercent=it; percentCached=false; usageVersion++ }
+        payload ?: return
+        contextPercentOf(payload)?.let { acceptContext(it, contextAmountOf(payload)) }
+    }
+    private fun acceptContext(percent: Int, amount: ContextAmount?) {
+        contextPercent = percent
+        contextAmount = amount
+        percentCached = false
+        usageVersion++
     }
     internal class PriceQuestion(val message: String, val answer: kotlinx.coroutines.CompletableDeferred<Boolean>)
     internal var priceQuestion by mutableStateOf<PriceQuestion?>(null)
@@ -584,7 +619,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         saveComposer()
         remember()
         storedId?.let { id -> writeCache(id); if (boundOwner == activeOwner()) graph.chats.markSeen(id) }
-        keepIndicators(); indicatorKey=null; indicatorGeneration=null; infoFresh=false; percentCached=false; cachedAgents=null; agentsKnown=false; listFlight=null; touchedDuringList=null; agentsSnapshot=false; usageVersion++
+        keepIndicators(); indicatorKey=null; indicatorGeneration=null; infoFresh=false; percentCached=false; cachedAgents=null; agentsKnown=false; listFlight=null; touchedDuringList=null; agentsSnapshot=false
+        clearContextRead()
         priceQuestion?.answer?.complete(false); priceQuestion=null; attachedPickTarget=null; attachedEpoch=-1
         sendingRoute=false; admission=null
         boundOwner = null
@@ -639,6 +675,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             keepIndicators(); cachedAgents=if(agentsKnown) subagents.count { it.status=="running" } else if (agentsSnapshot) subagents.count { it.status=="running" }.takeIf { it>0 } else cachedAgents
             agentsKnown=false; subagents.clear(); percentCached=contextPercent!=null; listFlight?.cancel(); listFlight=null
             runtimeId=null; attachedPickTarget=null; infoFresh=false; indicatorKey=null
+            clearContextRead()
         }
         val generation = opened
         resumeEpoch = epoch
@@ -655,15 +692,23 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             ).obj() ?: return
             if (storedId != stored || epoch!=graph.connectedEpoch || !currentSearchOwner()) return
             val resumedRuntime = r.str("session_id")?.takeIf(String::isNotBlank) ?: error("Missing runtime session id")
-            require(r.str("stored_session_id")?.let { it==stored } != false && r["info"].obj()?.str("profile_name")?.let { it==pickerProfile } != false)
+            val info = r["info"].obj()
+            // The sidecar can follow a rotated SID. Preserve its existing attach behavior, but never
+            // seed this chat's cache or auto-read against a different physical row.
+            val identities = listOfNotNull(r.str("stored_session_id"), r.str("session_key"), r.str("resumed"), info?.str("stored_session_id"))
+                .filter(String::isNotBlank)
+            require(r.str("stored_session_id")?.let { it==stored } != false && info?.str("profile_name")?.let { it==pickerProfile } != false)
             attachedPickTarget = if (r.str("stored_session_id")==stored) targetFor(r,resumedRuntime,stored,pickerProfile) else null
             val nextGeneration=r["execution_generation"]?.let { (it as? JsonPrimitive)?.contentOrNull?.toLongOrNull() }
             if(indicatorGeneration!=null && nextGeneration!=indicatorGeneration) { model=null;provider=null;reasoning=null;contextPercent=null;percentCached=false;cachedAgents=null }
             indicatorGeneration=nextGeneration; runtimeId = resumedRuntime; attachedEpoch=epoch
-            indicatorKey=if(r.str("stored_session_id")==stored) graph.modelCatalog.owner(pickerProfile)?.let { IndicatorKey(it,stored) } else null
+            indicatorKey=if(identities.isNotEmpty() && identities.all { it == stored }) graph.modelCatalog.owner(pickerProfile)?.let { IndicatorKey(it,stored) } else null
             attestDelegation(r)
             running = r.bool("running") ?: false
-            applyInfo(r["info"].obj())
+            applyInfo(info)
+            if (indicatorKey != null && (contextPercent == null || percentCached)) {
+                contextBinding()?.let { readContext(it) }
+            }
             graph.adoptOpenRequests(r["open_requests"] as? JsonArray)
             afterAttach()
         } catch (e: RpcException) {
@@ -695,11 +740,6 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 if(provider==null) provider=info.str("provider")
                 if(reasoning==beforeReason && reasoning==null) reasoning=info.str("reasoning_effort_wire")?.takeIf(String::isNotBlank) ?: info.str("reasoning_effort")?.takeIf(String::isNotBlank)
             }
-        }
-        val version=usageVersion
-        if ((contextPercent==null || percentCached) && storedId!=null) viewScope.launch {
-            val usage=runCatching { rpc("session.usage",buildJsonObject { put("session_id",sid) }).obj() }.getOrNull()
-            if(runtimeId==sid && usageVersion==version && attachedEpoch==graph.connectedEpoch) acceptUsage(usage)
         }
         refreshSubagents()
         viewScope.launch { loadSlashCatalog() }; viewScope.launch { loadBusyMode() }
@@ -1158,9 +1198,59 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
     }
 
-    suspend fun contextBreakdown(): JsonObject? {
-        val sid = runtimeId ?: return null
-        return runCatching { rpc("session.context_breakdown", buildJsonObject { put("session_id", sid) }).obj() }.getOrNull()
+    internal fun requestContext(): Deferred<JsonObject?>? = contextBinding()?.let { readContext(it) }
+
+    /** The ring and sheet join the same view-owned read. Closing a sheet cannot cancel the ring's read. */
+    private fun readContext(binding: ContextBinding): Deferred<JsonObject?> {
+        contextFlight?.takeIf { it.first == binding && !it.second.isCompleted }?.let { return it.second }
+        contextFlight?.second?.cancel()
+        val observedUsage = usageVersion
+        val request = viewScope.async(start = CoroutineStart.LAZY) {
+            val params = buildJsonObject { put("session_id", binding.runtime) }
+            val readyAtStart = sidecarReady
+            var data = readContextRpc("session.context_breakdown", params)
+            if (contextBinding() != binding || usageVersion != observedUsage) return@async null
+            if (!readyAtStart && canRetrySidecarContext(binding) && data?.let(::contextAmountOf) == null) {
+                sidecarRetried = true
+                data = readContextRpc("session.context_breakdown", params)
+                if (contextBinding() != binding || usageVersion != observedUsage) return@async null
+            }
+            val amount = data?.let(::contextAmountOf)
+            if (amount != null) {
+                acceptContext(amount.percent, amount)
+            } else if (data == null && !client.sessionAuthority && binding.stored != null && (contextPercent == null || percentCached)) {
+                // Older sidecars can lack breakdown. Keep their old flat usage read as a fallback only.
+                val usage = readContextRpc("session.usage", params)
+                if (contextBinding() == binding && usageVersion == observedUsage) acceptUsage(usage)
+            }
+            data
+        }
+        contextFlight = binding to request
+        request.start()
+        return request
+    }
+
+    private fun canRetrySidecarContext(binding: ContextBinding) = !client.sessionAuthority && sidecarReady && !sidecarRetried &&
+        indicatorKey?.physical == binding.stored && binding.stored != null && (contextPercent == null || percentCached)
+
+    private fun sidecarContextReady(binding: ContextBinding, info: JsonObject) {
+        if (client.sessionAuthority || binding.stored == null || info.str("stored_session_id") != binding.stored) return
+        if (sidecarReady) return
+        sidecarReady = true
+        // The cold sidecar's first breakdown may be an agentless 0/0 placeholder. Its built-agent
+        // session.info is a single retry trigger, not a timer or an RPC loop.
+        if (canRetrySidecarContext(binding) && contextFlight?.second?.isCompleted == true) {
+            sidecarRetried = true
+            readContext(binding)
+        }
+    }
+
+    private suspend fun readContextRpc(method: String, params: JsonObject): JsonObject? = try {
+        rpc(method, params).obj()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
 
     fun compress(focus: String = "") {
@@ -1377,6 +1467,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 }
             }
             "message.complete" -> {
+                if (contextBinding() != null) acceptUsage(p["usage"].obj())
                 running = false
                 storedId?.let { sid -> viewScope.launch { app.hermesandroid.push.Progress.endFor(context, graph.push, sid) } }
                 when (p.str("status")) {
@@ -1397,10 +1488,13 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             "status.update" -> statusText = p.str("text")?.takeIf { p.str("kind") != "compacted" }
             "session.info" -> {
                 p.bool("running")?.let { running = it }
-                applyInfo(p)
+                if (p.str("profile_name")?.let { it == pickerProfile } != false) contextBinding()?.let { binding ->
+                    applyInfo(p)
+                    sidecarContextReady(binding, p)
+                }
             }
             "model.update" -> { p.str("model")?.let { model = it }; p.str("provider")?.let { provider = it } }
-            "session.usage" -> acceptUsage(p["usage"].obj() ?: p)
+            "session.usage" -> if (contextBinding() != null) acceptUsage(p["usage"].obj() ?: p)
             "message.reaction" -> {
                 val row = p.num("row_id")?.toLong()
                 val emoji = (p["reactions"] as? JsonArray)?.firstNotNullOfOrNull { it.obj()?.takeIf { r -> r.str("author") == USER_AUTHOR }?.str("emoji") }
@@ -1507,10 +1601,17 @@ fun textOf(e: JsonElement?): String = when (e) {
     else -> ""
 }
 
-/** Context use, 0–100: Hermes' context_percent is already a percent (an int: 1 is 1 %), else used / max. */
-internal fun contextPercentOf(o: JsonObject): Int? {
-    o.num("context_percent")?.takeIf { it > 0 }?.let { return it.toInt().coerceIn(0, 100) }
-    val max = o.num("context_max")?.takeIf { it > 0 } ?: return null
-    val used=o.num("context_used")?.takeIf { it>=0 } ?: return null
-    return (used / max * 100).toInt().coerceIn(0,100)
+internal data class ContextAmount(val used: Long, val maximum: Long) {
+    // Match Hermes' round-to-nearest (ties to even), not the category estimate or lifetime tokens.
+    val percent: Int get() = kotlin.math.round(used.toDouble() / maximum * 100).toInt().coerceIn(0, 100)
 }
+
+internal fun contextAmountOf(o: JsonObject): ContextAmount? {
+    val maximum = (o["context_max"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()?.takeIf { it > 0 } ?: return null
+    val used = (o["context_used"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()?.takeIf { it >= 0 } ?: return null
+    return ContextAmount(used, maximum)
+}
+
+/** Some older usage events have a percent only. Zero without a known window is unknown. */
+internal fun contextPercentOf(o: JsonObject): Int? = contextAmountOf(o)?.percent
+    ?: o.num("context_percent")?.takeIf { it > 0 && it <= 100 }?.toInt()
