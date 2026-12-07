@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -92,7 +93,7 @@ enum class BusyAction(@StringRes val label: Int) { Queue(R.string.chatstate_busy
 
 data class SlashCommand(val name: String, val description: String, val category: String?, val argsHint: String? = null)
 
-data class Subagent(val id: String, val goal: String, val status: String, val text: String)
+data class Subagent(val id: String, val goal: String, val status: String, val text: String, val acceptsSteer: Boolean = true)
 
 /**
  * The open conversation. Every chat has a stored id (REST, list) and a runtime id
@@ -255,6 +256,25 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private var window = HistoryWindow()
     private var olderJob: Job? = null
     private var cachedKeys = emptySet<Long>()
+    private val pageLock = kotlinx.coroutines.sync.Mutex()
+    private var tailFlight: Job? = null
+    private var tailDirty = false
+
+    private fun refreshTail() {
+        val stored = storedId ?: return
+        val generation = opened
+        val epoch = graph.connectedEpoch
+        tailDirty = true
+        if (tailFlight?.isActive == true) return
+        tailFlight = viewScope.launch {
+            do {
+                tailDirty = false
+                try { readHistoryPage(stored, generation, false, graph.store.historyOpen.toLong()) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { return@launch } // keep the last proven page; never replay a send
+            } while (tailDirty && epoch == graph.connectedEpoch && sameHistory(stored, generation))
+        }
+    }
     // Results precede their calls in backwards pagination. Keep unmatched results only until the call arrives.
     private val pendingHistoryResults = HashMap<String, String>()
 
@@ -275,6 +295,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     var showModelPicker by mutableStateOf(false)
 
     val subagents = mutableStateListOf<Subagent>()
+    internal val pendingChild = mutableStateListOf<String>()
+    internal val childReceipts = androidx.compose.runtime.mutableStateMapOf<String,String>()
+    internal val plan = SessionPlan()
+    private fun resetLivePanels() { pendingChild.clear(); childReceipts.clear(); plan.reset() }
     internal val delegateObservation = app.hermesandroid.sessions.DelegateObservation()
     private fun attestDelegation(reply: JsonObject) {
         delegateObservation.attach(graph.delegateHost()?.let { host ->
@@ -282,7 +306,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         })
     }
 
-    private var current = -1 // index of the assistant message receiving deltas
+    private var current by mutableStateOf(-1) // index of the assistant message receiving deltas
+    internal val streamingProse get() = messages.getOrNull(current)?.text?.isNotEmpty() == true
+    private val replyCursor = ReplyCursor()
     private var turnHadText = false
     private var nextKey = 0L
     private var viewJob = SupervisorJob(graph.scope.coroutineContext[Job])
@@ -345,17 +371,18 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val current = currentDictation(from)
         memory.save(to.owner, to.slot, current); memory.save(from.owner, from.slot, LocalComposer())
         if (memory.localSlot(from.owner) == from.slot) memory.selectLocal(from.owner, ComposerSlot.Local)
-        if (showing(from)) { composerSlot = to.slot; runtimeId = runtime; remember() }
+        if (showing(from)) { composerSlot = to.slot; runtimeId = runtime; attachedEpoch = graph.connectedEpoch; remember() }
         return true
     }
     internal fun validDictationRuntime(a: DictationAddress, runtime: String) = if (showing(a))
         runtimeId == null || runtimeId == runtime else runtimeId != runtime
     internal fun attachDictationRuntime(a: DictationAddress, runtime: String) {
-        if (showing(a)) { check(runtimeId == null || runtimeId == runtime); runtimeId = runtime }
+        if (showing(a)) { check(runtimeId == null || runtimeId == runtime); runtimeId = runtime; attachedEpoch = graph.connectedEpoch }
     }
     internal fun acceptedDictation(a: DictationAddress, runtime: String, text: String, usedCouncil: Boolean, steer: Boolean) {
         if (!showing(a) || runtimeId != runtime) return
         if (usedCouncil) council = false
+        current = -1
         asked = true
         messages += msg(Role.User, text).copy(time = System.currentTimeMillis(), toolName = if (steer) STEER_MARK else "")
     }
@@ -627,6 +654,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         historyOwner = null
         draftCwd = null; draftPick = null
         opened++
+        resetLivePanels(); replyCursor.reset()
         viewJob.cancel()
         viewJob = SupervisorJob(graph.scope.coroutineContext[Job])
         creating = false
@@ -672,6 +700,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (resumeEpoch==graph.connectedEpoch || storedId != stored || runtimeId!=null && attachedEpoch==graph.connectedEpoch) return
         val epoch=graph.connectedEpoch
         if(runtimeId!=null) {
+            resetLivePanels(); tailFlight?.cancel(); tailFlight = null; refreshTail()
             keepIndicators(); cachedAgents=if(agentsKnown) subagents.count { it.status=="running" } else if (agentsSnapshot) subagents.count { it.status=="running" }.takeIf { it>0 } else cachedAgents
             agentsKnown=false; subagents.clear(); percentCached=contextPercent!=null; listFlight?.cancel(); listFlight=null
             runtimeId=null; attachedPickTarget=null; infoFresh=false; indicatorKey=null
@@ -785,7 +814,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     suspend fun goToHistoryStart(scrollToStart: suspend () -> Unit) = scrollToStart()
 
-    private suspend fun readHistoryPage(stored: String, generation: Int, older: Boolean, desired: Long, onPrepend: () -> Unit = {}): Int {
+    private suspend fun readHistoryPage(stored: String, generation: Int, older: Boolean, desired: Long, onPrepend: () -> Unit = {}): Int = pageLock.withLock {
+        val epoch = graph.connectedEpoch
         currentCoroutineContext().ensureActive()
         if (!sameHistory(stored, generation)) throw kotlinx.coroutines.CancellationException("Chat changed")
         val q = window.request(older, desired)
@@ -795,44 +825,61 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val response = requireNotNull(client.rest("GET", path, dashboard = graph.activeDashboard).obj())
         currentCoroutineContext().ensureActive()
         if (!sameHistory(stored, generation)) throw kotlinx.coroutines.CancellationException("Chat changed")
+        if (epoch != graph.connectedEpoch) throw CancellationException("Connection changed")
         val accepted = window.validate(q, response, profile)
         val page = parseHistory(accepted.rows)
-        window.commit(accepted)
-        remainingOlder = accepted.remaining
+        val rebased = !older && window.extendTail(accepted)
+        if (!rebased) window.commit(accepted)
+        if (!rebased) remainingOlder = accepted.remaining
         hasOlder = remainingOlder != 0L
         if (!hasOlder) pendingHistoryResults.clear()
         if (older) {
-            messages.addAll(0, page)
-            if (current >= 0) current += page.size
+            val known = messages.mapNotNullTo(HashSet()) { it.rowId?.let { id -> it.role to id } }
+            val calls = messages.mapNotNullTo(HashSet()) { it.toolId.takeIf(String::isNotBlank) }
+            val prepend = page.filterNot { it.role to it.rowId in known || it.toolId.isNotBlank() && it.toolId in calls }
+            messages.addAll(0, prepend)
+            if (current >= 0) current += prepend.size
             onPrepend()
         } else {
             val streamingKey = messages.getOrNull(current)?.key
-            val live = if (offline) messages.filter { it.key !in cachedKeys } else messages.toList()
-            // Only the disk portion can be replaced. A late page must not reuse a key already
-            // owned by a live tool/event row, or silently remove typed/streamed text.
-            val kept = keepKeys(messages.filter { it.key in cachedKeys }, page).filterNot { fromDisk ->
-                (fromDisk.rowId!=null || fromDisk.toolId.isNotBlank()) && live.any { it.role==fromDisk.role &&
-                    (fromDisk.rowId!=null && it.rowId==fromDisk.rowId || fromDisk.toolId.isNotBlank() && it.toolId==fromDisk.toolId) }
-            }
-            messages.clear(); messages.addAll(kept); messages.addAll(live)
+            val merged = reconcileTail(messages.toList(), page, cachedKeys)
+            messages.clear(); messages.addAll(merged)
             offline = false; cachedKeys = emptySet()
-            current = if (streamingKey == null) -1 else messages.indexOfLast { it.key == streamingKey }
+            current = messages.lastIndex.takeIf { messages.lastOrNull()?.key == streamingKey } ?: -1
         }
+        plan.hydrate(messages)
         return accepted.rows.size
+    }
+
+    private fun projectedText(row: JsonObject): String {
+        val text = textOf(row["display_content"]?.takeUnless { it == JsonNull } ?: row["content"] ?: row["text"])
+        if (row.str("display_kind") == STEER_MARK && text.startsWith("[OUT-OF-BAND USER MESSAGE") &&
+            text.trimEnd().endsWith("[/OUT-OF-BAND USER MESSAGE]")) {
+            return text.substringAfter(']').substringBeforeLast("[/OUT-OF-BAND USER MESSAGE]").trim()
+        }
+        if (row.str("role") != "assistant") return text
+        val commentary = (row["display_commentary"] as? JsonArray).orEmpty().mapNotNull {
+            (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content?.trim()?.takeIf(String::isNotBlank)
+        }.joinToString("\n\n")
+        return when { commentary.isEmpty() || commentary == text.trim() -> text; text.isBlank() -> commentary; else -> "$commentary\n\n$text" }
     }
 
     private fun parseHistory(rows: List<JsonObject>): List<ChatMsg> {
         val out = mutableListOf<ChatMsg>()
         for (m in rows) {
             if (m.str("display_kind") == "hidden") continue
-            val text = textOf(m["content"] ?: m["text"])
+            val text = projectedText(m)
+            val kind = m.str("display_kind")
             val time = ((m.num("timestamp") ?: m.num("created_at") ?: 0.0) * 1000).toLong()
             val rowId = m.str("id")?.toLongOrNull()
             val reaction = (m["reactions"] as? JsonArray)?.firstNotNullOfOrNull { it.obj()?.takeIf { r -> r.str("author") == USER_AUTHOR }?.str("emoji") }
             when (m.str("role")) {
-                "user" -> if (!text.startsWith("[Result:")) out += msg(Role.User, userWords(text)).copy(time = time, rowId = rowId, reaction = reaction)
+                "user" -> if (kind in setOf("auto_continue", "async_delegation_complete", "internal_notification") ||
+                    kind != null && kind != STEER_MARK && m["display_content"] != null) {
+                    out += msg(Role.System, text).copy(time = time, rowId = rowId, toolName = kind.orEmpty())
+                } else if (!text.startsWith("[Result:")) out += msg(Role.User, userWords(text)).copy(time = time, rowId = rowId, reaction = reaction, toolName = m.str("display_kind").takeIf { it == STEER_MARK }.orEmpty())
                 "assistant" -> {
-                    val reasoningText = m.str("reasoning").orEmpty()
+                    val reasoningText = m.str("display_reasoning") ?: m.str("reasoning") ?: m.str("reasoning_text").orEmpty()
                     if (text.isNotBlank() || reasoningText.isNotBlank()) out += msg(Role.Assistant, text).copy(reasoning = reasoningText, time = time, rowId = rowId, reaction = reaction)
                     (m["tool_calls"] as? JsonArray).orEmpty().mapNotNull { it.obj() }.forEach { call ->
                         val fn = call["function"].obj()
@@ -846,7 +893,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     if (i >= 0) out[i] = out[i].copy(result = text)
                     else m.str("tool_call_id")?.takeIf(String::isNotBlank)?.let { pendingHistoryResults[it] = text }
                 }
-                "system" -> if (text.isNotBlank()) out += msg(Role.System, text).copy(time = time)
+                "system" -> if (text.isNotBlank()) out += msg(Role.System, text).copy(time = time, rowId = rowId)
             }
         }
         return out
@@ -1008,9 +1055,19 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             when (action) {
                 BusyAction.Queue -> return submit(text, queued = true)
                 BusyAction.Steer -> {
-                    val r = rpc("session.steer", buildJsonObject { put("session_id", sid); put("text", text) }).obj()
-                    if (r?.str("status") == "rejected") { addSystem(tr(R.string.chatstate_steer_rejected, agentName), error = true); return false }
-                    else messages += msg(Role.User, text).copy(time = System.currentTimeMillis(), toolName = STEER_MARK)
+                    // Reserve its position before sending. A REST echo can arrive before the RPC reply.
+                    val local = msg(Role.User, text).copy(time = System.currentTimeMillis(), toolName = STEER_MARK)
+                    messages += local; current = -1
+                    try {
+                        val r = rpc("session.steer", buildJsonObject { put("session_id", sid); put("text", text) }).obj()
+                        if (r?.str("status") == "rejected") {
+                            addSystem(tr(R.string.chatstate_steer_rejected, agentName), error = true)
+                            messages.remove(local); return false
+                        }
+                    } catch (e: Exception) {
+                        if (isOpen && runtimeId == sid) messages.remove(local) // never remove a confirmed echo
+                        throw e
+                    }
                 }
                 BusyAction.Interrupt -> {
                     rpc("session.redirect", buildJsonObject { put("session_id", sid); put("text", text) })
@@ -1268,32 +1325,25 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
     }
 
-    /** config.set model; returns a confirmation message when Hermes wants one before switching. */
     private fun liveId() = runtimeId ?: throw IllegalStateException(tr(R.string.chatstate_chat_connecting))
 
-    suspend fun setModel(model: String, provider: String, confirmed: Boolean = false): String? {
+    suspend fun setModel(model: String, provider: String) {
         if (localPicker) {
             check(isOpen && !workerChat && sending == null && pendingSend == null)
             val who = requireNotNull(graph.modelCatalog.owner(pickerProfile)); val row = requireNotNull(inventory?.row(provider))
             require(row.models.any { it.id == model }); val e = visiblePick?.effort
             require(e == null || e in row.models.single { it.id == model }.efforts) { "Reset thinking effort before changing model" }
-            draftPick=DraftPick(who,model,row.slug,e); saveComposer(); return null
+            draftPick=DraftPick(who,model,row.slug,e); saveComposer(); return
         }
-        if (client.sessionAuthority) { applyLivePick(model,provider,null,true); return null }
-        require(listOf(model,provider).all { it.isNotBlank() && !it.startsWith('-') && it.none(Char::isWhitespace) })
-        val sid = liveId()
-        val r = rpc("config.set", buildJsonObject {
-            put("key", "model"); put("session_id", sid); put("value", "$model --provider $provider --session")
-            if (confirmed) put("confirm_expensive_model", true)
-        }).obj()
-        if (r?.bool("confirm_required") == true) return r.str("confirm_message") ?: r.str("warning") ?: tr(R.string.chatstate_confirm_model)
-        check(r?.str("value")==model && r.bool("deferred")!=true && r.str("scope") in setOf(null,"session")) { "Model switch was not verified" }; this.model=model
-        this.provider = provider
-        return null
+        applyLivePick(model,provider,null,true)
     }
 
     private suspend fun applyLivePick(m: String,p: String,e: String?,modelChosen: Boolean) {
-        val target=requireNotNull(attachedPickTarget); val pick=DraftPick(requireNotNull(graph.modelCatalog.owner(pickerProfile)),m,p,e,modelChosen)
+        val target = attachedPickTarget ?: run {
+            // Legacy set is scoped to the attested runtime, not a stored-row mutation.
+            check(!client.sessionAuthority && attachedEpoch == graph.connectedEpoch)
+            PickTarget(liveId(), storedId.orEmpty(), false, null, attachedEpoch)
+        }; val pick=DraftPick(requireNotNull(graph.modelCatalog.owner(pickerProfile)),m,p,e,modelChosen)
         val view=opened; check(!sendingRoute && sending==null && pendingSend==null && !running); sendingRoute=true
         try { applyPick(pick,target,{ opened==view && runtimeId==target.runtime }) { check(opened==view && runtimeId==target.runtime && !running && !workerChat) } }
         finally { if(opened==view) sendingRoute=false }
@@ -1378,7 +1428,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 val merged=linkedMapOf<String,Subagent>()
                 for (raw in rows) {
                     val row=requireNotNull(raw.obj()); val id=requireNotNull(row.str("subagent_id")?.takeIf(String::isNotBlank))
-                    merged[id]=Subagent(id,row.str("goal") ?: known[id]?.goal.orEmpty(),row.str("status") ?: "unknown",known[id]?.text.orEmpty())
+                    merged[id]=Subagent(id,row.str("goal") ?: known[id]?.goal.orEmpty(),row.str("status") ?: "unknown",known[id]?.text.orEmpty(),row.bool("accepting_steer") != false)
                 }
                 merged.putAll(latest); subagents.clear(); subagents.addAll(merged.values); agentsSnapshot=true; agentsKnown=merged.values.none { it.status=="unknown" }; cachedAgents=null
             } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_:Exception) { /* unknown, not zero */ }
@@ -1386,19 +1436,48 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
     }
 
+    private fun childRuntime(id: String): String? = runtimeId?.takeIf {
+        id.isNotBlank() && attachedEpoch == graph.connectedEpoch && isOpen && currentSearchOwner() &&
+            boundOwner == activeOwner() && client.connected.value && subagents.any { a -> a.id == id }
+    }
+
     suspend fun tailSubagent(id: String): String {
-        val sid = runtimeId ?: return ""
-        return runCatching { rpc("subagent.tail", buildJsonObject { put("session_id", sid); put("subagent_id", id) }).obj()?.str("text").orEmpty() }.getOrDefault("")
+        val sid = childRuntime(id) ?: return ""
+        return try {
+            val r = rpc("subagent.tail", buildJsonObject { put("session_id",sid); put("subagent_id",id) }).obj()
+            if (r == null || r.str("subagent_id")?.let { it != id } == true || r.bool("available") == false ||
+                childRuntime(id) != sid) "" else (r.str("text") ?: r.str("tail")).orEmpty()
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { "" }
     }
 
-    fun steerSubagent(id: String, text: String) {
-        val sid = runtimeId ?: return
-        viewScope.launch { runCatching { rpc("subagent.steer", buildJsonObject { put("session_id", sid); put("subagent_id", id); put("text", text) }) } }
+    fun steerSubagent(id: String, text: String, acknowledged: () -> Unit = {}) {
+        if (text.isNotBlank()) controlChild(id, text, acknowledged)
     }
 
-    fun interruptSubagent(id: String) {
-        val sid = runtimeId ?: return
-        viewScope.launch { runCatching { rpc("subagent.interrupt", buildJsonObject { put("session_id", sid); put("subagent_id", id) }) }; refreshSubagents() }
+    fun interruptSubagent(id: String) = controlChild(id, null) {}
+
+    private fun controlChild(id: String, text: String?, acknowledged: () -> Unit) {
+        val sid = childRuntime(id) ?: return
+        val child = subagents.singleOrNull { it.id == id && it.status == "running" } ?: return
+        if (id in pendingChild || text != null && !child.acceptsSteer) return
+        val binding = contextBinding() ?: return
+        pendingChild += id
+        viewScope.launch {
+            try {
+                val r = rpc(if (text == null) "subagent.interrupt" else "subagent.steer", buildJsonObject {
+                    put("session_id",sid); put("subagent_id",id); if (text != null) put("text",text)
+                }).obj()
+                if (contextBinding() != binding || childRuntime(id) != sid) return@launch
+                val ok = r?.str("subagent_id") == id && if (text == null) r.bool("found") == true
+                    else r.str("status") == "queued" && r.str("text") == text
+                childReceipts[id] = if (ok) { if (text == null) "interrupt: acknowledged" else "steer: queued" }
+                    else if (r?.str("subagent_id") == id && (r.str("status")=="rejected" || r.bool("found")==false)) "request: rejected"
+                    else "request: unconfirmed"
+                if (ok) { acknowledged(); if (text == null) refreshSubagents() }
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { if (contextBinding()==binding) childReceipts[id]="request: unconfirmed" }
+            finally { if (contextBinding()==binding) pendingChild.remove(id) }
+        }
     }
 
     suspend fun delegationPaused(): Boolean? = runCatching { client.call("delegation.status", scoped = false).obj()?.bool("paused") }.getOrNull()
@@ -1443,20 +1522,42 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         // AppGraph updates these in-memory values when it switches bindings; don't read prefs/hash per token.
         if (!isOpen || owner.dashboard != graph.activeDashboard || owner.profile != graph.profile) return
         if (storedId != null && e.type == "session.title" && p.str("session_id") == storedId) p.str("title")?.takeIf { it != BOT_CHAT_TITLE }?.let { title = app.hermesandroid.sessions.ChatsState.readablePreview(it) }
+        if (attachedEpoch != graph.connectedEpoch || runtimeId == null) return
+        if (e.type == "sessions.changed" && e.sessionId.isEmpty()) { refreshTail(); return }
         if (e.sessionId.isEmpty() || e.sessionId != runtimeId) return
         when (e.type) {
-            "message.start" -> if (!running) startTurn() else { turnHadText = false; current = -1 }
-            "message.delta" -> p.str("text")?.takeIf { it.isNotEmpty() }?.let { appendAssistant(text = it) }
+            "message.start" -> {
+                if (!replyCursor.start(p.str("turn_id"))) return
+                if (!running) startTurn() else { turnHadText = false; current = -1 }
+                p.str("display_text")?.takeIf { it.isNotBlank() && p.str("display_kind") !in setOf(null,"hidden") }?.let {
+                    addSystem(it, label = p.str("display_kind"))
+                }
+                refreshTail() // ordinary remote admissions have no user text in the event
+            }
+            "message.delta", "message.token" -> {
+                val wasGap = replyCursor.gap
+                replyCursor.delta(p)?.let { appendAssistant(text = it) }
+                if (!wasGap && replyCursor.gap) refreshTail()
+            }
             "reasoning.delta", "message.reasoning", "message.reasoning.delta" ->
                 (p.str("reasoning") ?: p.str("reasoning_content") ?: p.str("text") ?: p.str("content"))?.let { appendAssistant(reasoning = it) }
-            "message.interim" -> if (p.bool("already_streamed") != true) {
-                p.str("text")?.takeIf { it.isNotBlank() }?.let { appendAssistant(text = it) }
+            "reasoning.available" -> acceptReasoning(p.str("text"))
+            "message.interim" -> {
+                if (!replyCursor.seal(p)) return
+                if (p.bool("already_streamed") != true) p.str("text")?.takeIf { it.isNotBlank() }?.let { appendAssistant(text = it) }
                 current = -1
             }
             "tool.start", "tool_call" -> {
                 val args = p.str("args_text") ?: p.str("context") ?: p["args"]?.toString().orEmpty()
-                messages += msg(Role.Tool, "").copy(toolName = p.str("name").orEmpty(), toolId = p.str("tool_id").orEmpty(), args = args, done = false)
+                val id = p.str("tool_id").orEmpty()
+                if (id.isEmpty() || messages.none { it.role == Role.Tool && it.toolId == id })
+                    messages += msg(Role.Tool, "").copy(toolName = p.str("name").orEmpty(), toolId = id, args = args, done = false)
                 current = -1
+            }
+            "tool.progress" -> {
+                val id = p.str("tool_id")?.takeIf(String::isNotBlank) ?: return
+                val i = messages.indexOfLast { it.role == Role.Tool && it.toolId == id && !it.done }
+                if (i >= 0) p.str("preview")?.let { messages[i] = messages[i].copy(result = it) }
             }
             "tool.complete", "tool_result" -> {
                 val i = messages.indexOfLast { it.role == Role.Tool && it.toolId == p.str("tool_id") }
@@ -1468,6 +1569,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             }
             "message.complete" -> {
                 if (contextBinding() != null) acceptUsage(p["usage"].obj())
+                acceptReasoning(p.str("reasoning"))
                 running = false
                 storedId?.let { sid -> viewScope.launch { app.hermesandroid.push.Progress.endFor(context, graph.push, sid) } }
                 when (p.str("status")) {
@@ -1476,12 +1578,18 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     else -> {
                         val text = p.str("text") ?: p.str("content") ?: p.str("rendered")
                         val previewed = p.bool("response_previewed") == true || p.bool("response_reused") == true
-                        if (!turnHadText && !previewed && !text.isNullOrBlank()) appendAssistant(text = text)
+                        if (replyCursor.gap && !previewed && !text.isNullOrBlank() && current >= 0) {
+                            messages[current] = messages[current].copy(text = text)
+                        } else if (!previewed && !text.isNullOrBlank() && (!turnHadText || current < 0 && messages.lastOrNull { it.role==Role.Assistant }?.text != text)) appendAssistant(text = text)
+                        p["persisted_turn"].obj()?.str("final_assistant_row_id")?.toLongOrNull()?.takeIf { it > 0 && current >= 0 }?.let {
+                            messages[current] = messages[current].copy(rowId = it)
+                        }
                         controlStep()
                     }
                 }
                 messages.replaceAll { if (it.role == Role.Tool && !it.done) it.copy(done = true) else it }
-                current = -1
+                current = -1; replyCursor.finish()
+                refreshTail()
                 storedId?.let(::writeCache)
             }
             "error" -> addSystem(p.str("message") ?: "Error", error = true)
@@ -1493,6 +1601,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     sidecarContextReady(binding, p)
                 }
             }
+            "todo.updated" -> plan.update(p)
             "model.update" -> { p.str("model")?.let { model = it }; p.str("provider")?.let { provider = it } }
             "session.usage" -> if (contextBinding() != null) acceptUsage(p["usage"].obj() ?: p)
             "message.reaction" -> {
@@ -1516,8 +1625,19 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val old = subagents.getOrNull(i)
         touchedDuringList?.add(id); cachedAgents=null
         val status = when(type) { "subagent.start" -> "running"; "subagent.complete" -> p.str("status")?.takeUnless { it=="running" } ?: "complete"; else -> p.str("status") ?: old?.status ?: "unknown" }
-        val next = Subagent(id, p.str("goal") ?: old?.goal.orEmpty(), status, ((old?.text.orEmpty()) + p.str("text").orEmpty()).takeLast(4000))
+        val logs = listOfNotNull(old?.text?.takeIf(String::isNotBlank), p.str("text"), p.str("summary")).distinct().joinToString("\n").takeLast(4000)
+        val next = Subagent(id, p.str("goal") ?: old?.goal.orEmpty(), status, logs, p.bool("accepting_steer") ?: old?.acceptsSteer ?: true)
         if (i >= 0) subagents[i] = next else subagents += next
+    }
+
+    private fun acceptReasoning(trace: String?) {
+        if (trace.isNullOrBlank()) return
+        val latest = messages.getOrNull(current)
+        if (latest?.text == trace || latest?.reasoning == trace) return
+        if (latest == null) {
+            if (messages.asReversed().takeWhile { it.role != Role.User }.any { it.reasoning == trace || it.text == trace }) return
+            appendAssistant(reasoning = trace)
+        } else messages[current] = latest.copy(reasoning = trace)
     }
 
     private fun appendAssistant(text: String = "", reasoning: String = "") {

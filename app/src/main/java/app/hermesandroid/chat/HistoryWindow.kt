@@ -41,7 +41,17 @@ internal class HistoryWindow {
         return Page(raw.take(n), exact ?: if (end) 0 else null, Math.addExact(q.offset, raw.size.toLong()), sid,
             ids.firstOrNull(), ids.take(n))
     }
+    private var newest: Long? = null
+    /** Keep the oldest proven boundary when a tail notification adds rows above it. */
+    fun extendTail(page: Page): Boolean {
+        val i = page.ids.indexOf(newest ?: return false)
+        if (i < 0 || resolved != page.resolved) return false
+        offset += page.ids.lastIndex - i
+        seen.addAll(page.ids); newest = page.ids.lastOrNull()
+        return true
+    }
     fun commit(page: Page) {
+        if (page.nextOffset == page.ids.size.toLong()) { seen.clear(); newest = page.ids.lastOrNull() }
         seen.addAll(page.ids); offset = page.nextOffset; boundary = page.lastBoundary; resolved = page.resolved
     }
 }

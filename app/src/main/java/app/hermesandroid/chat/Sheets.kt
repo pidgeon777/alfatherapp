@@ -130,7 +130,6 @@ fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
     val providers = catalog?.providers.orEmpty()
     val picked = s.pickerModel to s.pickerProvider
     var open by remember(s.opened, catalog) { mutableStateOf(picked.second ?: providers.firstOrNull()?.slug) }
-    var confirm by remember(s.opened) { mutableStateOf<Pair<String, Pair<String, String>>?>(null) }
     var error by remember(s.opened) { mutableStateOf<String?>(null) }
     LaunchedEffect(s.opened, profile, s.graph.connectedEpoch) { s.graph.modelCatalog.load(profile) }
 
@@ -140,9 +139,7 @@ fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
         error = null
         try { block() } catch (e: Exception) { error = e.message }
     }
-    fun pickModel(m: String, p: String, confirmed: Boolean = false) = run {
-        s.setModel(m, p, confirmed)?.let { confirm = it to (m to p); return@run }
-    }
+    fun pickModel(m: String, p: String) = run { s.setModel(m, p) }
 
     AfSheet(onDismiss) {
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 640.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(24.dp)) {
@@ -221,15 +218,7 @@ fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
             }
         }
     }
-    confirm?.let { (msg, target) ->
-        AlertDialog(
-            onDismissRequest = { confirm = null },
-            title = { Text(stringResource(R.string.sheets_confirm_model)) },
-            text = { Text(msg) },
-            confirmButton = { TextButton({ confirm = null; pickModel(target.first, target.second, confirmed = true) }) { Text(stringResource(R.string.sheets_change)) } },
-            dismissButton = { TextButton({ confirm = null }) { Text(stringResource(R.string.sheets_cancel)) } },
-        )
-    }
+
 }
 
 @Composable
@@ -307,9 +296,17 @@ fun SubagentsSheet(s: ChatState, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
     var paused by remember { mutableStateOf<Boolean?>(null) }
     var tailOf by remember { mutableStateOf<String?>(null) }
-    var tail by remember { mutableStateOf("") }
+    var tail by remember(s.opened, s.runtimeId, tailOf) { mutableStateOf("") }
     LaunchedEffect(Unit) { s.refreshSubagents(); paused = s.delegationPaused() }
-    LaunchedEffect(tailOf) { tailOf?.let { tail = s.tailSubagent(it) } }
+    val selected = s.subagents.firstOrNull { it.id == tailOf }
+    LaunchedEffect(s.opened, s.runtimeId, s.graph.connectedEpoch, selected?.id, selected?.status) {
+        val child = selected ?: return@LaunchedEffect
+        do {
+            s.tailSubagent(child.id).takeIf(String::isNotBlank)?.let { tail = it }
+            if (child.status != "running") break
+            kotlinx.coroutines.delay(2000)
+        } while (true)
+    }
     AfSheet(onDismiss) {
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 640.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
@@ -331,22 +328,24 @@ fun SubagentsSheet(s: ChatState, onDismiss: () -> Unit) {
                 var steer by remember(a.id) { mutableStateOf("") }
                 Column(Modifier.fillMaxWidth().settingsCard(RoundedCornerShape(22.dp)).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(a.goal.ifBlank { a.id }, style = CType.subheadline.semibold(), color = c.text, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(a.goal.ifBlank { a.id }, style = CType.subheadline.semibold(), color = c.text, modifier = Modifier.weight(1f), maxLines = if (tailOf == a.id) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
                         Text(a.status, style = CType.caption.semibold(), color = if (a.status == "running") c.accent else c.secondary)
                     }
+                    if (a.text.isNotBlank()) Text(a.text, style = CType.data, color = c.text)
+                    s.childReceipts[a.id]?.let { Text(it, style = CType.caption, color = c.secondary) }
                     if (tailOf == a.id) Text(tail.takeLast(3000).ifBlank { stringResource(R.string.sheets_no_output) }, style = CType.data, color = c.text,
                         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(c.text.copy(alpha = 0.06f)).padding(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SettingsButton(stringResource(if (tailOf == a.id) R.string.sheets_hide_output else R.string.sheets_show_output)) { tailOf = if (tailOf == a.id) null else a.id }
-                        if (a.status == "running") SettingsButton(stringResource(R.string.sheets_stop), AF.Stop) { s.interruptSubagent(a.id) }
+                        if (a.status == "running" && a.id !in s.pendingChild) SettingsButton(stringResource(R.string.sheets_stop), AF.Stop) { s.interruptSubagent(a.id) }
                     }
-                    if (a.status == "running") Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.text.copy(alpha = 0.05f)).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (a.status == "running" && a.acceptsSteer) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.text.copy(alpha = 0.05f)).padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.weight(1f).padding(vertical = 10.dp)) {
                             val hint = stringResource(R.string.sheets_steer_label)
                             if (steer.isEmpty()) Text(stringResource(R.string.sheets_steer_hint), style = CType.subheadline, color = c.secondary)
                             BasicTextField(steer, { steer = it }, textStyle = CType.subheadline.copy(color = c.text), cursorBrush = SolidColor(c.accent), singleLine = true, modifier = Modifier.semantics { contentDescription = hint })
                         }
-                        Box(Modifier.size(40.dp).pressable(enabled = steer.isNotBlank()) { s.steerSubagent(a.id, steer); steer = "" }, contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(40.dp).pressable(enabled = steer.isNotBlank() && a.id !in s.pendingChild) { val sent = steer; s.steerSubagent(a.id, sent) { if (steer == sent) steer = "" } }, contentAlignment = Alignment.Center) {
                             Icon(AF.Send, stringResource(R.string.sheets_send), tint = c.accent, modifier = Modifier.size(18.dp))
                         }
                     }

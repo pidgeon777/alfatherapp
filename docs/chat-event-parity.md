@@ -1,0 +1,27 @@
+# Open conversation parity
+
+Reference: `pidgeon777/hermes-mobile` at `d6ebc909c5fd7f76fe6224970bf4ac0415594e36` (Apache-2.0). The wire contracts and behaviour below informed an independent implementation in AllFather. No reference UI or library is embedded.
+
+| Reference evidence | AllFather path / decision | Regression evidence |
+|---|---|---|
+| `ui/chat/ChatViewModel`, `ChatServerMessageMapper`, `ChatTranscriptMerge`, `ChatLiveOrderingRegressionTest`; OpenRPC `MessageStartPayload` | Ordinary remote turn starts do **not** contain the user prompt. Read this conversation’s authenticated REST tail on start, session-list invalidation, completion and reconnect. Serialize with paging, coalesce concurrent invalidations, keep row/call keys and server display order, preserve unmatched live rows relative to confirmed successors. Never sort a transcript by wall clock. Display `steer` as input, projected automation as a note. | `DraftModelPickerUiTest.remoteTurnHasSameRowsDuringStreamAfterSnapshotAndOnReentry`; `ownSteerSealsPreviousAssistantAndDoesNotDuplicateItsStoredEcho`; `HistoryHttpTest.displayProjectionPreservesPublicCommentaryAndHidesRawReasoning`; `DictationDeliveryTest.firstDictatedPromptKeepsReceivingTheAttachedRuntime`; `KeepKeysTest`; `ChatAutoscrollUiTest`; `TranscriptAutoScrollTest` |
+| `data/ws/EventParser`, `StreamSegmentGate`, `ChatWsEventReducer` | Join tool calls, previews and results by `tool_id`, not the most recent tool name. Use public reasoning snapshots and history `display_reasoning` (including empty); keep it separate from prose. Stamped tokens have per-turn/segment UTF-16 offsets; overlaps are trimmed, gaps request an authoritative tail. A completed turn cannot consume late stamped deltas. Unstamped emitters still work. | `interleavedToolsProjectionAndAutomationAreStableAcrossReopen`, `stampedDeltasAreNotAppendedTwiceAndGapsDoNotInventText`, `thinkingDotsYieldToToolAndAssistantText` |
+| `ChatModelSwitchDelegate`, `config.set`, native authority `session.mutate` / `session.info` | Reuse the existing session model/effort and price-confirmation path for an open sidecar session as well as a fresh draft. A command ACK alone isn't the effective model; wait for matching runtime info. Native authority retains revision/generation guards and effective-info readback. The existing context ring and detail sheet consume `context_used` and `context_max`; category estimates and lifetime usage aren't capacity. | `legacyOpenModelChangeRequiresScopedReturnNotJustCommandAck`, `legacyCostGuardCombinedSessionPickRequiresMatchingRuntimeInfo`, `canonicalLiveChatSwitchHonorsFencesAndDoesNotSubmit`, `firstTurnWaitsForNativeGuardAndEffectiveWire`, `existingRingLoadsBreakdownWithoutOpeningMenuOrWaitingForHistory`, `missingCapacityStaysUnknownAndDoesNotPoll` |
+| `ChatSubagentsDelegate`, `SubagentRepository`, `SubagentRosterDecoder`, `data/ws/contract/SubagentControl`, `SubagentTailParams` | Keep `subagent.list` for this runtime, not the global roster keyed by stored conversation. Live updates win over an in-flight list. The inspector reads `text` / `tail` only while selected, polls only a running child, shows progress and summary. Commands use runtime + `subagent_id` (not child session ID/goal), respect `accepting_steer`, and hold a per-child in-flight lock. Queued is not delivered; interrupt is not confirmed until `found:true` for the same child. Commands never retry automatically. | `childControlsAreBoundAndReadBackWithoutReplayingWrites`, `lateReadsCannotOverwriteUsageChildrenOrTranscriptDelta` |
+| `todo.updated`, reducer `hydrateTodosFromMessages` | Render the revisioned list in the conversation, with per-step status. On a cold open recover the latest `todo` tool result/args in the loaded history; old pages cannot supersede a live revision. | `sessionPlanUpdatesAndClearsWithoutChangingComposer` |
+
+## Local verification
+
+Use a configured SDK/JDK and the Gradle wrapper:
+
+```sh
+bash gradlew --offline --max-workers=1 :app:testDebugUnitTest --tests 'app.hermesandroid.chat.*'
+```
+
+The socket/REST fixtures live on loopback with synthetic profiles, runtime IDs, credentials and generated rows. No personal session, backend deployment, TLS override, capability advertisement, phone or release build is necessary.
+
+## Manual acceptance / limits
+
+- With **two disposable clients** open the same fixture chat, type a draft on A, send on B, steer mid-answer, overlap two tool calls, and complete an async delegation. Compare A before and after leave/reopen and a network interruption; A's draft, scroll position while reading and input focus must not be stolen.
+- Inspect a running child; verify its goal, progress, tail, queued steer, refused steer and stop response. Change chat/profile during an outstanding read; the old response must not populate the new inspector. A missing/unavailable tail is not proof of completion.
+- On legacy transports without row IDs in live events or stamps, matching is necessarily best-effort until REST exposes the canonical rows. A client cannot show an unannounced, not-yet-persisted remote prompt; a body-less change event is an invalidation, not a message. The app does not fetch another chat or manufacture timestamps, usage, a plan or reasoning for unavailable data. A plan absent from the loaded window needs older history or a live update. The tests do not attest compatibility with an arbitrary running server or hardware.

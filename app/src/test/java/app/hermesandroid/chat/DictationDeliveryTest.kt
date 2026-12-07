@@ -95,6 +95,15 @@ class DictationDeliveryTest {
         assertEquals(2, calls("prompt.submit").size); assertEquals(2, calls("session.create").size)
     }
 
+    @Test fun firstDictatedPromptKeepsReceivingTheAttachedRuntime() {
+        connect();chat.openNew();val d=chat.dictationDelivery;val a=requireNotNull(d.start());d.seal(a,true);d.finish(a,"fixture");looper.idle()
+        reply(calls("session.create").single(), """{"session_id":"runtime","stored_session_id":"saved"}""")
+        reply(calls("prompt.submit").single(), """{"status":"streaming"}""")
+        graph.client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible=true }.invoke(graph.client,
+            """{"method":"event","params":{"type":"message.delta","session_id":"runtime","payload":{"text":"reply"}}}""");looper.idle()
+        assertEquals("reply",chat.messages.last().text)
+    }
+
     @Test fun networkLossAfterCreateIntentDoesNotSubmitOnReconnect() {
         connect(); chat.openNew(); val d = chat.dictationDelivery
         val a = requireNotNull(d.start()); d.seal(a, true); d.finish(a, "keep me"); looper.idle()

@@ -256,7 +256,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                             }
                         }
                         if (s.offline) row("offline") { StatusLine(stringResource(R.string.chatscreen_offline), c.secondary, AF.Sync) }
-                        if (s.messages.isEmpty() && !s.running) row("empty") { EmptyChat(s.agentName) { s.draft = it } }
+                        if (s.messages.isEmpty() && !s.running && s.plan.steps.isEmpty()) row("empty") { EmptyChat(s.agentName) { s.draft = it } }
                         // The agent's name heads a turn once; tool steps split a turn into several replies.
                         itemsIndexed(s.messages, key = { _, m -> m.key }) { index, m ->
                             Box(listItem()) {
@@ -266,12 +266,22 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                                     streaming = s.running && index == s.messages.lastIndex) }
                             }
                         }
+                        if (s.plan.steps.isNotEmpty()) row("plan", glide = false) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                s.plan.steps.forEach { step -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(step.status, style = CType.caption, color = c.secondary)
+                                    Text(step.content, style = CType.subheadline, color = c.text)
+                                } }
+                            }
+                        }
                         s.pendingSend?.let { text -> row("pending", glide = false) { PendingBubble(text) { s.cancelPendingSend() } } }
                         if (s.takeoverOffered) row("takeover") {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) { SettingsButton(stringResource(R.string.chatscreen_take_over), prominent = true) { s.takeOver() } }
                         }
-                        if (s.running) row("working", glide = false) { WorkingLine(s.chatProfile ?: graph.profile, s.turnStartedAt, s.messages.lastOrNull(), s.statusText, graph.profiles) }
-                        else s.statusText?.let { row("status", glide = false) { StatusLine(it, c.secondary, AF.Sync) } }
+                        if (s.running) row("working", glide = false) {
+                            WorkingLine(s.chatProfile ?: graph.profile, s.turnStartedAt, s.messages.lastOrNull { it.role == Role.Tool && !it.done },
+                                s.statusText ?: "".takeIf { s.streamingProse }, graph.profiles)
+                        } else if (!s.running) s.statusText?.let { row("status", glide = false) { StatusLine(it, c.secondary, AF.Sync) } }
                     }
                     if (s.loadingOlder) {
                         androidx.compose.material3.Surface(modifier = Modifier.align(Alignment.TopCenter)) {
@@ -557,11 +567,10 @@ private fun PendingBubble(text: String, onCancel: () -> Unit) {
 private fun WorkingLine(profile: String, since: Long, last: ChatMsg?, status: String?, profiles: Collection<String>) {
     val c = C.colors
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) { while (true) { delay(1000); now = System.currentTimeMillis() } }
+    LaunchedEffect(Unit) { while (true) { delay(400); now = System.currentTimeMillis() } }
     val phrase = status ?: when {
         last?.role == Role.Tool && !last.done -> consultOf(last.args, profiles)?.running ?: toolStyle(last.toolName, c).running
-        last?.role == Role.Assistant && last.text.isEmpty() -> stringResource(R.string.chatscreen_thinking)
-        else -> stringResource(R.string.chatscreen_working)
+        else -> stringResource(R.string.chatscreen_thinking) + ".".repeat(1 + ((now / 400) % 3).toInt())
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {

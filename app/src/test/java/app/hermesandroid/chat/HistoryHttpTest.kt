@@ -121,6 +121,12 @@ class HistoryHttpTest {
         chat.loadOlder(null); until { !chat.loadingOlder }; assertEquals(2L, chat.historyProgress)
         assertEquals("result", chat.messages.single { it.role == Role.Tool }.result); assertFalse(chat.hasOlder)
     }
+    @Test fun displayProjectionPreservesPublicCommentaryAndHidesRawReasoning() {
+        total=2;render={ if (it==1) """{"id":1,"role":"assistant","display_commentary":["public progress"],"display_reasoning":"","reasoning":"not projected","content":"answer"}"""
+                         else """{"id":2,"role":"user","display_kind":"steer","content":"[OUT-OF-BAND USER MESSAGE — posted]\nfollow up\n[/OUT-OF-BAND USER MESSAGE]"}""" }
+        start(5,5);assertEquals("public progress\n\nanswer",chat.messages[0].text);assertEquals("",chat.messages[0].reasoning)
+        assertEquals("follow up",chat.messages[1].text);assertEquals(ChatState.STEER_MARK,chat.messages[1].toolName)
+    }
     @Test fun openingAndTapHaveIndependentLimitsAndJumpNeverFetches() {
         start(7, 3)
         assertEquals(listOf(7 to 0), requests.toList()); assertEquals(7, chat.messages.size)

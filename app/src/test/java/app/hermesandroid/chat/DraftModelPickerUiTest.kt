@@ -47,6 +47,7 @@ class DraftModelPickerUiTest {
     @Volatile private var socket: WebSocket? = null
     private val historyGate = java.util.concurrent.CountDownLatch(1)
     @Volatile private var httpCatalog: String? = null
+    @Volatile private var transcriptRows = ""
     private var heldHistory = false
     private var contextFixture = false
     private var autoResumeContext = true
@@ -80,7 +81,7 @@ class DraftModelPickerUiTest {
                 val r=Json.parseToJsonElement(text).jsonObject; frames.add(r)
                 when(r.str("method")) {
                     "model.options", "session.create", "session.mutate", "session.info", "subagent.list", "config.set", "prompt.submit" -> Unit // delayed by the test
-                    "session.usage", "session.context_breakdown" -> Unit
+                    "session.steer", "session.usage", "session.context_breakdown", "subagent.steer", "subagent.interrupt", "subagent.tail" -> Unit
                     "session.resume" -> if (autoResumeContext && r["params"].obj()?.str("session_id")=="existing") {
                         if (contextFixture) reply(r,resumed("existing",if (authority) "existing" else "old-runtime"))
                         else reply(r,"""{"session_id":"old-runtime","stored_session_id":"existing","info":{"model":"plain","provider":"proxy-fixture","reasoning_effort":"low"}}""")
@@ -93,6 +94,7 @@ class DraftModelPickerUiTest {
             urls += request.url.encodedPath
             if (heldHistory && request.url.encodedPath.endsWith("/messages")) historyGate.await(15,java.util.concurrent.TimeUnit.SECONDS)
             return when(request.url.encodedPath) {
+                "/api/sessions/existing/messages" -> MockResponse.Builder().body("""{"session_id":"existing","profile":"default","messages":[$transcriptRows]}""").build()
                 "/api/model/options" -> httpCatalog?.let { MockResponse.Builder().body(it).build() } ?: MockResponse.Builder().code(404).build()
                 "/api/auth/ws-ticket" -> MockResponse.Builder().body("""{"ticket":"fixture"}""").build()
                 "/api/ws" -> MockResponse.Builder().webSocketUpgrade(listener).build()
@@ -163,6 +165,7 @@ class DraftModelPickerUiTest {
         tap(host.get().getString(R.string.chatscreen_more))
         tap(host.get().getString(R.string.chatscreen_context_compress))
     }
+    private fun measureRows() { roots(host.get().window.decorView).forEach { it.measureAndLayoutForTest() } }
     private fun hasText(text: String) = tree().any { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == text } }
     @Test fun sidecarMenuAndRingJoinTheBlockedAutomaticRead() {
         authority=false; contextFixture=true; httpCatalog=catalog; mount()
@@ -205,7 +208,11 @@ class DraftModelPickerUiTest {
         await("unknown is shown instead of zero tokens or endless loading") { hasText(unknown) }
         assertNull(graph.chat.contextPercent); assertNull(graph.chat.contextAmount)
         assertFalse(hasText(host.get().getString(R.string.sheets_tokens,0L,0L)))
-        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(60)); repeat(6){tick()}
+        // The socket answers on a real OkHttp thread. One 60s virtual jump can time out two
+        // 20s heartbeats before that thread runs, causing a legitimate new attach/read.
+        val epoch=graph.connectedEpoch
+        repeat(60) { Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1)); Thread.sleep(3); tick() }
+        assertEquals("no reconnect during the idle-window assertion",epoch,graph.connectedEpoch)
         assertEquals(1,calls.getValue("session.context_breakdown").size)
         assertNull(calls["session.usage"])
     }
@@ -320,6 +327,97 @@ class DraftModelPickerUiTest {
         reply(usage,breakdown(12,100,12));reply(agents,"""{"subagents":[{"subagent_id":"a","status":"running"},{"subagent_id":"b","status":"running"}]}""");historyGate.countDown();await("snapshot merged") { graph.chat.subagents.size==2 };repeat(12){tick()}
         assertEquals(42,graph.chat.contextPercent);assertEquals("completed",graph.chat.subagents.single { it.id=="a" }.status);assertEquals(1,graph.chat.messages.count { it.text=="still here" })
         graph.chat.open("other","Other"); assertNull(graph.chat.contextPercent);assertNull(graph.chat.model);assertTrue(graph.chat.subagents.isEmpty());event("session.info","old-runtime","""{"model":"old"}""");repeat(5){tick()};assertNull(graph.chat.model)
+    }
+    @Test fun remoteTurnHasSameRowsDuringStreamAfterSnapshotAndOnReentry() {
+        authority=false; contextFixture=true; mount(); graph.chat.open("existing","Thread"); drawer=false
+        pending("subagent.list"); await("opening history") { urls.any { it.endsWith("/messages") } }; repeat(8){tick()}
+        val s=graph.chat; s.draft="keep this draft"
+        transcriptRows="""{"id":11,"role":"user","content":"from desktop"}"""
+        event("message.start","old-runtime","""{"turn_id":"t"}""")
+        event("message.delta","old-runtime","""{"text":"first"}""")
+        await("remote user precedes streamed answer") { s.messages.map { it.text }==listOf("from desktop","first") }
+        val key=s.messages.last().key
+        transcriptRows += """,{"id":12,"role":"assistant","content":"first"},{"id":13,"role":"user","display_kind":"steer","content":"change course"}"""
+        event("sessions.changed","","{}")
+        await("steer follows confirmed first segment") { s.messages.lastOrNull()?.toolName==ChatState.STEER_MARK }
+        event("message.delta","old-runtime","""{"text":"second"}"""); await("stream continues after steer") { s.messages.last().text=="second" }
+        transcriptRows += """,{"id":14,"role":"assistant","content":"second"}"""
+        event("message.complete","old-runtime","""{"text":"second","persisted_turn":{"complete":true,"final_assistant_row_id":14}}"""); await("confirmed tail") { !s.running && s.messages.last().rowId==14L }
+        assertEquals(key,s.messages[1].key); val expected=listOf("from desktop","first","change course","second"); assertEquals(expected,s.messages.map { it.text });assertEquals("keep this draft",s.draft);assertFalse(s.asked)
+        val epoch=graph.connectedEpoch; graph.client.stop(); graph.client.start()
+        await("socket reattached") { graph.connectedEpoch > epoch && calls["session.resume"].orEmpty().size >= 2 && s.runtimeId=="old-runtime" }
+        assertEquals(expected,s.messages.map { it.text }); assertEquals(key,s.messages[1].key)
+        s.close();s.open("existing","Thread");await("same canonical history") { !s.offline && s.messages.map { it.text }==expected };assertEquals("keep this draft",s.draft)
+    }
+    @Test fun interleavedToolsProjectionAndAutomationAreStableAcrossReopen() {
+        authority=false; contextFixture=true; mount(); graph.chat.open("existing","Thread"); drawer=false
+        pending("subagent.list"); val s=graph.chat
+        event("message.start","old-runtime","""{"display_kind":"async_delegation_complete","display_text":"worker finished","text":"internal envelope"}""")
+        event("reasoning.available","old-runtime","""{"text":"public trace"}""")
+        event("tool.start","old-runtime","""{"tool_id":"A","name":"scan"}""")
+        event("tool.start","old-runtime","""{"tool_id":"B","name":"scan"}""")
+        event("tool.progress","old-runtime","""{"tool_id":"A","preview":"partial"}""")
+        await("separate live progress") { s.messages.any { it.toolId=="A" && it.result=="partial" && !it.done } }
+        event("tool.complete","old-runtime","""{"tool_id":"B","output":"B-out"}""");event("tool.complete","old-runtime","""{"tool_id":"A","output":"A-out"}""")
+        event("message.token","old-runtime","""{"text":"answer"}""");event("message.complete","old-runtime","""{"text":"answer"}"""); await("finished") { !s.running && s.messages.lastOrNull()?.text=="answer" }
+        fun projection()=s.messages.map { listOf(it.role.name,it.text,it.reasoning,it.toolId,it.result) }
+        val live=projection(); assertEquals(listOf("worker finished","","","","answer"),s.messages.map { it.text });assertEquals("public trace",s.messages[1].reasoning)
+        transcriptRows="""{"id":1,"role":"user","display_kind":"async_delegation_complete","display_content":"worker finished","content":"internal envelope"},{"id":2,"role":"assistant","display_reasoning":"public trace","reasoning":"unprojected","tool_calls":[{"id":"A","function":{"name":"scan"}},{"id":"B","function":{"name":"scan"}}]},{"id":3,"role":"tool","tool_call_id":"B","content":"B-out"},{"id":4,"role":"tool","tool_call_id":"A","content":"A-out"},{"id":5,"role":"assistant","content":"answer"}"""
+        s.close();s.open("existing","Thread");await("durable projection") { s.messages.lastOrNull()?.rowId==5L }; assertEquals(live,projection())
+    }
+    @Test fun childControlsAreBoundAndReadBackWithoutReplayingWrites() {
+        authority=false; contextFixture=true; mount(); graph.chat.open("existing","Thread"); drawer=false
+        val s=graph.chat; reply(pending("subagent.list"),"""{"subagents":[{"subagent_id":"C","goal":"fixture goal","status":"running"}]}""");await("roster") { s.subagents.size==1 }
+        s.steerSubagent("other","wrong");repeat(5){tick()};assertNull(calls["subagent.steer"])
+        s.steerSubagent("C","guide");s.steerSubagent("C","guide");val req=pending("subagent.steer");assertEquals("old-runtime",req["params"].obj()?.str("session_id"));assertEquals("C",req["params"].obj()?.str("subagent_id"))
+        reply(req,"""{"subagent_id":"other","text":"guide","status":"queued"}""");repeat(10){tick()};assertEquals(1,calls.getValue("subagent.steer").size)
+        var tail:String?=null;scope.launch { tail=s.tailSubagent("C") };reply(pending("subagent.tail"),"""{"subagent_id":"C","available":true,"tail":"observed"}""");await("contract tail alias") { tail=="observed" }
+        s.interruptSubagent("C");val stop=pending("subagent.interrupt");reply(stop,"""{"subagent_id":"C","found":false}""");repeat(10){tick()};assertEquals(1,calls.getValue("subagent.list").size);assertEquals("running",s.subagents.single().status)
+        assertEquals("request: rejected",s.childReceipts["C"])
+        var acknowledged=false;s.steerSubagent("C","next") { acknowledged=true };await("second consent") { calls["subagent.steer"]?.size==2 }
+        reply(pending("subagent.steer"),"""{"subagent_id":"C","text":"next","status":"queued"}""");await("queued not delivered") { acknowledged && s.childReceipts["C"]=="steer: queued" }
+        s.interruptSubagent("C");await("second stop") { calls["subagent.interrupt"]?.size==2 };reply(pending("subagent.interrupt"),"""{"subagent_id":"C","found":true}""");await("read roster only after positive ACK") { calls["subagent.list"]?.size==2 }
+        reply(pending("subagent.list"),"""{"subagents":[]}""");await("removed after roster return") { s.subagents.isEmpty() }
+    }
+    @Test fun sessionPlanUpdatesAndClearsWithoutChangingComposer() {
+        authority=false;contextFixture=true;mount();graph.chat.open("existing","Thread");drawer=false;pending("subagent.list")
+        graph.chat.draft="untouched"
+        event("todo.updated","old-runtime","""{"revision":2,"todos":[{"id":"p","content":"verify fixture","status":"in_progress"}]}""")
+        await("plan received on active runtime") { graph.chat.plan.steps.singleOrNull()?.content=="verify fixture" }
+        await("visible plan") { measureRows(); hasText("verify fixture") }
+        event("todo.updated","old-runtime","""{"revision":1,"todos":[]}""");repeat(6){tick()};assertTrue(hasText("verify fixture"))
+        event("todo.updated","old-runtime","""{"revision":3,"todos":[]}""");await("clear complete plan") { !hasText("verify fixture") };assertEquals("untouched",graph.chat.draft)
+    }
+    @Test fun thinkingDotsYieldToToolAndAssistantText() {
+        authority=false; contextFixture=true; mount(); graph.chat.open("existing","Thread"); drawer=false;pending("subagent.list")
+        fun dots()=run { measureRows(); tree() }.any { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text.matches(Regex("thinking[.]{1,3}",RegexOption.IGNORE_CASE)) } }
+        event("message.start","old-runtime","{}");await("thinking dots") { dots() }
+        event("tool.start","old-runtime","""{"tool_id":"A","name":"scan"}""");await("tool instead of dots") { !dots() };event("tool.complete","old-runtime","""{"tool_id":"A","output":"done"}""");await("waiting again") { dots() }
+        event("message.delta","old-runtime","""{"text":"visible"}""");await("prose instead of dots") { !dots() }; assertTrue(graph.chat.running)
+    }
+    @Test fun legacyOpenModelChangeRequiresScopedReturnNotJustCommandAck() {
+        authority=false;contextFixture=true;httpCatalog=catalog;mount(); graph.chat.open("existing","Thread");drawer=false;pending("subagent.list")
+        val s=graph.chat; assertEquals("plain",s.model);assertEquals("low",s.reasoning)
+        scope.launch { s.setModel("example(ext)","proxy-fixture") }
+        val set=pending("config.set");reply(set,"""{"key":"model","value":"example(ext)","scope":"session"}""");repeat(8){tick()};assertEquals("plain",s.model)
+        event("session.info","elsewhere","""{"model":"example(ext)","provider":"proxy-fixture"}""");repeat(5){tick()};assertEquals("plain",s.model)
+        event("session.info","old-runtime","""{"model":"example(ext)","provider":"proxy-fixture","reasoning_effort":"high"}""");await("attested model and effort") { s.model=="example(ext)" && s.reasoning=="high" };assertEquals(1,calls.getValue("config.set").size)
+    }
+    @Test fun stampedDeltasAreNotAppendedTwiceAndGapsDoNotInventText() {
+        authority=false; contextFixture=true; mount(); graph.chat.open("existing","Thread"); drawer=false;pending("subagent.list");val s=graph.chat
+        event("message.start","old-runtime","""{"turn_id":"t"}""")
+        fun delta(offset:Int,text:String) = event("message.delta","old-runtime","""{"turn_id":"t","segment":0,"offset":$offset,"text":"$text"}""")
+        delta(0,"ab");delta(0,"ab");delta(1,"bc");delta(6,"no");event("message.complete","old-runtime","""{"text":"abcdef"}""")
+        await("gap repaired from complete") { !s.running && s.messages.singleOrNull()?.text=="abcdef" }
+        delta(0,"ab"); repeat(8){tick()};assertEquals("abcdef",s.messages.single().text)
+    }
+    @Test fun ownSteerSealsPreviousAssistantAndDoesNotDuplicateItsStoredEcho() {
+        authority=false;contextFixture=true;mount();graph.chat.open("existing","Test");drawer=false;pending("subagent.list");val s=graph.chat
+        event("message.start","old-runtime","{}");event("message.delta","old-runtime","""{"text":"first"}""");await("first segment") { s.messages.lastOrNull()?.text=="first" }
+        s.draft="steer";s.send(BusyAction.Steer);val q=pending("session.steer")
+        transcriptRows="""{"id":1,"role":"assistant","content":"first"},{"id":2,"role":"user","display_kind":"steer","content":"steer"}""";event("sessions.changed","","{}");await("echo before ACK") { s.messages.lastOrNull()?.rowId==2L }
+        reply(q,"""{"status":"steered","text":"steer"}""");repeat(8){tick()};event("message.delta","old-runtime","""{"text":"second"}""");await("post-steer continuation") { s.messages.lastOrNull()?.text=="second" }
+        assertEquals(listOf("first","steer","second"),s.messages.map { it.text });assertEquals(1,calls.getValue("session.steer").size)
     }
     @Test fun restoredDeviceDraftRetainsPicksButANewDrawerDraftDoesNot() {
         httpCatalog=catalog; mount(); fresh(); tap("Model");tap("example(ext)");tap("High");graph.chat.draft="checkpoint";graph.chat.close();graph.chat.restoreDeviceChat()
