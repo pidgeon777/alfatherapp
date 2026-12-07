@@ -21,12 +21,16 @@ import app.hermesandroid.ui.icons.AF
 import app.hermesandroid.ui.theme.*
 
 internal data class DrawerSignals(val approval: Boolean=false,val unread: Boolean=false,val phase: String?=null,
-                                val starred: Boolean=false,val bot: String?=null,val selected: Boolean=false)
+                                val starred: Boolean=false,val bot: String?=null,val selected: Boolean=false,
+                                val delegates: Int?=null, val lastEvent: String?=null, val model: String?=null)
 
 @Composable internal fun phaseLabel(phase: String?): String? = when(phase) {
     "working", "running" -> stringResource(R.string.drawer_working)
     "waiting" -> stringResource(R.string.drawer_waiting)
     "starting" -> stringResource(R.string.drawer_starting)
+    "finished" -> stringResource(R.string.progress_done)
+    "failed" -> stringResource(R.string.progress_failed)
+    "stopped" -> stringResource(R.string.progress_stopped)
     "idle" -> stringResource(R.string.drawer_idle)
     else -> null
 }
@@ -34,12 +38,28 @@ internal data class DrawerSignals(val approval: Boolean=false,val unread: Boolea
 @Composable private fun Note(text: String, color: Color=C.colors.secondary, lines: Int=2) {
     Text(text, style=CType.footnote,color=color,maxLines=lines,overflow=TextOverflow.Ellipsis)
 }
-@Composable internal fun DrawerMetadata(row: SessionRow, appearance: DrawerAppearance, phase: String?) {
-    if (appearance.modelPhase) listOfNotNull(row.model, phaseLabel(phase)).takeIf { it.isNotEmpty() }?.let { Note(it.joinToString(" · ")) }
+@Composable internal fun DrawerMetadata(row: SessionRow, appearance: DrawerAppearance, signals: DrawerSignals) {
+    if (appearance.modelPhase) {
+        val phase = phaseLabel(signals.phase)?.let { label ->
+            if (signals.phase in setOf("finished", "failed", "stopped")) "$label · ${stringResource(if (signals.unread) R.string.drawer_unread else R.string.drawer_read)}" else label
+        }
+        listOfNotNull(signals.model ?: row.model, phase, signals.delegates?.let { stringResource(R.string.sheets_agents_title, it) })
+            .takeIf { it.isNotEmpty() }?.let { Note(it.joinToString(" · ")) }
+    }
+    if (appearance.activityCount) LastEvent(signals)
     if (appearance.activityCount) listOfNotNull(
         row.lastActivity?.let { stringResource(R.string.drawer_last, ago(it)) },
         row.messageCount?.let { stringResource(R.string.drawer_messages,it) },
     ).takeIf { it.isNotEmpty() }?.let { Note(it.joinToString(" · ")) }
+}
+
+@Composable private fun LastEvent(signals: DrawerSignals) {
+    when (signals.lastEvent) {
+        "tool.start", "tool.complete" -> Note(stringResource(R.string.chatscreen_tool) + " · " + stringResource(if (signals.lastEvent == "tool.start") R.string.drawer_working else R.string.progress_done))
+        "subagent.start", "subagent.complete" -> Note(stringResource(R.string.delegate_unnamed) + " · " + stringResource(if (signals.lastEvent == "subagent.start") R.string.drawer_working else R.string.progress_done))
+        "message.start" -> Note(stringResource(R.string.drawer_working))
+        "message.complete", "message.done" -> phaseLabel(signals.phase)?.let { Note(it) }
+    }
 }
 
 @Composable private fun Signals(signals: DrawerSignals, layout: DrawerLayout, showPhase: Boolean) {
@@ -96,11 +116,12 @@ internal data class DrawerSignals(val approval: Boolean=false,val unread: Boolea
                 Text(row.title,style=if(signals.unread) CType.headline.semibold() else CType.headline,color=c.text,maxLines=if(large) 2 else 1,overflow=TextOverflow.Ellipsis)
                 signals.bot?.let { Note(it) }
                 if(layout != DrawerLayout.Accordion) {
-                    DrawerMetadata(row,appearance.copy(activityCount=appearance.activityCount && !sideData),signals.phase.takeUnless { layout == DrawerLayout.Radar })
+                    DrawerMetadata(row,appearance.copy(activityCount=appearance.activityCount && !sideData),signals.copy(phase=signals.phase.takeUnless { layout == DrawerLayout.Radar }))
                 }
                 if (large) Row(horizontalArrangement=Arrangement.spacedBy(6.dp),verticalAlignment=Alignment.CenterVertically) { Signals(signals,layout,appearance.modelPhase) }
             }
             if(sideData) {
+                LastEvent(signals)
                 row.lastActivity?.let { Text(ago(it),style=CType.data,color=c.secondary,maxLines=1) }
                 row.messageCount?.let { val label=stringResource(R.string.drawer_messages,it); Text("$it",Modifier.semantics { contentDescription=label },style=CType.data,color=c.text) }
             }
@@ -112,7 +133,7 @@ internal data class DrawerSignals(val approval: Boolean=false,val unread: Boolea
         if(layout == DrawerLayout.Accordion && expanded) Column(Modifier.fillMaxWidth().background(layout.tint.copy(alpha=.09f)).padding(horizontal=16.dp,vertical=10.dp)) {
             Note(stringResource(R.string.drawer_detail),layout.tint)
             row.preview?.let { Text(it,style=CType.body,color=c.text) }
-            Note(stringResource(R.string.drawer_source,row.source)); DrawerMetadata(row,appearance,signals.phase)
+            Note(stringResource(R.string.drawer_source,row.source)); DrawerMetadata(row,appearance,signals)
         }
         HorizontalDivider(color=c.hairline)
     }

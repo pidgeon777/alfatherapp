@@ -131,6 +131,23 @@ class DrawerSurfaceTest {
         assertEquals(before, text("Zulu").single().boundsInRoot.top, 1f)
     }
 
+    @Test fun terminalBadgeShowsUnreadThenReadWithMetadataEnabled() {
+        show { Sidebar(graph) {} }
+        val row = SessionRow("stored", "Status test", null, 2.0, "chat", false)
+        val state = graph.chats
+        state.sessions += row
+        graph.store.drawerAppearance = DrawerAppearance(DrawerLayout.Original, modelPhase = true)
+        fun event(type: String, data: String) {
+            val wire = """{"method":"event","params":{"type":"$type","session_id":"runtime","payload":$data}}"""
+            graph.client.inbox.trySend(app.hermesandroid.net.parseFrames(wire).single()); settle()
+        }
+        event("session.info", """{"session_id":"runtime","stored_session_id":"stored","running":true}""")
+        event("message.complete", """{"completion_id":"turn"}""")
+        assertTrue(text("Done · Unread").isNotEmpty())
+        state.markSeen(row.id); settle()
+        assertTrue(text("Done · Read").isNotEmpty())
+    }
+
     @Test fun metadataConsumesOnlyKnownEnabledGroupsAndAccordionExpandsOneDetail() {
         show { Sidebar(graph) {} }
         val row=SessionRow("x", "Map", "Atlas excerpt", 0.0, "chat",true,messageCount=0,model="Orion")

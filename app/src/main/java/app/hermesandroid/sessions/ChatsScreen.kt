@@ -104,6 +104,10 @@ import app.hermesandroid.ui.components.SectionHeader
 import app.hermesandroid.ui.theme.Radii
 import androidx.annotation.StringRes
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import app.hermesandroid.R
 import app.hermesandroid.tr
 
@@ -126,13 +130,26 @@ private sealed interface Dialog {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
+    // Material keeps drawerContent composed offscreen. Composition alone is not visibility.
+    var open by remember { mutableStateOf(false) }
     val s = graph.chats
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val resumed = app.hermesandroid.ui.theme.resumeKey()
+    DisposableEffect(s, resumed, open) {
+        s.chatSurfaceVisible = resumed && !open
+        onDispose { s.chatSurfaceVisible = false }
+    }
+    LaunchedEffect(s, open, lifecycle) {
+        if (open) lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) { s.trackVisibleStatus() }
+    }
     val identityRevision by graph.store.identityChanges.collectAsStateWithLifecycle()
     val presentation = remember(identityRevision,graph.profile,s.drawer) { s.boundDrawer() }
     androidx.compose.runtime.key(presentation) {
         val eligible by remember(s) { derivedStateOf { s.eligible() } }
         val delegate = rememberDelegateDrawer(graph,eligible)
-        SidebarContent(graph,presentation,eligible,delegate,onClose)
+        Box(Modifier.onGloballyPositioned { position -> open = position.boundsInWindow().width > 0f }) {
+            SidebarContent(graph,presentation,eligible,delegate,onClose)
+        }
     }
 }
 
@@ -321,8 +338,8 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
                        selected: Boolean, activeOwner: Boolean, branch: @Composable ()->Unit, onClick: () -> Unit) {
     val c = C.colors
     val view = LocalView.current
-    val runState = s.running[row.id]
-    val isRunning = runState != null && runState != "idle" && !needsApproval
+    val runState = s.phase(row)
+    val isRunning = runState.isWorking() && !needsApproval
     val unread = s.isUnread(row)
     var menu by remember { mutableStateOf(false) }
     // Letting go past the line acts once and the row snaps back at once (an animated reset left it swiped away while
@@ -349,8 +366,10 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
                     )
                 }
                 .combinedClickable(onClick = { Haptic.Light.perform(view); onClick() }, onLongClick = { Haptic.Medium.perform(view); menu = true })
+        val signals = DrawerSignals(needsApproval,unread,runState.takeIf { activeOwner || !it.isWorking() },row.id in s.starred,s.botOf(row),selected,
+            s.liveCount(row).takeIf { activeOwner },s.lastEvent(row),s.liveModel(row))
         if(appearance.layout != DrawerLayout.Original) DrawerRowBody(entry,appearance,
-            DrawerSignals(needsApproval,unread,runState.takeIf { activeOwner },row.id in s.starred,s.botOf(row),selected),
+            signals,
             expanded,toggleDetail,gestures,branch)
         else Column { Row(
             gestures.padding(horizontal = 22.dp, vertical = 10.dp),
@@ -367,7 +386,7 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
                 row.id in s.starred -> Icon(AF.Star, null, tint = c.tertiary, modifier = Modifier.size(11.dp))
             }
         }
-        if(appearance.modelPhase || appearance.activityCount) Column(Modifier.padding(horizontal=22.dp)) { DrawerMetadata(row,appearance,runState.takeIf {activeOwner}) }
+        if(appearance.modelPhase || appearance.activityCount) Column(Modifier.padding(horizontal=22.dp)) { DrawerMetadata(row,appearance,signals) }
         }
         SessionMenu(menu, { menu = false }, s, row, unread, onDialog)
     } }
@@ -523,8 +542,8 @@ private fun SessionRowView(s: ChatsState, row: SessionRow, needsApproval: Boolea
     val c = C.colors
     val view = LocalView.current
     val (icon, tint) = sourceStyle(row.source, c)
-    val runState = s.running[row.id]
-    val isRunning = runState != null && runState != "idle" && !needsApproval
+    val runState = s.phase(row)
+    val isRunning = runState.isWorking() && !needsApproval
     val unread = s.isUnread(row)
     var menu by remember { mutableStateOf(false) }
     Column {

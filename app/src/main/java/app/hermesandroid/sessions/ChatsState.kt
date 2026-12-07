@@ -6,7 +6,6 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.annotation.StringRes
 import app.hermesandroid.AppGraph
 import app.hermesandroid.R
@@ -77,7 +76,8 @@ sealed interface Filter {
  *  (Hermes' INTERNAL_LISTING_SOURCES, which a custom exclude list would otherwise replace). */
 private const val HIDDEN = "cron,kanban,tool,oneshot,subagent"
 
-class ChatsState(private val graph: AppGraph, private val context: Context) {
+class ChatsState internal constructor(private val graph: AppGraph, private val context: Context, private val source: SessionListSource) {
+    constructor(graph: AppGraph, context: Context) : this(graph, context, GatewaySessionListSource(graph.client))
     private val client = graph.client
     private fun activeOwner() = ChatOwner(graph.store.activeId, graph.profile)
     private var owner = activeOwner()
@@ -108,9 +108,32 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
         private set
 
     /** Live runtime state from session.active_list, keyed by stored id. */
-    val running = mutableStateMapOf<String, String>()
+    private data class Attention(val outcome: String, val completion: String?, val unread: Boolean)
+    private val attention = mutableStateMapOf<String, Attention>()
+    private val live = SessionListLive(::finishTurn) { id ->
+        val key = readKey(owner.profile, id)
+        if (attention.remove(key) != null) saveAttention()
+    }
+    val running get() = live.phases
+    internal fun phase(row: SessionRow): String? {
+        val runtime = running[row.id].takeIf { row.address().first == owner.profile }
+        if (runtime.isWorking() || runtime == "starting") return runtime
+        return attention[readKey(row.address().first, row.id)]?.outcome ?: runtime
+    }
+    internal fun liveCount(row: SessionRow) = live.delegates[row.id].takeIf { row.address().first == owner.profile }
+    internal fun lastEvent(row: SessionRow) = live.events[row.id].takeIf { row.address().first == owner.profile }
+    internal fun liveModel(row: SessionRow) = live.models[row.id].takeIf { row.address().first == owner.profile } ?: row.model
+    private var liveFetch: Job? = null
+    private var livePending = false
+    private var rosterUnsupported = false
+    private var catalogChange: Job? = null
+    private var catalogDirty = false
     val starred = mutableStateListOf<String>()
-    private val seen = mutableStateMapOf<String, Double>()
+    private data class Watermark(val time: Double, val count: Int?)
+    private val seen = mutableStateMapOf<String, Watermark>()
+    private fun SessionRow.watermark(unread: Boolean = false) = Watermark(
+        if (unread) updated - 1 else updated, messageCount?.let { if (unread) it - 1 else it },
+    )
 
     private val remote = mutableStateListOf<RemoteMatch>()
     private val lookup = DrawerLookup { path -> client.rest("GET", path, dashboard = owner.dashboard, cancellable = true) }
@@ -143,6 +166,8 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
     var openProject by mutableStateOf<Project?>(null)
     val lanes = mutableStateListOf<Lane>()
 
+    private var catalogInitialized = false
+
     init {
         loadLocal()
         // Account/endpoint edits (also from another Store) can keep the active slot and profile.
@@ -150,16 +175,68 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
         graph.scope.launch {
             graph.store.identityChanges.collect { ensureOwner() }
         }
-        graph.listen { if (it.type == "sessions.changed") refresh() }
-        graph.scope.launch {
-            snapshotFlow { graph.connectedEpoch }.collect { if (it > 0) refresh() }
+        graph.listen { event ->
+            when (event.type) {
+                "sessions.changed" -> scheduleCatalog()
+                "session.title" -> {
+                    ensureOwner()
+                    val id = event.payload.wireText("session_id") ?: return@listen
+                    val title = event.payload.wireText("title") ?: return@listen
+                    val open = graph.chat
+                    val identified = event.sessionId.isNotBlank() && open.runtimeId == event.sessionId && open.storedId == id
+                    val key = when {
+                        identified -> (open.chatProfile ?: owner.profile) to id
+                        live.stored(event.sessionId) == id -> owner.profile to id
+                        else -> sessions.singleOrNull { it.id == id }?.address()
+                    } ?: run { scheduleCatalog(); return@listen }
+                    val name = Name(readablePreview(title), true)
+                    if (refreshing) pageTitles[key] = name
+                    val edit = renames[key]
+                    if (edit == null) showName(key, name) else edit.confirmed = name
+                }
+                else -> {
+                    if (owner.dashboard != graph.activeDashboard || owner.profile != graph.profile) return@listen
+                    if (event.type !in TOKEN_EVENTS) ensureOwner()
+                    live.event(event, owner.profile)
+                    when (event.type) {
+                        "subagent.start", "subagent.complete", "background.complete" -> requestLive()
+                        "message.complete" -> scheduleCatalog()
+                    }
+                }
+            }
         }
+        graph.scope.launch {
+            client.connected.collect { connected ->
+                if (connected) { ensureOwner(); scheduleCatalog() } else resetLive()
+            }
+        }
+    }
+
+    private fun resetLive() {
+        liveFetch?.cancel(); liveFetch = null; livePending = false; rosterUnsupported = false
+        live.disconnect()
+    }
+
+    /** Invalidation, not a row delta: wait for a burst to settle; keep all pages already loaded. */
+    private fun scheduleCatalog() {
+        catalogDirty = true
+        if (catalogChange?.isActive == true) return
+        catalogChange = viewScope.launch {
+            delay(180)
+            if (!refreshing && catalogDirty) refresh()
+        }
+    }
+
+    private fun afterPage() {
+        refreshing = false
+        if (catalogDirty) scheduleCatalog()
     }
 
     fun clear() {
         revision++
         pageRequest++
         jobs.cancel()
+        resetLive(); catalogChange = null; catalogDirty = false
         jobs = SupervisorJob(graph.scope.coroutineContext[Job])
         owner = activeOwner()
         lookup.cancel(); selection = null; searchFailed = false
@@ -176,11 +253,10 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
         projectsError = null
         projectsLoaded = false
         lanes.clear()
-        pending.clear()
+        pending.clear(); renames.clear(); pageTitles.clear()
         delegateCatalogHost = null
         loadLocal()
         sessions.clear()
-        running.clear()
         remote.clear()
         projects.clear()
         openProject = null
@@ -198,33 +274,60 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
 
     fun refresh() {
         ensureOwner()
-        if (!graph.signedIn) return
+        if (!graph.signedIn) { catalogDirty = false; return }
         val host = graph.delegateHost()
+        val keep = if (catalogDirty) sessions.size.coerceAtLeast(PAGE) else PAGE
+        val preservePage = catalogDirty && delegateCatalogHost == host
+        catalogDirty = false
+        requestLive()
+        pageTitles.clear()
         val request = ++pageRequest
         refreshing = true
         viewScope.launch {
             try {
-                val rows = page(0)
+                val rows = mutableListOf<SessionRow>()
+                var more: Boolean
+                do {
+                    val part = page(rows.size)
+                    if (!valid() || request != pageRequest) return@launch
+                    rows.addAll(part)
+                    more = part.size == PAGE
+                } while (more && rows.size < keep)
                 if (!valid() || request != pageRequest || host != graph.delegateHost()) return@launch
                 delegateCatalogHost = host
-                sessions.clear()
-                sessions.addAll(rows.withPending())
+                val next = rows.distinctBy { it.address() }.withPending()
+                // A timestamp/title edit in a stable ordering touches just the affected slot.
+                if (sessions.size == next.size) next.forEachIndexed { index, row ->
+                    if (sessions[index] != row) sessions[index] = row
+                } else if (preservePage) {
+                    // Insertions/deletions keep the existing row instances and lazy item keys.
+                    val present = next.mapTo(hashSetOf()) { it.address() }
+                    sessions.removeAll { it.address() !in present }
+                    next.forEachIndexed { index, row ->
+                        if (sessions.getOrNull(index)?.address() != row.address()) {
+                            val old = sessions.indexOfFirst { it.address() == row.address() }
+                            if (old >= 0) sessions.removeAt(old)
+                            sessions.add(index, row)
+                        } else if (sessions[index] != row) sessions[index] = row
+                    }
+                } else if (sessions != next) { sessions.clear(); sessions.addAll(next) }
                 if (filter == Filter.All) app.hermesandroid.sharesheet.publishChatShortcuts(context, listed, graph.profile, graph.store.activeId)
-                hasMore = rows.size >= PAGE
-                seedSeen(rows)
+                hasMore = more
+                seedSeen(rows, initial = !catalogInitialized)
+                catalogInitialized = true
                 error = null
             } catch (e: Exception) {
                 if (valid() && request == pageRequest) error = e.message
             } finally {
-                if (valid() && request == pageRequest) refreshing = false
+                if (valid() && request == pageRequest) afterPage()
             }
-            if (valid() && request == pageRequest) loadActive()
         }
     }
 
     fun loadMore() {
         ensureOwner()
         if (!hasMore || refreshing) return
+        pageTitles.clear()
         val request = ++pageRequest
         refreshing = true
         viewScope.launch {
@@ -237,7 +340,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
                 hasMore = rows.size >= PAGE
                 seedSeen(rows)
             }
-            if (valid() && request == pageRequest) refreshing = false
+            if (valid() && request == pageRequest) afterPage()
         }
     }
 
@@ -247,69 +350,136 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
             Filter.Scheduled -> "archived=exclude&source=cron"
             else -> "archived=exclude&exclude_sources=$HIDDEN"
         }
-        val r = client.rest("GET", client.withProfile("/api/profiles/sessions?limit=$PAGE&offset=$offset&min_messages=1&order=recent&$scope")).obj()
-        return (r?.get("sessions") as? JsonArray).orEmpty().mapNotNull { it.obj()?.let(::rowOf) }
+        val r = source.catalog("/api/profiles/sessions?limit=$PAGE&offset=$offset&min_messages=0&order=recent&$scope").obj()
+        return (r?.get("sessions") as? JsonArray ?: error("Missing sessions array")).mapNotNull { it.obj()?.let(::rowOf) }
     }
 
     /** Runtime states (running / waiting) for the list's status glyphs; older gateways lack the method. */
-    private suspend fun loadActive() {
-        runCatching {
-            val rows = (client.call("session.active_list", JsonObject(emptyMap())).obj()?.get("sessions") as? JsonArray).orEmpty().mapNotNull { it.obj() }
-            if (!valid()) return
-            running.clear()
-            rows.forEach { r -> r.str("session_key")?.takeIf { it.isNotEmpty() }?.let { running[it] = r.str("status") ?: "idle" } }
+    /** Visible-only aggregate backstop for turns whose socket events went to another client. */
+    internal suspend fun trackVisibleStatus() {
+        while (currentCoroutineContext().isActive) {
+            delay(30_000)
+            if (client.connected.value && graph.signedIn) { ensureOwner(); requestLive() }
+        }
+    }
+
+    private fun requestLive() {
+        if (!client.connected.value) return
+        if (liveFetch?.isActive == true) { livePending = true; return }
+        val generation = live.generation
+        liveFetch = viewScope.launch {
+            do {
+                livePending = false
+                val at = live.version
+                val active = runCatching { source.rpc("session.active_list") }.getOrNull()
+                if (!valid() || generation != live.generation || !client.connected.value) return@launch
+                if (at != live.version) livePending = true else live.active(active, at)
+                if (!rosterUnsupported) {
+                    val result = runCatching { source.rpc("subagent.roster") }
+                    if (!valid() || generation != live.generation || !client.connected.value) return@launch
+                    rosterUnsupported = (result.exceptionOrNull() as? app.hermesandroid.net.RpcException)?.code == -32601
+                    live.roster(result.getOrNull())
+                }
+            } while (livePending)
         }
     }
 
     // ---- local state: stars and read marks (ChatReadState) ----
 
+    private fun readKey(profile: String, id: String) = "${profile.length}:$profile$id"
+    private fun scopeKey(): String = listOf(owner.dashboard, drawerOwner?.endpoint.orEmpty(), drawerOwner?.principal.orEmpty(), owner.profile)
+        .joinToString("") { "${it.length}:$it" }
     private fun loadLocal() {
         starred.clear()
         starred.addAll(prefs.getStringSet("starred-v2:${owner.key}", emptySet()).orEmpty())
-        seen.clear()
-        prefs.getString("seen-v2:${owner.key}", null)?.split('\n')?.forEach { line ->
-            val (id, t) = line.split('\t').takeIf { it.size == 2 } ?: return@forEach
-            t.toDoubleOrNull()?.let { seen[id] = it }
+        val scope = scopeKey()
+        seen.clear(); attention.clear()
+        val saved = prefs.getString("seen-v3:$scope", null)
+        catalogInitialized = saved != null
+        if (saved != null) runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(saved).obj()?.forEach { (key, v) ->
+                val o = v.obj() ?: return@forEach
+                val time = o.num("time") ?: return@forEach
+                seen[key] = Watermark(time, o.num("count")?.toInt())
+            }
         }
+        prefs.getString("turn-v1:$scope", null)?.let { raw -> runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(raw).obj()?.forEach { (key, v) ->
+                val o = v.obj() ?: return@forEach
+                val outcome = o.wireText("outcome") ?: return@forEach
+                attention[key] = Attention(outcome, o.wireText("completion"), o.bool("unread") == true)
+            }
+        } }
     }
 
-    fun profileChanged() {
-        clear()
-        refresh()
+    fun profileChanged() { clear(); refresh() }
+
+    private fun saveSeen() = prefs.edit().putString("seen-v3:${scopeKey()}", buildJsonObject {
+        seen.forEach { (key, mark) -> put(key, buildJsonObject {
+            put("time", mark.time); mark.count?.let { put("count", it) }
+        }) }
+    }.toString()).apply()
+    private fun saveAttention() = prefs.edit().putString("turn-v1:${scopeKey()}", buildJsonObject {
+        attention.forEach { (key, mark) -> put(key, buildJsonObject {
+            put("outcome", mark.outcome); put("unread", mark.unread); mark.completion?.let { put("completion", it) }
+        }) }
+    }.toString()).apply()
+
+    internal var chatSurfaceVisible = false
+    private fun onScreen(profile: String, id: String) = chatSurfaceVisible && graph.chat.isOpen && graph.chat.storedId == id &&
+        (graph.chat.chatProfile ?: owner.profile) == profile && graph.page == null && graph.bots.room == null && !graph.showCall && graph.route.page == app.hermesandroid.route.RootPage.Chat
+
+    private fun finishTurn(id: String, outcome: String, completion: String?) {
+        val key = readKey(owner.profile, id)
+        val previous = attention[key]
+        if (completion != null && previous?.completion == completion) return
+        if (completion == null && previous != null) return
+        attention[key] = Attention(outcome, completion, !onScreen(owner.profile, id)); saveAttention()
     }
 
-    private fun saveSeen() = prefs.edit().putString("seen-v2:${owner.key}", seen.entries.joinToString("\n") { "${it.key}\t${it.value}" }).apply()
-
-    /**
-     * First sight of a row counts as read, so a fresh install doesn't light up the whole list. The chat on screen is
-     * read up to the list's own time for it, replies that came while it was open included: the host's clock (about a
-     * second ahead of the phone's) is the one `updated` uses, so `markSeen`'s "now" alone can fall short.
-     */
-    private fun seedSeen(rows: List<SessionRow>) {
-        val onScreen = graph.chat.storedId?.takeIf { graph.chat.isOpen }
+    /** Read host revisions, never the phone clock. Older pages first encountered by pagination are a baseline. */
+    private fun seedSeen(rows: List<SessionRow>, initial: Boolean = true) {
         var changed = false
-        rows.forEach {
-            if (it.id !in seen || (it.id == onScreen && it.updated > (seen[it.id] ?: 0.0))) { seen[it.id] = it.updated; changed = true }
+        rows.forEach { row ->
+            val profile = row.address().first
+            val key = readKey(profile, row.id)
+            val t = seen[key]
+            val visible = onScreen(profile, row.id)
+            if (t == null || (visible && row.watermark() != t)) {
+                seen[key] = row.watermark(unread = !visible && t == null && !initial)
+                changed = true
+            }
         }
-        if (changed) saveSeen()
+        if (changed || !catalogInitialized) saveSeen()
     }
 
-    fun isUnread(row: SessionRow) = row.updated > (seen[row.id] ?: row.updated)
+    fun isUnread(row: SessionRow): Boolean {
+        val key = readKey(row.address().first, row.id)
+        if (attention[key]?.unread == true) return true
+        val mark = seen[key] ?: return false
+        return if (row.messageCount != null && mark.count != null) row.messageCount > mark.count else row.updated > mark.time
+    }
 
     fun markSeen(id: String) {
         ensureOwner()
-        seen[id] = sessions.firstOrNull { it.id == id }?.updated?.coerceAtLeast(System.currentTimeMillis() / 1000.0) ?: (System.currentTimeMillis() / 1000.0)
-        saveSeen()
+        val profile = graph.chat.chatProfile ?: owner.profile
+        val key = readKey(profile, id)
+        sessions.firstOrNull { it.address() == profile to id }?.let { seen[key] = it.watermark(); saveSeen() }
+        attention[key]?.takeIf { it.unread }?.let { attention[key] = it.copy(unread = false); saveAttention() }
     }
 
     fun markUnread(row: SessionRow) {
-        seen[row.id] = row.updated - 1
+        seen[readKey(row.address().first, row.id)] = row.watermark(unread = true)
         saveSeen()
     }
 
     fun markAllRead() {
-        sessions.forEach { seen[it.id] = it.updated }
-        saveSeen()
+        sessions.forEach { row ->
+            val key = readKey(row.address().first, row.id)
+            seen[key] = row.watermark()
+            attention[key]?.let { attention[key] = it.copy(unread = false) }
+        }
+        saveSeen(); saveAttention()
     }
 
     fun toggleStar(row: SessionRow) {
@@ -330,8 +500,8 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
                 Filter.All, Filter.Archived, Filter.Scheduled -> true
                 Filter.Starred -> row.id in starred
                 Filter.Unread -> isUnread(row)
-                Filter.Approval -> row.id in waiting || running[row.id] == "waiting"
-                Filter.Running -> running[row.id].let { it != null && it != "idle" }
+                Filter.Approval -> row.address().first == owner.profile && (row.id in waiting || running[row.id] == "waiting")
+                Filter.Running -> phase(row).isWorking()
                 Filter.Voice -> row.source.startsWith("voice")
                 is Filter.Source -> row.source == f.name
             }
@@ -348,7 +518,13 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
      */
     private val pending = mutableMapOf<String, (SessionRow) -> SessionRow?>()
 
-    private fun List<SessionRow>.withPending() = mapNotNull { r -> val f = pending[r.id]; if (f == null) r else f(r) }
+    private val pageTitles = mutableMapOf<Pair<String, String>, Name>()
+    private fun List<SessionRow>.withPending() = mapNotNull { original ->
+        val key = original.address()
+        val name = renames[key]?.requested ?: pageTitles[key]
+        val r = if (name == null) original else original.copy(title = name.title, hasStoredTitle = name.stored)
+        val f = pending[r.id]; if (f == null) r else f(r)
+    }
 
     /** Holds [shown] over refreshes until [block] is done; a later change to the same row supersedes it. */
     private suspend fun held(id: String, shown: (SessionRow) -> SessionRow?, block: suspend () -> Unit) {
@@ -380,14 +556,44 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
         }
     }
 
-    /** session.title on the live runtime when this chat is open, else the stored-session PATCH. */
-    fun rename(row: SessionRow, title: String) = act(R.string.chatsstate_rename_failed) {
-        val t = title.trim().takeIf { it.isNotEmpty() && it != row.title } ?: return@act
-        val runtime = graph.chat.runtimeId?.takeIf { graph.chat.storedId == row.id }
-        val viaRuntime = runtime != null && runCatching { client.call("session.title", buildJsonObject { put("session_id", runtime); put("title", t) }) }.isSuccess
-        if (!valid()) return@act
-        if (!viaRuntime) mutate(row, buildJsonObject { put("title", t) })
-        if (valid()) replace(row.id) { it.copy(title = t) }
+    private fun SessionRow.address() = (profile ?: owner.profile) to id
+    private data class Name(val title: String, val stored: Boolean)
+    private class Rename(var confirmed: Name, var requested: Name)
+    private val renames = mutableMapOf<Pair<String, String>, Rename>()
+
+    private fun showName(address: Pair<String, String>, name: Name) {
+        val i = sessions.indexOfFirst { it.address() == address }
+        if (i >= 0) sessions[i] = sessions[i].copy(title = name.title, hasStoredTitle = name.stored)
+    }
+
+    fun rename(row: SessionRow, title: String) {
+        ensureOwner()
+        val name = Name(title.trim().takeIf { it.isNotEmpty() && it != row.title } ?: return, true)
+        val key = row.address()
+        showName(key, name)
+        renames[key]?.let { it.requested = name; return }
+        val edit = Rename(Name(row.title, row.hasStoredTitle), name)
+        renames[key] = edit
+        act(R.string.chatsstate_rename_failed) {
+            try {
+                do {
+                    val desired = edit.requested
+                    val runtime = graph.chat.runtimeId?.takeIf { graph.chat.storedId == row.id &&
+                        (graph.chat.chatProfile ?: owner.profile) == key.first }
+                    if (runtime != null) client.call("session.title", buildJsonObject {
+                        put("session_id", runtime); put("profile", key.first); put("title", desired.title)
+                    }) else mutate(row, buildJsonObject { put("title", desired.title) })
+                    if (!valid()) return@act
+                    edit.confirmed = desired
+                } while (edit.confirmed != edit.requested)
+            } finally {
+                if (renames[key] === edit) {
+                    renames.remove(key)
+                    showName(key, edit.confirmed)
+                    if (refreshing) pageTitles[key] = edit.confirmed
+                }
+            }
+        }
     }
 
     fun delete(row: SessionRow) = act(R.string.chatsstate_delete_failed) {
@@ -556,6 +762,7 @@ class ChatsState(private val graph: AppGraph, private val context: Context) {
 
     companion object {
         const val PAGE = 200
+        private val TOKEN_EVENTS = setOf("message.delta", "thinking.delta", "reasoning.delta")
         private val RETRYABLE = listOf("revision_conflict", "stale_generation", "mutation_identity_required")
 
         /** The watch, the assistant and phone control send their instructions before the user's words: name the source instead. */
