@@ -1142,7 +1142,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     /** Shared attachment staging. Callers own the target session, validity checks and presentation of errors. */
     internal suspend fun stageDictation(draft: LocalComposer, sid: String, call: suspend (String, JsonObject, Long) -> JsonElement) =
-        stageAttachments(draft.text.trim(), draft.attachments(), sid, call)
+        stageAttachments(draft.text, draft.attachments(), sid, call)
 
     private suspend fun stageAttachments(text: String, files: List<Attachment>, sid: String,
         call: suspend (String, JsonObject, Long) -> JsonElement): String {

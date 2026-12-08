@@ -135,9 +135,11 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
     fun finish(jobId: String, text: String) {
         if (text.isBlank()) return fail(jobId)
         val job = jobs.remove(jobId) ?: return
-        val next = result(job, text)
-        replace(job, next)
-        fun keep(reason: RecoveryReason) = keep(jobId, job, next, reason)
+        val payload = result(job, text)
+        // Stop-and-send leaves the last visible preview (or untouched original) in place until ACK.
+        if (job.send != true) replace(job, payload)
+        else if (!chat.sameDictationAccount(job.origin) || !chat.matchesDictation(job.address, job.expected)) job.conflicted = true
+        fun keep(reason: RecoveryReason) = keep(jobId, job, payload, reason)
         if (job.conflicted) { keep(RecoveryReason.Conflict); return }
         if (job.send != true) {
             if (!chat.showing(job.address) && job.address.slot !is ComposerSlot.Stored) keep(RecoveryReason.LocalDraft)
@@ -147,7 +149,7 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         deliveries[jobId] = job
         chat.graph.scope.launch {
             try {
-                deliver(job, next) { replacement ->
+                deliver(job, payload) { replacement ->
                     transmitting.remove(job.address); job.address = replacement; transmitting[replacement] = jobId
                 }
             } catch (_: Exception) {
@@ -167,12 +169,12 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
     }
 
     /** Each suspension is a trust boundary. No screen data, current-chat files or implicitly scoped RPC here. */
-    private suspend fun deliver(job: Job, draft: LocalComposer, migrate: (DictationAddress) -> Unit) {
+    private suspend fun deliver(job: Job, payload: LocalComposer, migrate: (DictationAddress) -> Unit) {
         val origin = job.origin
         var targetRuntime: String? = null
         fun binding() = check(chat.validDictationRun(origin))
         fun ready() {
-            binding(); check(!job.invalidOptions && chat.matchesDictation(job.address, draft) && chat.optionsMatch(origin, job.address))
+            binding(); check(!job.invalidOptions && chat.matchesDictation(job.address, job.expected) && chat.optionsMatch(origin, job.address))
             targetRuntime?.let { check(chat.validDictationRuntime(job.address, it)) }
         }
         suspend fun call(method: String, params: JsonObject, timeout: Long = 30_000): JsonElement {
@@ -183,13 +185,13 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
             return result
         }
         ready()
-        check(!origin.worker && !origin.phoneControl && !draft.text.trimStart().startsWith('/'))
+        check(!origin.worker && !origin.phoneControl && !payload.text.trimStart().startsWith('/'))
         val stored = (job.address.slot as? ComposerSlot.Stored)?.id
         val result = call(if (stored == null) "session.create" else "session.resume", buildJsonObject {
             if (chat.graph.client.sessionAuthority && stored==null) { put("source","gui"); (job.address.slot as? ComposerSlot.Fresh)?.let { put("request_id",it.key) } }
             else { put("cols", 96); put("source", "desktop") }
             if (stored != null) { put("session_id", stored); put("omit_messages", true) }
-            else draft.cwd?.let { put("cwd", it) }
+            else payload.cwd?.let { put("cwd", it) }
         }, 60_000).jsonObject
         val sid = requireNotNull(result.str("session_id")?.takeIf(String::isNotBlank))
         val info = result["info"].obj()
@@ -198,17 +200,18 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         check(resolved != null && (stored == null || resolved == stored))
         check(info?.str("profile")?.let { it == job.address.owner.profile } != false)
         check(chat.validDictationRuntime(job.address, sid)); targetRuntime = sid
+        ready()
         if (stored == null) {
             val target = job.address.copy(slot = ComposerSlot.Stored(resolved))
             check(chat.promoteDictation(job.address, target, sid)); migrate(target)
         } else chat.attachDictationRuntime(job.address, sid)
         ready()
         val busy = result.bool("running") ?: info?.bool("running") ?: if (stored == null) false else error("Unknown busy state")
-        draft.pick?.let { pick ->
+        payload.pick?.let { pick ->
             require(!busy); val target=chat.targetFor(result,sid,resolved,job.address.owner.profile)
             chat.applyPick(pick,target,{ chat.showing(job.address) },::ready); ready()
         }
-        val text = chat.stageDictation(draft, sid) { method, params, timeout -> call(method, params, timeout) }
+        val text = chat.stageDictation(payload, sid) { method, params, timeout -> call(method, params, timeout) }
         ready()
         val steer = busy && origin.busy == BusyAction.Steer
         val redirect = busy && origin.busy == BusyAction.Interrupt
@@ -220,10 +223,10 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         val ack = call(method, buildJsonObject {
             put("session_id", sid); put("text", wire); if (chat.graph.client.sessionAuthority && method=="prompt.submit") put("submission_id",transmitting.getValue(job.address)); if (busy && !steer && !redirect) put("queued", true)
         }, 180_000).obj()
-        check(if (draft.pick!=null) acceptedFirstPrompt(ack,sid,chat.graph.client.sessionAuthority)
+        check(if (payload.pick!=null) acceptedFirstPrompt(ack,sid,chat.graph.client.sessionAuthority)
             else ack?.str("status") in setOf("streaming", "queued", "steered", "redirected", "ok", "accepted"))
         // Someone may already be typing their next message. Never clear it on receipt.
-        chat.replaceDictation(job.address, draft, LocalComposer(cwd = draft.cwd))
+        chat.replaceDictation(job.address, job.expected, LocalComposer(cwd = job.expected.cwd))
         chat.acceptedDictation(job.address, sid, text, origin.council, steer)
     }
 }

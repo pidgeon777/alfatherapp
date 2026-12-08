@@ -60,6 +60,66 @@ class DictationDeliveryTest {
             .invoke(graph.client, """{"id":${frame["id"]},"$key":$result}""")
         looper.idle()
     }
+
+    @Test fun directSendLeavesPhonePreviewUntouchedUntilAckInExistingChat() {
+        connect(); chat.open("stored-a", "A"); looper.idle()
+        val resumed = """{"session_id":"runtime-a","resumed":"stored-a","running":false}"""
+        reply(calls("session.resume").single(), resumed)
+        val leading = "\n".repeat(10)
+        val prefix = "${leading}X"; val suffix = " tail\n\n"
+        val original = TextFieldValue("$prefix🐈$suffix", TextRange(prefix.length + 1, prefix.length))
+        chat.draftField = original
+        val file = java.io.File(app.cacheDir, "fixture.txt").apply { writeText("synthetic fixture") }
+        val attachment = Attachment(android.net.Uri.fromFile(file), file.name, "text/plain", file.length())
+        chat.attachments += attachment
+        val delivery = chat.dictationDelivery; val job = requireNotNull(delivery.start())
+        delivery.partial(job, "preview")
+        val preview = TextFieldValue("${prefix}preview$suffix", TextRange(prefix.length + "preview".length))
+        fun assertPendingComposer() {
+            assertEquals(preview, chat.draftField)
+            assertEquals(listOf(attachment), chat.attachments.toList())
+            assertTrue(chat.messages.none { it.role == Role.User })
+        }
+        assertPendingComposer()
+        assertTrue(delivery.seal(job, send = true))
+        delivery.partial(job, "late partial")
+        assertPendingComposer()
+        val transcript = "one\n\ntwo"
+        delivery.finish(job, transcript)
+        assertPendingComposer()
+        looper.idle()
+        val resume = calls("session.resume")[1]
+        assertEquals("stored-a", resume["params"]!!.jsonObject.str("session_id"))
+        assertPendingComposer()
+        reply(resume, resumed)
+        val upload = awaitFileAttach()
+        val fileParams = upload["params"]!!.jsonObject
+        assertEquals("fixture.txt", fileParams.str("name"))
+        assertEquals("runtime-a", fileParams.str("session_id"))
+        assertEquals("default", fileParams.str("profile"))
+        assertPendingComposer()
+        assertTrue(finalCalls().isEmpty())
+        reply(upload, """{"ref_text":"@file:fixture"}""")
+        val submit = calls("prompt.submit").single()
+        val wire = "$prefix$transcript$suffix\n@file:fixture"
+        assertEquals(wire, submit["params"]!!.jsonObject.str("text"))
+        delivery.finish(job, "duplicate")
+        assertPendingComposer()
+        reply(submit, """{"status":"streaming"}""")
+        assertEquals(TextFieldValue(), chat.draftField)
+        assertTrue(chat.attachments.isEmpty())
+        assertEquals("stored-a", chat.storedId)
+        assertEquals(wire, chat.messages.single { it.role == Role.User }.text)
+        assertEquals(listOf(submit), finalCalls())
+        assertTrue(calls("session.create").isEmpty())
+    }
+
+    private fun awaitFileAttach(): JsonObject {
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        while (calls("file.attach").isEmpty() && System.nanoTime() < deadline) { Thread.sleep(10); looper.idle() }
+        return calls("file.attach").single()
+    }
+
     @Test fun outOfOrderStopUpdatesOnlyOriginAndNeverCreatesSessions() {
         connect(); chat.open("stored-a", "Alice"); chat.draftField = TextFieldValue("🐈 left right", TextRange(7, 3))
         val d = chat.dictationDelivery
@@ -106,11 +166,14 @@ class DictationDeliveryTest {
 
     @Test fun networkLossAfterCreateIntentDoesNotSubmitOnReconnect() {
         connect(); chat.openNew(); val d = chat.dictationDelivery
+        val original = TextFieldValue("draft", TextRange(4, 1)); chat.draftField = original
         val a = requireNotNull(d.start()); d.seal(a, true); d.finish(a, "keep me"); looper.idle()
         val create = calls("session.create").single(); graph.client.connected.value = false
         reply(create, """{"session_id":"stale","stored_session_id":"other"}"""); connect(2); d.finish(a, "keep me"); looper.idle()
-        assertEquals("keep me", chat.draft); assertNull(chat.storedId); assertEquals(1, calls("session.create").size)
+        assertEquals(original, chat.draftField); assertNull(chat.storedId); assertEquals(1, calls("session.create").size)
         assertEquals(0, calls("prompt.submit").size)
+        assertEquals("dkeep met", d.recoveries.single().result.text)
+        assertEquals(RecoveryReason.CheckChat, d.recoveries.single().reason)
     }
 
     @Test fun anEditOrChangedAttachmentPreservesBothVersionsAcrossChatStateRecreation() {
@@ -168,9 +231,7 @@ class DictationDeliveryTest {
         val opened = chat.opened; d.finish(a, "question"); looper.idle()
         val resume = calls("session.resume").single(); assertEquals("aa", resume["params"]!!.jsonObject.str("session_id"))
         reply(resume, """{"session_id":"run-a","resumed":"aa","running":true}""")
-        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
-        while (calls("file.attach").isEmpty() && System.nanoTime() < deadline) { Thread.sleep(10); looper.idle() }
-        val upload = calls("file.attach").single(); assertEquals("origin.txt", upload["params"]!!.jsonObject.str("name")); assertTrue(calls("image.attach_bytes").isEmpty())
+        val upload = awaitFileAttach(); assertEquals("origin.txt", upload["params"]!!.jsonObject.str("name")); assertTrue(calls("image.attach_bytes").isEmpty())
         reply(upload, """{"ref_text":"@file:origin"}"""); val submit = calls("prompt.submit").single()
         val p = submit["params"]!!.jsonObject; assertEquals("run-a", p.str("session_id")); assertEquals("question\n@file:origin", p.str("text")); assertEquals(true, p["queued"]!!.jsonPrimitive.boolean)
         reply(submit, """{"status":"queued"}"""); assertEquals(opened, chat.opened); assertFalse(chat.asked); assertFalse(chat.running)
@@ -253,9 +314,9 @@ class DictationDeliveryTest {
 
     @Test fun providerOnlyThroughoutSendsNothingAndPreservesTheText() {
         oauthLogin(subject = null); connect(); chat.openNew(); val d = chat.dictationDelivery
-        val job = requireNotNull(d.start()); d.seal(job, true); d.finish(job, "local only"); looper.idle()
+        val job = requireNotNull(d.start()); assertTrue(d.seal(job, true)); d.finish(job, "local only"); looper.idle()
         assertTrue(calls("session.create").isEmpty()); assertTrue(finalCalls().isEmpty())
-        assertEquals("local only", chat.draft); assertEquals("local only", DeviceChatMemory(app).recoveries().single().result.text)
+        assertEquals(TextFieldValue(), chat.draftField); assertEquals("local only", DeviceChatMemory(app).recoveries().single().result.text)
         assertTrue(d.recoveries.isEmpty()); assertFalse(d.openRecovery(job))
     }
 
