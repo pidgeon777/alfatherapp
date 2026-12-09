@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -36,9 +37,15 @@ import app.hermesandroid.ui.theme.Radii
 import app.hermesandroid.ui.theme.reducedMotion
 
 @Composable
-internal fun TurnPlanCard(plan: SessionPlan) {
-    val steps = plan.steps
-    if (steps.isEmpty()) return
+internal fun TurnPlanCard(plan: SessionPlan, loaded: LoadedPlan, view: TaskPlanView, change: (TaskPlanView) -> Unit) {
+    val historical = view.scope == TaskPlanScope.Loaded
+    val entries = if (historical) loaded.entries else plan.entries
+    val partial = historical && loaded.partial
+    if (entries.isEmpty() && !partial) return
+    val projected = remember(entries, view.effectiveOrder, view.statuses) {
+        projectTaskPlan(entries, view.effectiveOrder, view.statuses)
+    }
+    val filtered = entries.isNotEmpty() && projected.total == 0
     val c = C.colors
     val expanded = plan.expanded
     val action = stringResource(if (expanded) R.string.task_plan_collapse else R.string.task_plan_expand)
@@ -52,17 +59,25 @@ internal fun TurnPlanCard(plan: SessionPlan) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(stringResource(R.string.task_plan_title), style = CType.subheadline, color = c.text)
-                Text(stringResource(R.string.task_plan_count, steps.count { it.status == "completed" }, steps.size),
+                Text(stringResource(R.string.task_plan_count, projected.completed, projected.total),
                     style = CType.caption, color = c.secondary)
                 Box(Modifier.weight(1f, fill = true)) {
-                    if (!expanded) steps.firstOrNull { it.status == "in_progress" }?.let {
-                        Text(it.content, style = CType.caption, color = c.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!expanded) projected.rows.firstOrNull { !it.contextOnly && it.step.status == "in_progress" }?.let {
+                        Text(it.step.content, style = CType.caption, color = c.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 Text(if (expanded) "▴" else "▾", color = c.secondary, modifier = Modifier.clearAndSetSemantics {})
             }
-            if (expanded) {
-                val rows = remember(steps) { taskPlanForest(steps) }
+            if (partial) Text(stringResource(R.string.task_plan_partial), style = CType.caption, color = c.secondary,
+                modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp))
+            if (filtered) {
+                Text(stringResource(R.string.task_plan_filtered), style = CType.caption, color = c.secondary,
+                    modifier = Modifier.padding(horizontal = 12.dp))
+                TextButton(onClick = { change(view.copy(statuses = TaskPlanStatus.all)) }) {
+                    Text(stringResource(R.string.task_plan_show_all))
+                }
+            }
+            if (expanded && projected.rows.isNotEmpty()) {
                 val list = rememberLazyListState()
                 val reduceMotion = reducedMotion()
                 LazyColumn(
@@ -71,7 +86,7 @@ internal fun TurnPlanCard(plan: SessionPlan) {
                     contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(rows, key = { it.step.id }) { row ->
+                    items(projected.rows, key = { it.step.id }) { row ->
                         val visible by remember(list, row.step.id) {
                             derivedStateOf {
                                 val layout = list.layoutInfo
@@ -81,7 +96,7 @@ internal fun TurnPlanCard(plan: SessionPlan) {
                                 }
                             }
                         }
-                        TaskPlanRow(row, row.step.status == "in_progress" && !reduceMotion && visible)
+                        TaskPlanRow(row, !row.contextOnly && row.step.status == "in_progress" && !reduceMotion && visible)
                     }
                 }
             }
@@ -94,18 +109,14 @@ private fun TaskPlanRow(row: PlanDisplayRow, animateActive: Boolean) {
     val c = C.colors
     val step = row.step
     val done = step.status == "completed"
-    val label = stringResource(when (step.status) {
-        "completed" -> R.string.task_plan_done
-        "in_progress" -> R.string.task_plan_active
-        "cancelled" -> R.string.task_plan_cancelled
-        else -> R.string.task_plan_pending
-    })
+    val state = stringResource(TaskPlanStatus.forStep(step).statusLabel())
+    val label = if (row.contextOnly) stringResource(R.string.task_plan_context_status, state) else state
     Row(
         Modifier.fillMaxWidth().padding(start = (row.depth.coerceAtMost(4) * 12).dp)
             .semantics(mergeDescendants = true) { stateDescription = label },
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        when (step.status) {
+        when (if (row.contextOnly) "context" else step.status) {
             "completed" -> Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
                 Icon(AF.Circle, null, tint = c.success, modifier = Modifier.matchParentSize())
                 Icon(AF.Check, null, tint = c.canvas, modifier = Modifier.size(12.dp))
@@ -119,12 +130,22 @@ private fun TaskPlanRow(row: PlanDisplayRow, animateActive: Boolean) {
                 })
             }
             "cancelled" -> Icon(AF.Cancel, null, tint = c.orange, modifier = Modifier.size(18.dp))
+            "removed" -> Icon(AF.Cancel, null, tint = c.secondary, modifier = Modifier.size(18.dp))
+            "context" -> Box(Modifier.size(18.dp))
             else -> Icon(AF.RadioButtonUnchecked, null, tint = c.secondary, modifier = Modifier.size(18.dp))
         }
         Text(step.content,
             style = CType.subheadline.copy(textDecoration = if (done) TextDecoration.LineThrough else TextDecoration.None),
-            color = if (done) c.secondary else c.text,
+            color = if (done || row.contextOnly) c.secondary else c.text,
             modifier = Modifier.weight(1f),
         )
     }
+}
+
+internal fun TaskPlanStatus.statusLabel() = when (this) {
+    TaskPlanStatus.Active -> R.string.task_plan_active
+    TaskPlanStatus.Pending -> R.string.task_plan_pending
+    TaskPlanStatus.Completed -> R.string.task_plan_done
+    TaskPlanStatus.Cancelled -> R.string.task_plan_cancelled
+    TaskPlanStatus.Removed -> R.string.task_plan_removed
 }

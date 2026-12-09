@@ -336,10 +336,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     internal val pendingChild = mutableStateListOf<String>()
     internal val childReceipts = androidx.compose.runtime.mutableStateMapOf<String,String>()
     internal val plan = SessionPlan()
+    private val loadedTaskPlan = LoadedTaskPlan()
+    internal val loadedPlan get() = if (currentSearchOwner()) loadedTaskPlan.history else LoadedPlan()
     // Keep the raw model/indexes for reconciliation. UI and search scroll against the same display projection.
     internal val transcript by derivedStateOf { messages.filterNot(ChatMsg::isTodoWriteReceipt) }
     private fun resetLivePanels() {
-        pendingChild.clear(); childReceipts.clear(); plan.reset()
+        pendingChild.clear(); childReceipts.clear(); plan.reset(); loadedTaskPlan.reset()
         livePlan = null; planBaseline = null
     }
     internal val delegateObservation = app.hermesandroid.sessions.DelegateObservation()
@@ -924,6 +926,11 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             if (!rebased) window.commit(accepted)
             if (!rebased) remainingOlder = accepted.remaining
             hasOlder = remainingOlder != 0L
+            // Only the normal window provides accepted raw rows and verifies the overlap. Search,
+            // offline cache, unattributed websocket state and alternate peers never reach this reducer.
+            if (!accepted.ownerAttested) loadedTaskPlan.reset(partial = true)
+            else if (older) loadedTaskPlan.prepend(accepted.rows, accepted.resolved, hasOlder)
+            else loadedTaskPlan.acceptTail(accepted.rows, accepted.resolved, hasOlder, joined = rebased)
             if (!hasOlder) pendingHistoryResults.clear()
             if (older) {
                 val known = messages.mapNotNullTo(HashSet()) { it.rowId?.let { id -> it.role to id } }

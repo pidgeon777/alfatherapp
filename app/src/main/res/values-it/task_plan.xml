@@ -12,7 +12,22 @@
     <string name="task_plan_expanded">Espanso</string>
     <string name="task_plan_collapsed">Compresso</string>
     <string name="task_plan_active">In corso</string>
-    <string name="task_plan_pending">In attesa</string>
+    <string name="task_plan_pending">Da fare</string>
     <string name="task_plan_done">Completata</string>
     <string name="task_plan_cancelled">Annullata</string>
+    <string name="task_plan_removed">Rimossa</string>
+    <string name="task_plan_scope">Ambito</string>
+    <string name="task_plan_scope_turn">Turno corrente o ultimo</string>
+    <string name="task_plan_scope_loaded">Conversazione caricata</string>
+    <string name="task_plan_order">Ordine</string>
+    <string name="task_plan_default_order">Predefinito: %1$s</string>
+    <string name="task_plan_order_plan">Ordine del piano</string>
+    <string name="task_plan_order_open">Da finire prima</string>
+    <string name="task_plan_order_newest">Più recenti prima</string>
+    <string name="task_plan_order_oldest">Più vecchie prima</string>
+    <string name="task_plan_filters">Filtra per stato</string>
+    <string name="task_plan_partial">Storico parziale</string>
+    <string name="task_plan_filtered">Nessuna attività corrisponde agli stati selezionati.</string>
+    <string name="task_plan_show_all">Mostra tutti gli stati</string>
+    <string name="task_plan_context_status">Attività padre per contesto · %1$s</string>
 </resources>

@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.hermesandroid.chat.ChatState
 import app.hermesandroid.chat.TaskPlanPosition
+import app.hermesandroid.chat.TaskPlanView
 import app.hermesandroid.login.LoginState
 import app.hermesandroid.net.EMPTY_OBJECT
 import app.hermesandroid.net.HermesClient
@@ -106,6 +107,12 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
         private set
     internal var taskPlanAutoExpand by mutableStateOf(store.taskPlanAutoExpand)
         private set
+    internal var taskPlanView by mutableStateOf(store.taskPlanView)
+        private set
+    internal fun changeTaskPlanView(view: TaskPlanView) {
+        store.taskPlanView = view
+        taskPlanView = view
+    }
     internal fun changeTaskPlanPosition(position: TaskPlanPosition) {
         store.taskPlanPosition = position
         taskPlanPosition = position

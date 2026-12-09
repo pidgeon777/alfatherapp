@@ -28,10 +28,14 @@ internal class LoadedTaskPlan {
     var history by mutableStateOf(LoadedPlan())
         private set
 
+    fun reset(partial: Boolean = false) {
+        evidence.clear(); evidenceIds.clear(); steps.clear(); tail = null
+        history = LoadedPlan(partial = partial)
+    }
+
     fun acceptTail(rows: List<JsonObject>, session: String?, older: Boolean, joined: Boolean) {
         if (!joined || session != tail) {
-            evidence.clear(); evidenceIds.clear(); steps.clear(); tail = session
-            history = LoadedPlan()
+            reset(); tail = session
         }
         add(rows, older, prepend = false)
     }

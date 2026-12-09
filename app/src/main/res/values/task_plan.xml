@@ -15,4 +15,19 @@
     <string name="task_plan_pending">Pending</string>
     <string name="task_plan_done">Completed</string>
     <string name="task_plan_cancelled">Cancelled</string>
+    <string name="task_plan_removed">Removed</string>
+    <string name="task_plan_scope">Scope</string>
+    <string name="task_plan_scope_turn">Current or last turn</string>
+    <string name="task_plan_scope_loaded">Loaded conversation</string>
+    <string name="task_plan_order">Order</string>
+    <string name="task_plan_default_order">Default: %1$s</string>
+    <string name="task_plan_order_plan">Plan order</string>
+    <string name="task_plan_order_open">Unfinished first</string>
+    <string name="task_plan_order_newest">Newest first</string>
+    <string name="task_plan_order_oldest">Oldest first</string>
+    <string name="task_plan_filters">Show statuses</string>
+    <string name="task_plan_partial">Partial history</string>
+    <string name="task_plan_filtered">No tasks match the selected statuses.</string>
+    <string name="task_plan_show_all">Show all statuses</string>
+    <string name="task_plan_context_status">Parent for context · %1$s</string>
 </resources>

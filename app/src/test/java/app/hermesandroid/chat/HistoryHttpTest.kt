@@ -59,6 +59,37 @@ class HistoryHttpTest {
         fail("condition not reached; requests=$requests")
     }
     @After fun close() { release.countDown(); if (::graph.isInitialized) { graph.scope.cancel(); graph.client.stop() }; server.close() }
+
+    private fun planFixture() {
+        total = 4
+        val todos = """[{"id":"first","content":"older plan","status":"pending"}]"""
+        fun quoted(s: String) = kotlinx.serialization.json.JsonPrimitive(s).toString()
+        render = { id -> when (id) {
+            2 -> """{"id":2,"session_id":"thread","role":"assistant","tool_calls":[{"id":"call","function":{"name":"todo_list","arguments":${quoted("""{"todos":$todos}""")}}}]}"""
+            3 -> """{"id":3,"session_id":"thread","role":"tool","tool_call_id":"call","content":${quoted("""{"todos":$todos,"revision":1}""")}}"""
+            else -> """{"id":$id,"session_id":"thread","role":"user","content":"fixture $id"}"""
+        } }
+    }
+
+    @Test fun loadedPlanUsesOlderPairsWithoutOpeningOrRequestingAnythingItself() {
+        planFixture(); start(2, 4)
+        graph.changeTaskPlanView(TaskPlanView(scope = TaskPlanScope.Loaded))
+        assertTrue(chat.loadedPlan.partial); assertTrue(chat.loadedPlan.entries.isEmpty())
+        assertEquals(1, requests.size)
+        chat.loadOlder(null); until { !chat.loadingOlder }
+        assertFalse(chat.loadedPlan.partial)
+        assertEquals("older plan", chat.loadedPlan.entries.single().step.content)
+        assertTrue(chat.plan.steps.isEmpty()); assertFalse(chat.plan.expanded)
+        assertEquals(2, requests.size)
+    }
+
+    @Test fun delayedOlderPlanResponseCannotSeedAnotherChat() {
+        planFixture(); start(2, 4)
+        pauseAt = 1; chat.loadOlder(null); until { requests.size == 2 }
+        chat.openNew(); release.countDown()
+        until { !chat.loadingOlder }
+        assertTrue(chat.loadedPlan.entries.isEmpty()); assertFalse(chat.loadedPlan.partial)
+    }
     @Test fun knownRemainderFromThisPageLimitsLastTap() {
         total = 10; exact = true; start(7, 120)
         chat.loadOlder(); until { !chat.loadingOlder && chat.messages.size > 7 }

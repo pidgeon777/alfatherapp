@@ -9,7 +9,7 @@ import kotlinx.serialization.json.*
 internal class HistoryWindow {
     data class Request(val offset: Long, val limit: Int, val older: Boolean)
     data class Page(val rows: List<JsonObject>, val remaining: Long?, val nextOffset: Long,
-                    val resolved: String?, val lastBoundary: Long?, val ids: List<Long>)
+                    val resolved: String?, val lastBoundary: Long?, val ids: List<Long>, val ownerAttested: Boolean)
     private var offset = 0L
     private var boundary: Long? = null
     private var resolved: String? = null
@@ -39,7 +39,7 @@ internal class HistoryWindow {
         val end = raw.size < q.limit
         require(!end || exact == null || exact == 0L)
         return Page(raw.take(n), exact ?: if (end) 0 else null, Math.addExact(q.offset, raw.size.toLong()), sid,
-            ids.firstOrNull(), ids.take(n))
+            ids.firstOrNull(), ids.take(n), owner == profile && !sid.isNullOrBlank())
     }
     private var newest: Long? = null
     /** Keep the oldest proven boundary when a tail notification adds rows above it. */

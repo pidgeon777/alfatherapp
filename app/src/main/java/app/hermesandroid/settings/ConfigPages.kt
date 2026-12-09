@@ -2,6 +2,10 @@ package app.hermesandroid.settings
 
 import app.hermesandroid.ui.shell.ScrollRule
 import app.hermesandroid.chat.TaskPlanPosition
+import app.hermesandroid.chat.TaskPlanOrder
+import app.hermesandroid.chat.TaskPlanScope
+import app.hermesandroid.chat.TaskPlanStatus
+import app.hermesandroid.chat.statusLabel
 import app.hermesandroid.ui.shell.LocalPageScrolled
 import app.hermesandroid.ui.shell.ReportScroll
 import androidx.compose.runtime.CompositionLocalProvider
@@ -27,6 +31,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -617,6 +622,32 @@ fun ChatSettingsPage(graph: AppGraph) {
             positions.indexOf(graph.taskPlanPosition)) { graph.changeTaskPlanPosition(positions[it]) }
         SwitchRow(stringResource(R.string.task_plan_auto_expand), stringResource(R.string.task_plan_auto_expand_help),
             graph.taskPlanAutoExpand, onChange = graph::changeTaskPlanAutoExpand)
+        val view = graph.taskPlanView
+        Picker(stringResource(R.string.task_plan_scope), view.scope.name, listOf(
+            TaskPlanScope.Turn.name to stringResource(R.string.task_plan_scope_turn),
+            TaskPlanScope.Loaded.name to stringResource(R.string.task_plan_scope_loaded),
+        )) { graph.changeTaskPlanView(view.copy(scope = TaskPlanScope.valueOf(it))) }
+        val orderNames = mapOf(
+            TaskPlanOrder.Plan to stringResource(R.string.task_plan_order_plan),
+            TaskPlanOrder.OpenFirst to stringResource(R.string.task_plan_order_open),
+            TaskPlanOrder.Newest to stringResource(R.string.task_plan_order_newest),
+            TaskPlanOrder.Oldest to stringResource(R.string.task_plan_order_oldest),
+        )
+        Picker(stringResource(R.string.task_plan_order), view.order?.name.orEmpty(),
+            listOf("" to stringResource(R.string.task_plan_default_order, orderNames.getValue(view.effectiveOrder))) +
+                orderNames.map { (order, title) -> order.name to title },
+        ) { graph.changeTaskPlanView(view.copy(order = it.takeIf(String::isNotEmpty)?.let(TaskPlanOrder::valueOf))) }
+        Help(stringResource(R.string.task_plan_filters))
+        for (status in TaskPlanStatus.entries) {
+            val checked = status in view.statuses
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .toggleable(checked, role = Role.Checkbox) { selected ->
+                    graph.changeTaskPlanView(view.copy(statuses = if (selected) view.statuses + status else view.statuses - status))
+                }, horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked, onCheckedChange = null)
+                Text(stringResource(status.statusLabel()), style = CType.subheadline, color = c.text)
+            }
+        }
     }
     HistorySettings(graph.store)
     Card(stringResource(R.string.configpages_vibration), AF.Vibration) {

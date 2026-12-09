@@ -13,14 +13,15 @@ internal data class PlanStep(val id: String, val content: String, val status: St
  * REST tail: tool.complete follows the durable append, but neither it nor todo.updated carries a
  * turn id. Only the canonical transcript can prove which admitted user owns the write. */
 internal class SessionPlan {
-    private data class Turn(val row: Long? = null, val steps: List<PlanStep> = emptyList())
+    private data class Turn(val row: Long? = null, val entries: List<LoadedPlanEntry> = emptyList())
     class LiveTurn internal constructor(val afterRow: Long?) {
         var row: Long? = null
     }
     data class WriteReceipt(val callId: String, val revision: Long, val steps: List<PlanStep>)
 
     private var turn by mutableStateOf(Turn())
-    val steps get() = turn.steps
+    val entries get() = turn.entries
+    val steps get() = entries.map(LoadedPlanEntry::step)
     var expanded by mutableStateOf(false)
         private set
     private val seenCalls = LinkedHashSet<String>()
@@ -74,6 +75,7 @@ internal class SessionPlan {
         var userScope = false
         val members = mutableSetOf<String>()
         var steps = emptyList<PlanStep>()
+        var observed = emptyMap<String, LoadedPlanEntry>()
         for ((i, message) in rows.withIndex()) {
             when (message.str("role")) {
                 "user" -> if (!isSteer(message)) { calls.clear(); userScope = i == anchor && row != null }
@@ -81,7 +83,7 @@ internal class SessionPlan {
                 "tool" -> {
                     val id = message.str("tool_call_id") ?: continue
                     val args = calls.remove(id) ?: continue
-                    val next = snapshot(message["content"].asObject()) ?: continue
+                    val next = todoResult(message) ?: continue
                     remember(id)
                     val before = baseline
                     if (before != null && (next.revision < before.revision ||
@@ -100,6 +102,13 @@ internal class SessionPlan {
                         members += next.steps.filter { it.id in touched && old[it.id] != it }.map(PlanStep::id)
                     }
                     val projected = next.steps.filter { it.id in members }
+                    observed = projected.associate { step ->
+                        val old = observed[step.id]
+                        step.id to if (old == null || old.step.status != step.status ||
+                            (step.status == "pending" || step.status == "in_progress") && old.step.content != step.content
+                        ) LoadedPlanEntry(step, message.str("id")?.toLongOrNull() ?: row ?: 0L, i)
+                        else old.copy(step = step)
+                    }
                     if (live && next.revision > acceptedRevision && (before == null || next.revision > before.revision) &&
                         receipts[id]?.let { it.revision == next.revision && it.steps == next.steps } == true) {
                         val previous = steps.associateBy(PlanStep::id)
@@ -112,11 +121,11 @@ internal class SessionPlan {
         knownRevision = baseline?.revision
         baseline?.revision?.let { acceptedRevision = maxOf(acceptedRevision, it) }
         val sameTurn = turn.row == row
-        val previouslyVisible = if (sameTurn) turn.steps.associateBy(PlanStep::id) else emptyMap()
+        val previouslyVisible = if (sameTurn) turn.entries.associate { it.step.id to it.step } else emptyMap()
         if (row != null && !sameTurn) expanded = false
         if (steps.any { step -> changedLive[step.id]?.let { !step.differsFrom(it) && step.differsFrom(previouslyVisible[step.id]) } == true }) expanded = true
         // Losing the anchor from a bounded tail or clearing the checklist is not a new turn.
-        turn = Turn(row ?: turn.row, steps)
+        turn = Turn(row ?: turn.row, steps.mapNotNull { observed[it.id] })
     }
 }
 

@@ -49,6 +49,7 @@ class DraftModelPickerUiTest {
     @Volatile private var httpCatalog: String? = null
     @Volatile private var httpModelInfo: String? = null
     @Volatile private var transcriptRows = ""
+    private var pageCanonicalFixture = false
     private var heldHistory = false
     private var contextFixture = false
     private var autoResumeContext = true
@@ -96,7 +97,16 @@ class DraftModelPickerUiTest {
             urls += request.url.encodedPath
             if (heldHistory && request.url.encodedPath.endsWith("/messages")) historyGate.await(15,java.util.concurrent.TimeUnit.SECONDS)
             return when(request.url.encodedPath) {
-                "/api/sessions/existing/messages" -> MockResponse.Builder().body("""{"session_id":"existing","profile":"default","messages":[$transcriptRows]}""").build()
+                "/api/sessions/existing/messages" -> {
+                    val raw = "[$transcriptRows]"
+                    val rows = if (pageCanonicalFixture) {
+                        val limit = request.url.queryParameter("limit")!!.toInt()
+                        val offset = request.url.queryParameter("offset")!!.toInt()
+                        val all = Json.parseToJsonElement(raw).jsonArray
+                        JsonArray(all.dropLast(offset).takeLast(limit)).toString()
+                    } else raw
+                    MockResponse.Builder().body("""{"session_id":"existing","profile":"default","messages":$rows}""").build()
+                }
                 "/api/model/options" -> httpCatalog?.let { MockResponse.Builder().body(it).build() } ?: MockResponse.Builder().code(404).build()
                 "/api/model/info" -> httpModelInfo?.let { MockResponse.Builder().body(it).build() } ?: MockResponse.Builder().code(404).build()
                 "/api/auth/ws-ticket" -> MockResponse.Builder().body("""{"ticket":"fixture"}""").build()
@@ -514,9 +524,97 @@ class DraftModelPickerUiTest {
         event("todo.updated", "old-runtime", """{"todos":$rows,"revision":$revision}""")
     }
 
-    private fun storedTodo(id: Int, name: String, args: String, result: String): String {
+    private fun storedTodo(id: Int, name: String, args: String, result: String, physical: String? = null): String {
         val call = "todo-$id"
-        return """{"id":$id,"role":"assistant","tool_calls":[{"id":"$call","type":"function","function":{"name":"$name","arguments":${JsonPrimitive(args)}}}]},{"id":${id+1},"role":"tool","tool_call_id":"$call","content":${JsonPrimitive(result)}}"""
+        val owner = physical?.let { ",\"session_id\":${JsonPrimitive(it)}" }.orEmpty()
+        return """{"id":$id$owner,"role":"assistant","tool_calls":[{"id":"$call","type":"function","function":{"name":"$name","arguments":${JsonPrimitive(args)}}}]},{"id":${id+1}$owner,"role":"tool","tool_call_id":"$call","content":${JsonPrimitive(result)}}"""
+    }
+
+    @Test fun loadedPlanRepresentsFilteredEmptyAndRestoresWithoutChangingDisclosureOrComposer() {
+        authority=false; contextFixture=true; mount(); drawer=false
+        transcriptRows = """{"id":1,"session_id":"existing","role":"user","content":"first"},${storedTodo(2,"todo_list","""{"todos":$planRows}""","""{"todos":$planRows,"revision":1}""","existing")},{"id":4,"session_id":"existing","role":"user","content":"current"}"""
+        val s = graph.chat
+        s.open("existing", "Thread"); pending("subagent.list")
+        s.draft = "untouched draft"
+        await("latest turn has no card") { s.messages.lastOrNull()?.rowId == 4L }
+        assertTrue(s.plan.steps.isEmpty()); assertFalse(hasText("Task plan"))
+        val reads = urls.count { it.endsWith("/messages") }
+        graph.changeTaskPlanView(TaskPlanView(scope = TaskPlanScope.Loaded, statuses = emptySet()))
+        await("visible filtered empty state") { measureRows(); hasText("No tasks match the selected statuses.") }
+        assertFalse(s.plan.expanded)
+        tap("Show all statuses")
+        await("restored statuses without opening") { measureRows(); hasText("0/2") }
+        assertFalse(s.plan.expanded)
+        tap("Expand task plan")
+        graph.changeTaskPlanPosition(TaskPlanPosition.Top)
+        await("single moved card, still open") { measureRows(); hasText("child step") }
+        assertTrue(s.plan.expanded); assertEquals("untouched draft", s.draft)
+        assertEquals(reads, urls.count { it.endsWith("/messages") })
+    }
+
+    @Test fun loadedPlanAndVisibleTranscriptDeduplicateLiveRestReconnectAndPrepend() {
+        authority = false; contextFixture = true; pageCanonicalFixture = true; mount(); drawer = false
+        val s = graph.chat
+        val write = """{"todos":$planRows}"""
+        val result = """{"todos":$planRows,"revision":1}"""
+        fun message(id: Int, role: String, text: String) = """{"id":$id,"role":"$role","session_id":"existing","content":${JsonPrimitive(text)}}"""
+        fun pair(id: Int, name: String, args: String, out: String) = storedTodo(id, name, args, out, "existing")
+        fun visibleTools() = s.transcript.filter { it.role == Role.Tool }.map { it.toolId }
+        fun widgets() = tree().count { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == "child step" } }
+        transcriptRows = message(1, "user", "same question")
+        graph.changeTaskPlanView(TaskPlanView(scope = TaskPlanScope.Loaded))
+        s.open("existing", "Thread"); pending("subagent.list")
+        await("opening proof") { s.messages.any { it.rowId == 1L } }
+        event("message.start", "old-runtime", """{"turn_id":"synthetic-turn"}""")
+        event("tool.start", "old-runtime", """{"tool_id":"todo-2","name":"todo_list","args":$write}""")
+        await("live tool admitted only once") { s.messages.singleOrNull { it.toolId == "todo-2" }?.done == false }
+        val liveKey = s.messages.single { it.toolId == "todo-2" }.key
+        transcriptRows += "," + pair(2, "todo_list", write, result)
+        todoComplete("todo-2", write, planRows, 1)
+        await("canonical plan proved after live receipt") { s.loadedPlan.entries.size == 2 }
+        assertEquals(liveKey, s.messages.single { it.toolId == "todo-2" }.key)
+        assertFalse("successful write is absent from visible transcript", "todo-2" in visibleTools())
+        tap("Expand task plan"); await("one rendered child") { measureRows(); widgets() == 1 }
+
+        event("message.delta", "old-runtime", """{"text":"streamed segment"}""")
+        await("live segment present") { s.transcript.any { it.text == "streamed segment" } }
+        transcriptRows += "," + listOf(message(4, "assistant", "streamed segment"),
+            message(5, "user", "same question"), message(6, "assistant", "same answer"),
+            message(7, "assistant", "same answer"), pair(8, "todo_list", "{}", result),
+            pair(10, "todo_list", write, """{"error":"rejected"}"""),
+            pair(12, "tool_call", """{"calls":[{"name":"todo"},{"name":"terminal"}]}""", "mixed result"),
+            pair(14, "fixture", "{}", "other tool result")).joinToString(",")
+        fun assertTimeline() {
+            assertEquals(listOf(1L, 4L, 5L, 6L, 7L), s.transcript.mapNotNull { it.rowId })
+            assertEquals(listOf("todo-8", "todo-10", "todo-12", "todo-14"), visibleTools())
+            assertEquals(listOf("same question", "streamed segment", "same question", "same answer", "same answer"),
+                s.transcript.filter { it.role != Role.Tool }.map { it.text })
+            assertEquals(1, s.messages.count { it.toolId == "todo-2" && it.result == result })
+            assertEquals(listOf("verify fixture", "child step"), s.loadedPlan.entries.map { it.step.content })
+        }
+        event("sessions.changed", "", "{}")
+        await("visible foreign tool persisted") { "todo-14" in visibleTools() }
+        assertTimeline()
+        val reads = urls.count { it.endsWith("/messages") }
+        todoComplete("todo-2", write, planRows, 1)
+        event("sessions.changed", "", "{}")
+        await("replayed tail fetched") { urls.count { it.endsWith("/messages") } > reads }
+        val epoch = graph.connectedEpoch; graph.client.stop(); graph.client.start()
+        await("same chat reattached") { graph.connectedEpoch > epoch && calls["session.resume"].orEmpty().size >= 2 && s.runtimeId == "old-runtime" }
+        assertTimeline()
+
+        graph.store.historyOpen = 13 // reopen at the tool result (row 3), not its call (row 2)
+        s.close(); s.open("existing", "Thread")
+        await("split result in a partial opening window") { !s.offline && "todo-14" in visibleTools() && s.loadedPlan.partial }
+        assertTrue(s.loadedPlan.entries.isEmpty())
+        val anchor = s.transcript.first { it.rowId == 4L }.key
+        s.loadOlder(null)
+        await("overlap and prepend reconcile the split pair") { !s.loadingOlder && s.loadedPlan.entries.size == 2 }
+        assertTimeline(); assertEquals(1, s.transcript.indexOfFirst { it.key == anchor })
+        assertFalse(s.loadedPlan.partial); assertFalse(s.plan.expanded)
+        tap("Expand task plan"); await("one child after replay and prepend") { measureRows(); widgets() == 1 }
+        s.openNew(); await("no previous plan in new chat") { measureRows(); !hasText("Task plan") }
+        assertTrue(s.loadedPlan.entries.isEmpty()); assertTrue(s.transcript.isEmpty())
     }
 
     @Test fun onePlanMovesOutsideTranscriptAndKeepsManualDisclosure() {
