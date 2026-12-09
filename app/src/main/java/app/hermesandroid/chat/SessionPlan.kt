@@ -77,13 +77,7 @@ internal class SessionPlan {
         for ((i, message) in rows.withIndex()) {
             when (message.str("role")) {
                 "user" -> if (!isSteer(message)) { calls.clear(); userScope = i == anchor && row != null }
-                "assistant" -> for (entry in (message["tool_calls"] as? JsonArray).orEmpty()) {
-                    val call = entry.obj() ?: continue
-                    val id = call.str("id")?.takeIf(String::isNotBlank) ?: continue
-                    val fn = call["function"].obj() ?: continue
-                    val args = todoArguments(fn.str("name"), fn["arguments"].asObject()) ?: continue
-                    calls[id] = args
-                }
+                "assistant" -> calls.putAll(todoCalls(message))
                 "tool" -> {
                     val id = message.str("tool_call_id") ?: continue
                     val args = calls.remove(id) ?: continue
@@ -128,7 +122,7 @@ internal class SessionPlan {
 
 private fun PlanStep.differsFrom(previous: PlanStep?) = content != previous?.content || status != previous?.status
 
-private fun isSteer(row: JsonObject) = row.str("display_kind") == ChatState.STEER_MARK ||
+internal fun isSteer(row: JsonObject) = row.str("display_kind") == ChatState.STEER_MARK ||
     row.str("content")?.startsWith("[OUT-OF-BAND USER MESSAGE") == true
 
 internal fun ordinaryUser(row: JsonObject) = row.str("role") == "user" &&
@@ -154,7 +148,17 @@ private fun todoArguments(name: String?, args: JsonObject?): JsonObject? {
     return when (entry.str("name")?.trim()) { "todo_list", "todo" -> arguments; else -> null }
 }
 
-private data class TodoSnapshot(val revision: Long, val steps: List<PlanStep>)
+internal fun todoCalls(message: JsonObject): List<Pair<String, JsonObject>> =
+    (message["tool_calls"] as? JsonArray).orEmpty().mapNotNull { entry ->
+        val call = entry.obj() ?: return@mapNotNull null
+        val id = call.str("id")?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+        val fn = call["function"].obj() ?: return@mapNotNull null
+        val args = todoArguments(fn.str("name"), fn["arguments"].asObject()) ?: return@mapNotNull null
+        id to args
+    }
+
+internal data class TodoSnapshot(val revision: Long, val steps: List<PlanStep>)
+internal fun todoResult(message: JsonObject) = snapshot(message["content"].asObject())
 private val todoStatuses = setOf("pending", "in_progress", "completed", "cancelled")
 private fun snapshot(value: JsonObject?): TodoSnapshot? {
     if (value == null || "error" in value || "errors" in value || (value["success"] as? JsonPrimitive)?.booleanOrNull == false) return null
