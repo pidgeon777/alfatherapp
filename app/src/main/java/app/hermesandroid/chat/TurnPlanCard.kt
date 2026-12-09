@@ -1,32 +1,45 @@
 package app.hermesandroid.chat
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.hermesandroid.R
+import app.hermesandroid.ui.icons.AF
 import app.hermesandroid.ui.theme.C
 import app.hermesandroid.ui.theme.CType
 import app.hermesandroid.ui.theme.Radii
+import app.hermesandroid.ui.theme.reducedMotion
 
 @Composable
 internal fun TurnPlanCard(plan: SessionPlan) {
     val steps = plan.steps
     if (steps.isEmpty()) return
     val c = C.colors
-    val byId = steps.associateBy(PlanStep::id)
     val expanded = plan.expanded
     val action = stringResource(if (expanded) R.string.task_plan_collapse else R.string.task_plan_expand)
     val state = stringResource(if (expanded) R.string.task_plan_expanded else R.string.task_plan_collapsed)
@@ -48,30 +61,70 @@ internal fun TurnPlanCard(plan: SessionPlan) {
                 }
                 Text(if (expanded) "▴" else "▾", color = c.secondary, modifier = Modifier.clearAndSetSemantics {})
             }
-            if (expanded) Column(
-                Modifier.fillMaxWidth().heightIn(max = 164.dp).verticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                steps.forEach { step ->
-                    var depth = 0
-                    var parent = step.parent
-                    while (parent != null && depth < 4) {
-                        val node = byId[parent] ?: break
-                        depth++
-                        parent = node.parent
-                    }
-                    Row(Modifier.fillMaxWidth().padding(start = (depth * 12).dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val status = when (step.status) {
-                            "in_progress" -> R.string.task_plan_active
-                            "completed" -> R.string.task_plan_done
-                            "cancelled" -> R.string.task_plan_cancelled
-                            else -> R.string.task_plan_pending
+            if (expanded) {
+                val rows = remember(steps) { taskPlanForest(steps) }
+                val list = rememberLazyListState()
+                val reduceMotion = reducedMotion()
+                LazyColumn(
+                    Modifier.fillMaxWidth().heightIn(max = 164.dp),
+                    state = list,
+                    contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(rows, key = { it.step.id }) { row ->
+                        val visible by remember(list, row.step.id) {
+                            derivedStateOf {
+                                val layout = list.layoutInfo
+                                layout.visibleItemsInfo.any {
+                                    it.key == row.step.id && it.offset < layout.viewportEndOffset &&
+                                        it.offset + it.size > layout.viewportStartOffset
+                                }
+                            }
                         }
-                        Text(stringResource(status), style = CType.caption, color = c.secondary)
-                        Text(step.content, style = CType.subheadline, color = c.text, modifier = Modifier.weight(1f))
+                        TaskPlanRow(row, row.step.status == "in_progress" && !reduceMotion && visible)
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TaskPlanRow(row: PlanDisplayRow, animateActive: Boolean) {
+    val c = C.colors
+    val step = row.step
+    val done = step.status == "completed"
+    val label = stringResource(when (step.status) {
+        "completed" -> R.string.task_plan_done
+        "in_progress" -> R.string.task_plan_active
+        "cancelled" -> R.string.task_plan_cancelled
+        else -> R.string.task_plan_pending
+    })
+    Row(
+        Modifier.fillMaxWidth().padding(start = (row.depth.coerceAtMost(4) * 12).dp)
+            .semantics(mergeDescendants = true) { stateDescription = label },
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        when (step.status) {
+            "completed" -> Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+                Icon(AF.Circle, null, tint = c.success, modifier = Modifier.matchParentSize())
+                Icon(AF.Check, null, tint = c.canvas, modifier = Modifier.size(12.dp))
+            }
+            "in_progress" -> {
+                val rotation = if (animateActive) rememberInfiniteTransition(label = "active task").animateFloat(
+                    0f, 360f, infiniteRepeatable(tween(4200, easing = LinearEasing)), label = "task spin",
+                ) else null
+                Icon(AF.Sync, null, tint = c.accent, modifier = Modifier.size(18.dp).graphicsLayer {
+                    rotationZ = rotation?.value ?: 0f
+                })
+            }
+            "cancelled" -> Icon(AF.Cancel, null, tint = c.orange, modifier = Modifier.size(18.dp))
+            else -> Icon(AF.RadioButtonUnchecked, null, tint = c.secondary, modifier = Modifier.size(18.dp))
+        }
+        Text(step.content,
+            style = CType.subheadline.copy(textDecoration = if (done) TextDecoration.LineThrough else TextDecoration.None),
+            color = if (done) c.secondary else c.text,
+            modifier = Modifier.weight(1f),
+        )
     }
 }

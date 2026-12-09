@@ -293,6 +293,7 @@ class DraftModelPickerUiTest {
     }
     private fun measureRows() { roots(host.get().window.decorView).forEach { it.measureAndLayoutForTest() } }
     private fun hasText(text: String) = tree().any { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == text } }
+    private fun hasPlanStatus(status: String) = tree().any { it.config.getOrNull(SemanticsProperties.StateDescription) == status }
     @Test fun sidecarMenuAndRingJoinTheBlockedAutomaticRead() {
         authority=false; contextFixture=true; httpCatalog=catalog; mount()
         graph.chat.open("existing","Existing"); drawer=false
@@ -594,7 +595,7 @@ class DraftModelPickerUiTest {
         todoComplete("todo-12", write, planRows, 2)
         await("visible compact plan") { measureRows(); hasText("0/2") && hasText("verify fixture") }
         assertFalse(hasText("child step")); tap("Expand task plan")
-        await("expanded plan") { measureRows(); hasText("child step") && hasText("Pending") }
+        await("expanded plan") { measureRows(); hasText("child step") && hasPlanStatus("Pending") }
         event("message.start","old-runtime","""{"turn_id":"plan-turn"}""") // replay, not an admission
         event("todo.updated","old-runtime","""{"revision":1,"todos":[]}""");repeat(6){tick()}
         assertTrue(hasText("child step")); tap("Collapse task plan")
@@ -603,6 +604,31 @@ class DraftModelPickerUiTest {
         todoComplete("todo-14", """{"todos":[]}""", "[]", 3)
         await("clear complete plan") { measureRows(); !hasText("verify fixture") && s.plan.steps.isEmpty() }
         assertEquals("untouched",s.draft)
+    }
+
+    @Test fun nestedPlanRendersCanonicalStateAndOneAccessibleStatusPerRow() {
+        authority=false; contextFixture=true; mount(); drawer=false
+        val rows="""[{"id":"c","parent":"p","content":"child active","status":"in_progress"},{"id":"g","parent":"c","content":"grand cancelled","status":"cancelled"},{"id":"p","content":"parent complete","status":"completed"},{"id":"o","parent":"historical","content":"orphan waiting","status":"pending"}]"""
+        val write="""{"todos":$rows}"""
+        transcriptRows="""{"id":11,"role":"user","content":"nested turn"},${storedTodo(12,"todo_list",write,"""{"todos":$rows,"revision":1}""")}"""
+        val s=graph.chat; s.open("existing","Thread"); pending("subagent.list")
+        await("nested plan exists") { s.plan.steps.size == 4 }
+        tap("Expand task plan")
+        fun node(status: String) = tree().filter { it.config.getOrNull(SemanticsProperties.StateDescription) == status }.toList().single()
+        await("all four status labels") { measureRows(); tree().count { it.config.getOrNull(SemanticsProperties.StateDescription) in setOf("Completed", "In progress", "Cancelled", "Pending") } == 4 }
+        assertTrue(node("Completed").boundsInRoot.top < node("In progress").boundsInRoot.top)
+        assertTrue(node("In progress").boundsInRoot.top < node("Cancelled").boundsInRoot.top)
+        assertTrue(node("Pending").boundsInRoot.top > node("Cancelled").boundsInRoot.top)
+
+        val next=rows.replace("child active", "child updated").replace("in_progress", "completed")
+            .replace("parent complete", "parent active").replace("\"parent active\",\"status\":\"completed\"", "\"parent active\",\"status\":\"in_progress\"")
+        val changed="""{"todos":$next}"""
+        transcriptRows += ","+storedTodo(14,"todo_list",changed,"""{"todos":$next,"revision":2}""")
+        todoComplete("todo-14", changed, next, 2)
+        await("independent parent and child status update") {
+            measureRows(); s.plan.steps.associate { it.id to it.status }.let { it["p"] == "in_progress" && it["c"] == "completed" } && hasText("child updated")
+        }
+        assertTrue(node("In progress").boundsInRoot.top < node("Completed").boundsInRoot.top)
     }
 
     @Test fun latestTurnAloneOwnsPlanAfterReopenIncludingWrappedWrites() {
@@ -636,7 +662,7 @@ class DraftModelPickerUiTest {
         val s=graph.chat; s.open("existing","Thread"); pending("subagent.list")
         await("merged turn plan") { s.plan.steps.map { it.content to it.status } == listOf("parent work" to "completed","child work" to "cancelled") }
         await("compact completed count") { measureRows(); hasText("1/2") }; tap("Expand task plan")
-        await("status labels") { measureRows(); hasText("Cancelled") && hasText("Completed") }
+        await("status labels") { measureRows(); hasPlanStatus("Cancelled") && hasPlanStatus("Completed") }
         val raw = s.messages.filter { it.role == Role.Tool }
         assertEquals(8, raw.size)
         assertEquals(listOf("todo-11","todo-13","todo-15","todo-17"), s.transcript.filter { it.role == Role.Tool }.map { it.toolId })
