@@ -1,6 +1,6 @@
 package app.hermesandroid.chat
 
-internal data class PlanDisplayRow(val step: PlanStep, val depth: Int)
+internal data class PlanDisplayRow(val step: PlanStep, val depth: Int, val contextOnly: Boolean = false)
 
 /** Project only turn members. Retain canonical order within each sibling group and among roots. */
 internal fun taskPlanForest(steps: List<PlanStep>): List<PlanDisplayRow> {

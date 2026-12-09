@@ -5,6 +5,10 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import app.hermesandroid.chat.TaskPlanPosition
+import app.hermesandroid.chat.TaskPlanOrder
+import app.hermesandroid.chat.TaskPlanScope
+import app.hermesandroid.chat.TaskPlanStatus
+import app.hermesandroid.chat.TaskPlanView
 import java.security.KeyStore
 import java.util.UUID
 import javax.crypto.Cipher
@@ -233,6 +237,20 @@ class Store(context: Context, private val encrypted: Boolean = true) {
     internal var taskPlanAutoExpand: Boolean
         get() = settings.getBoolean("taskPlanAutoExpand", false)
         set(v) = settings.edit().putBoolean("taskPlanAutoExpand", v).apply()
+    internal var taskPlanView: TaskPlanView
+        get() {
+            val storedScope = settings.getString("taskPlan.scope", null)
+            val storedOrder = settings.getString("taskPlan.order", null)
+            val excluded = settings.getStringSet("taskPlan.excluded", emptySet()).orEmpty()
+            return TaskPlanView(
+                TaskPlanScope.entries.firstOrNull { it.name == storedScope } ?: TaskPlanScope.Turn,
+                TaskPlanOrder.entries.firstOrNull { it.name == storedOrder },
+                TaskPlanStatus.all.filterNot { it.wire in excluded }.toSet(),
+            )
+        }
+        set(v) = settings.edit().putString("taskPlan.scope", v.scope.name)
+            .putString("taskPlan.order", v.order?.name)
+            .putStringSet("taskPlan.excluded", (TaskPlanStatus.all - v.statuses).mapTo(hashSetOf()) { it.wire }).apply()
     private val observedDrawer = androidx.compose.runtime.mutableStateOf(app.hermesandroid.sessions.DrawerAppearance(
             app.hermesandroid.sessions.DrawerLayout.fromId(settings.getString("drawer.layout", null)),
             settings.getBoolean("drawer.modelPhase", false), settings.getBoolean("drawer.activityCount", false),

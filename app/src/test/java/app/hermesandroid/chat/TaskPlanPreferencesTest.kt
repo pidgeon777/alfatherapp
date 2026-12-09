@@ -13,6 +13,24 @@ import org.robolectric.annotation.Config
 class TaskPlanPreferencesTest {
     private fun reopen() = Store(RuntimeEnvironment.getApplication(), encrypted = false)
 
+    @Test fun scopeOrderAndStatusFiltersSurviveReopenIndependently() {
+        val defaults = reopen().taskPlanView
+        assertEquals(TaskPlanScope.Turn, defaults.scope)
+        assertEquals(TaskPlanOrder.Plan, defaults.effectiveOrder)
+        assertEquals(TaskPlanStatus.entries.toSet(), defaults.statuses)
+        reopen().taskPlanView = defaults.copy(scope = TaskPlanScope.Loaded, statuses = emptySet())
+        val history = reopen().taskPlanView
+        assertEquals(TaskPlanOrder.OpenFirst, history.effectiveOrder)
+        assertEquals(emptySet<TaskPlanStatus>(), history.statuses)
+        reopen().taskPlanView = history.copy(order = TaskPlanOrder.Plan)
+        assertEquals(TaskPlanOrder.Plan, reopen().taskPlanView.effectiveOrder)
+        reopen().taskPlanView = reopen().taskPlanView.copy(scope = TaskPlanScope.Turn, order = TaskPlanOrder.Oldest)
+        val turn = reopen().taskPlanView
+        assertEquals(TaskPlanOrder.Oldest, turn.effectiveOrder)
+        assertEquals(TaskPlanScope.Turn, turn.scope)
+        assertTrue(turn.statuses.isEmpty())
+    }
+
     @Test fun existingSettingsWithoutPlanKeysKeepOriginalDefaults() {
         val existing = reopen()
         existing.chatAutoScroll = false

@@ -4,6 +4,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TaskPlanHierarchyTest {
+    @org.junit.Test fun ordersWholeBranchesAndCountsOnlyMatchingRows() {
+        fun entry(id: String, status: String, order: Int, parent: String? = null) =
+            LoadedPlanEntry(PlanStep(id, id, status, parent), order.toLong(), order)
+        val entries = listOf(entry("done", "completed", 3), entry("parent", "completed", 2),
+            entry("child", "in_progress", 5, "parent"), entry("pending", "pending", 4),
+            entry("cancelled", "cancelled", 1), entry("removed", "removed", 6))
+        fun ids(order: TaskPlanOrder) = projectTaskPlan(entries, order, TaskPlanStatus.entries.toSet()).rows.map { it.step.id }
+        org.junit.Assert.assertEquals(listOf("done", "parent", "child", "pending", "cancelled", "removed"), ids(TaskPlanOrder.Plan))
+        org.junit.Assert.assertEquals(listOf("parent", "child", "pending", "done", "cancelled", "removed"), ids(TaskPlanOrder.OpenFirst))
+        org.junit.Assert.assertEquals(listOf("removed", "parent", "child", "pending", "done", "cancelled"), ids(TaskPlanOrder.Newest))
+        org.junit.Assert.assertEquals(listOf("cancelled", "parent", "child", "done", "pending", "removed"), ids(TaskPlanOrder.Oldest))
+        val selected = projectTaskPlan(entries, TaskPlanOrder.OpenFirst, setOf(TaskPlanStatus.Active, TaskPlanStatus.Cancelled))
+        org.junit.Assert.assertEquals(listOf("parent", "child", "cancelled"), selected.rows.map { it.step.id })
+        org.junit.Assert.assertTrue(selected.rows.first().contextOnly)
+        org.junit.Assert.assertEquals(1, selected.rows[1].depth)
+        org.junit.Assert.assertEquals(2, selected.total)
+        org.junit.Assert.assertEquals(0, selected.completed)
+        org.junit.Assert.assertTrue(projectTaskPlan(entries, TaskPlanOrder.Plan, emptySet()).rows.isEmpty())
+    }
     private fun step(id: String, parent: String? = null, status: String = "pending") = PlanStep(id, id, status, parent)
 
     @Test fun descendantsFollowParentsWithoutChangingSiblingOrderOrStatus() {
