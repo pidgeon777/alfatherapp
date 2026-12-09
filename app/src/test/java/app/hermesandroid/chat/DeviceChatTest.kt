@@ -6,6 +6,7 @@ import app.hermesandroid.AppGraph
 import app.hermesandroid.HermesApp
 import app.hermesandroid.net.HermesEvent
 import app.hermesandroid.net.Store
+import app.hermesandroid.net.bindFixtureTicket
 import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.*
@@ -35,7 +36,9 @@ class DeviceChatTest {
                 }
             }
         }
-        AppGraph(app, Store(context).apply { activeId = "A" })
+        AppGraph(app, Store(context, encrypted = false).apply {
+            activeId = "A"; baseUrl = "http://127.0.0.1:1"; username = "fixture"; password = "fixture"
+        })
     }
     private val chat get() = graph.chat
     @After fun stop() { graph.client.stop(); graph.scope.cancel() }
@@ -53,6 +56,7 @@ class DeviceChatTest {
             override fun cancel() {}
         }
         graph.client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.set(graph.client, socket)
+        graph.client.bindFixtureTicket(graph.store)
         graph.client.connected.value = true
     }
     private fun calls(method: String) = frames.filter { it["method"].toString() == "\"$method\"" }

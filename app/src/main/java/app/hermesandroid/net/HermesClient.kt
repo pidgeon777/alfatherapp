@@ -14,12 +14,15 @@ import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -143,7 +146,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     /** Single consumer (AppGraph); unlimited so streamed deltas are never dropped. */
     val inbox = Channel<Any>(Channel.UNLIMITED)
     internal data class AuthenticatedOrigin(val device: String, val origin: String, val principal: String)
-    internal var authenticatedOrigin  : AuthenticatedOrigin? = null
+    @Volatile internal var authenticatedOrigin: AuthenticatedOrigin? = null
         private set
     private fun origin() = store.activeId.let { id -> store.recordingPrincipal(id)?.let { AuthenticatedOrigin(id,base,it) } }
     private var checkedAt = -1L
@@ -172,17 +175,34 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     @Volatile private var wantConnected = false
     private var connectJob: Job? = null
     private var pingJob: Job? = null
+    private data class UnattributedTicket(val socket: WebSocket, val owner: Job, val dashboard: String, val endpoint: String)
+    @Volatile private var unattributedTicket: UnattributedTicket? = null
 
     init {
-        // Never retroactively assign a ready socket to a principal that arrived after its ticket.
         scope.launch {
-            kotlinx.coroutines.flow.combine(connected, store.identityChanges) { live, _ -> live }
-                .collect { live ->
-                    if (live && connected.value && authenticatedOrigin == null && origin() != null) {
-                        stop(); start()
-                    }
-                }
+            kotlinx.coroutines.flow.combine(connected, store.identityChanges) { _, _ -> Unit }
+                .collect { rotateUnattributedTicket() }
         }
+    }
+
+    @Synchronized private fun rotateUnattributedTicket(expected: UnattributedTicket? = null) {
+        val ticket = unattributedTicket ?: return
+        if (expected != null && expected !== ticket) return
+        if (!wantConnected || !connected.value || ws !== ticket.socket || connectJob !== ticket.owner) return
+        if (store.activeId != ticket.dashboard || base != ticket.endpoint) {
+            unattributedTicket = null
+            return
+        }
+        val principal = origin() ?: return
+        if (principal.device != ticket.dashboard || principal.origin != ticket.endpoint || pending.isNotEmpty()) return
+
+        // Never re-label an existing socket, or retry its RPCs. Keep the start/stop owner's
+        // demand and rotate only this ticket, after calls already sent on it have drained.
+        connectJob?.cancel()
+        connectJob = null
+        ticket.socket.close(1000, null)
+        dropSocket(ticket.socket)
+        ensureConnect(principal)
     }
 
     private val base get() = store.baseUrl.trimEnd('/')
@@ -315,35 +335,55 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
 
     // ---- WebSocket ----
 
-    fun start() {
+    @Synchronized fun start() {
         wantConnected = true
-        if (ws == null && connectJob?.isActive != true) connectJob = scope.launch { connectLoop() }
+        ensureConnect()
     }
 
-    fun stop() {
+    // Called with the lifecycle monitor held; publish the owner before it can open a socket.
+    private fun ensureConnect(replacement: AuthenticatedOrigin? = null) {
+        if (wantConnected && ws == null && connectJob?.isActive != true) {
+            val job = scope.launch(start = CoroutineStart.LAZY) { connectLoop(replacement) }
+            connectJob = job
+            job.start()
+        }
+    }
+
+    @Synchronized fun stop() {
         wantConnected = false
-        connectJob?.cancel()
+        val owner = connectJob
+        connectJob = null
+        owner?.cancel()
         ws?.close(1000, null)
         dropSocket(ws)
     }
 
-    private suspend fun connectLoop() {
+    private suspend fun connectLoop(replacement: AuthenticatedOrigin?) {
+        val owner = currentCoroutineContext().job
         var attempt = 0
-        while (wantConnected && ws == null && scope.isActive) {
+        while (synchronized(this) { wantConnected && connectJob === owner && ws == null } && owner.isActive) {
             try {
-                openSocket()
-                lastError.value = null
-                if (authenticatedOrigin != null) authRefused.value = false
-                return
+                openSocket(owner, replacement)
+                synchronized(this) {
+                    if (connectJob !== owner) return
+                    if (ws != null) {
+                        lastError.value = null
+                        if (authenticatedOrigin != null) authRefused.value = false
+                        return
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                lastError.value = e.message ?: e.toString()
-                if (e is HttpError && e.code in setOf(401, 403)) authRefused.value = true
-                android.util.Log.w("HermesClient", "connect attempt $attempt failed: ${lastError.value}")
-                val half = ws
-                half?.cancel()
-                dropSocket(half)
+                synchronized(this) {
+                    if (connectJob !== owner) return
+                    lastError.value = e.message ?: e.toString()
+                    if (e is HttpError && e.code in setOf(401, 403)) authRefused.value = true
+                    android.util.Log.w("HermesClient", "connect attempt $attempt failed: ${lastError.value}")
+                    val half = ws
+                    half?.cancel()
+                    dropSocket(half)
+                }
                 // ponytail: always uses the foreground cap (8 s); add the 60 s background cap with a background service
                 val delayMs = max(500.0, min(8_000.0, 1_000.0 * 2.0.pow(attempt)) * Random.nextDouble(0.5, 1.0))
                 attempt++
@@ -352,32 +392,43 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
         }
     }
 
-    private suspend fun openSocket() {
+    private suspend fun openSocket(owner: Job, replacement: AuthenticatedOrigin?) {
         val dashboard = store.activeId
-        sessionAuthority = false
         val identity = origin()
         val endpoint = base
+        if (replacement != null && replacement != identity) throw CancellationException("Replacement origin changed")
         val ticket = rest("POST", "/api/auth/ws-ticket", dashboard = dashboard).obj()?.str("ticket") ?: throw IOException(tr(R.string.hermesclient_no_ticket))
-        if (endpoint != base || identity != origin()) throw IOException(tr(R.string.hermesclient_connection_lost))
         val gate = CompletableDeferred<Unit>()
-        ready = gate
         val url = "$endpoint/api/ws?ticket=" + URLEncoder.encode(ticket, "UTF-8")
-        // The host plugin tells its clients apart by this header (reply-source filtering); the name is its protocol.
-        val socket = wsHttp.newWebSocket(Request.Builder().url(url).header("X-Conduit-Client", "conduit").build(), Listener())
-        ws = socket
+        val socket = synchronized(this) {
+            if (!wantConnected || connectJob !== owner || !owner.isActive) throw CancellationException("Connection owner changed")
+            if (dashboard != store.activeId || endpoint != base || identity != origin()) throw IOException(tr(R.string.hermesclient_connection_lost))
+            check(ws == null)
+            sessionAuthority = false
+            ready = gate
+            // Hold the lifecycle monitor until ws is assigned so an early callback cannot lose gateway.ready.
+            // The host plugin distinguishes clients by this header (reply-source filtering).
+            wsHttp.newWebSocket(Request.Builder().url(url).header("X-Conduit-Client", "conduit").build(), Listener()).also { ws = it }
+        }
         // A timeout must be an IOException: withTimeout's TimeoutCancellationException is a CancellationException, and
         // connectLoop rethrows those, so the loop died silently and the app sat on "Reconnecting…" for good.
         withTimeoutOrNull(15_000) { gate.await() } ?: throw IOException(tr(R.string.hermesclient_no_answer_connecting))
-        val caps = call("client.capabilities", buildJsonObject { put("server_requests", true) }, scoped = false).obj()
-        declinesNotShown = caps?.bool("declines_not_shown") ?: false
-        if (ws !== socket || store.activeId != dashboard) return
-        authenticatedOrigin = identity?.takeIf(::matchesOrigin)
-        liveDashboard.value = dashboard
-        connected.value = true
-        startPing(socket)
+        val caps = callRpc("client.capabilities", buildJsonObject { put("server_requests", true) }, 30_000, false, socket).obj()
+        synchronized(this) {
+            if (!wantConnected || connectJob !== owner || ws !== socket) return
+            if (store.activeId != dashboard || base != endpoint) throw IOException(tr(R.string.hermesclient_connection_lost))
+            declinesNotShown = caps?.bool("declines_not_shown") ?: false
+            authenticatedOrigin = identity?.takeIf { it == origin() }
+            unattributedTicket = if (identity == null) UnattributedTicket(socket, owner, dashboard, endpoint) else null
+            liveDashboard.value = dashboard
+            connected.value = true
+            startPing(socket)
+        }
         // Not inside the connect job: its dozen REST/RPC calls take seconds, and a drop meanwhile (a network switch)
         // found the job still active, so lost() started no new loop; the job then ended and nothing reconnected.
-        scope.launch { runCatching { onConnected?.invoke() }.onFailure { android.util.Log.w("HermesClient", "onConnected: $it") } }
+        scope.launch {
+            if (ws === socket && connected.value) runCatching { onConnected?.invoke() }.onFailure { android.util.Log.w("HermesClient", "onConnected: $it") }
+        }
     }
 
     /** A plugin's own WebSocket (Kanban `/events`), let in by a fresh single-use ticket like `/api/ws`. */
@@ -394,7 +445,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
             while (isActive && ws === socket) {
                 delay(20_000)
                 misses = try {
-                    call("gateway.ping", timeoutMs = 10_000, scoped = false); 0
+                    callRpc("gateway.ping", null, 10_000, false, socket); 0
                 } catch (e: RpcException) {
                     0 // an RPC error still proves the socket is alive
                 } catch (e: CancellationException) {
@@ -410,26 +461,31 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     private fun dropSocket(socket: WebSocket?) {
         if (socket == null || ws !== socket) return
         ws = null
+        unattributedTicket = null
         authenticatedOrigin = null
         liveDashboard.value = null
         connected.value = false
         pingJob?.cancel()
         ready?.completeExceptionally(IOException(tr(R.string.hermesclient_connection_closed)))
+        ready = null
         pending.values.forEach { it.completeExceptionally(IOException(tr(R.string.hermesclient_connection_lost))) }
         pending.clear()
     }
 
     private inner class Listener : WebSocketListener() {
-        override fun onMessage(webSocket: WebSocket, text: String) { if (ws===webSocket) handle(text) }
-        override fun onMessage(webSocket: WebSocket, bytes: ByteString) { if(ws===webSocket) handle(bytes.utf8()) }
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            synchronized(this@HermesClient) { if (ws === webSocket) handle(text) }
+        }
+        override fun onMessage(webSocket: WebSocket, bytes: ByteString) = onMessage(webSocket, bytes.utf8())
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (ws === webSocket && response?.code in setOf(401, 403)) authRefused.value = true
-            lastError.value = response?.let { tr(R.string.hermesclient_ws_refused, it.code) } ?: t.message
-            lost(webSocket)
+            lost(webSocket) {
+                if (response?.code in setOf(401, 403)) authRefused.value = true
+                lastError.value = response?.let { tr(R.string.hermesclient_ws_refused, it.code) } ?: t.message
+            }
         }
 
-        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = lost(webSocket)
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { lost(webSocket) }
 
         // The server is closing (a restart sends 1012): answer and reconnect now. Without this OkHttp only calls
         // onClosed once we close too, and every RPC meanwhile waits on a dead socket until its timeout.
@@ -440,11 +496,19 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
 
         // On the client's scope (main): a drop on OkHttp's thread could land between openSocket's last lines and the
         // connect job's end, see the job active and start nothing.
-        private fun lost(webSocket: WebSocket) {
+        private fun lost(webSocket: WebSocket, reportFailure: () -> Unit = {}) {
             scope.launch {
-                val wasCurrent = ws === webSocket
-                dropSocket(webSocket)
-                if (wasCurrent && wantConnected) start()
+                synchronized(this@HermesClient) {
+                    if (ws !== webSocket) return@launch
+                    reportFailure()
+                    // A finished handshake belongs to the established connection, not its connect job.
+                    if (connected.value) {
+                        connectJob?.cancel()
+                        connectJob = null
+                    }
+                    dropSocket(webSocket)
+                    ensureConnect()
+                }
             }
         }
     }
@@ -457,18 +521,20 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
             }
             is ServerRequest -> inbox.trySend(f)
             is RpcReply -> {
-                val waiter = pending.remove(f.id) ?: return@forEach
+                val waiter = pending[f.id] ?: return@forEach
                 if (f.error != null) waiter.completeExceptionally(f.error) else waiter.complete(f.result)
             }
         }
     }
 
     /** JSON-RPC call. `scoped` adds the active profile unless the caller already set one. */
-    suspend fun call(method: String, params: JsonObject? = null, timeoutMs: Long = 30_000, scoped: Boolean = true): JsonElement {
-        val socket = ws ?: throw IOException(tr(R.string.hermesclient_no_connection))
+    suspend fun call(method: String, params: JsonObject? = null, timeoutMs: Long = 30_000, scoped: Boolean = true): JsonElement =
+        callRpc(method, params, timeoutMs, scoped)
+
+    private suspend fun callRpc(method: String, params: JsonObject?, timeoutMs: Long, scoped: Boolean, expectedSocket: WebSocket? = null): JsonElement {
+        val socket = expectedSocket ?: ws ?: throw IOException(tr(R.string.hermesclient_no_connection))
         val id = nextId.getAndIncrement()
         val waiter = CompletableDeferred<JsonElement>()
-        pending[id] = waiter
         val p = profile
         val scopedParams = if (scoped && p != "default" && params?.containsKey("profile") != true) {
             JsonObject((params ?: EMPTY_OBJECT) + ("profile" to JsonPrimitive(p)))
@@ -482,10 +548,17 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
             if (scopedParams != null) put("params", scopedParams)
         }
         try {
-            if (!socket.send(frame.toString())) throw IOException(tr(R.string.hermesclient_no_connection))
+            synchronized(this) {
+                if (ws !== socket) throw IOException(tr(R.string.hermesclient_no_connection))
+                pending[id] = waiter
+                if (!socket.send(frame.toString())) throw IOException(tr(R.string.hermesclient_no_connection))
+            }
             return withTimeoutOrNull(timeoutMs) { waiter.await() } ?: throw IOException(tr(R.string.hermesclient_timeout, method))
         } finally {
-            pending.remove(id)
+            val drained = synchronized(this) {
+                if (pending.remove(id) != null && pending.isEmpty()) unattributedTicket else null
+            }
+            if (drained != null) scope.launch { rotateUnattributedTicket(drained) }
         }
     }
 

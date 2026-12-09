@@ -19,6 +19,7 @@ import app.hermesandroid.AppGraph
 import app.hermesandroid.HermesApp
 import app.hermesandroid.R
 import app.hermesandroid.net.Store
+import app.hermesandroid.net.bindFixtureTicket
 import app.hermesandroid.ui.theme.AfTheme
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
@@ -51,7 +52,9 @@ class TranscriptAutoScrollTest {
 
     private fun mount() {
         host = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        graph = AppGraph(host.get().applicationContext, Store(host.get(), false).apply { activeId = "fixture" })
+        graph = AppGraph(host.get().applicationContext, Store(host.get(), false).apply {
+            activeId = "fixture"; baseUrl = "http://127.0.0.1:1"; username = "fixture"; password = "fixture"
+        })
         chat.openNew()
         scope.launch { recomposer.runRecomposeAndApplyChanges() }
         host.get().setContentView(ComposeView(host.get()).apply {
@@ -77,6 +80,7 @@ class TranscriptAutoScrollTest {
             override fun cancel() {}
         }
         graph.client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.set(graph.client, socket)
+        graph.client.bindFixtureTicket(graph.store)
         graph.client.connected.value = true
         chat.draft = "A local question"; chat.send(); looper.idle()
         val id = frames.single { it["method"]?.jsonPrimitive?.content == "session.create" }.getValue("id")

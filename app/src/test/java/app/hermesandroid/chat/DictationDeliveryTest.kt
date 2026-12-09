@@ -12,9 +12,9 @@ import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import app.hermesandroid.net.Store
+import app.hermesandroid.net.bindFixtureTicket
 import app.hermesandroid.net.str
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.*
 import org.junit.After
 import org.junit.Assert.*
@@ -38,7 +38,7 @@ class DictationDeliveryTest {
     private val chat get() = graph.chat
     private val looper get() = shadowOf(Looper.getMainLooper())
     private val frames = mutableListOf<JsonObject>()
-    @Suppress("UNCHECKED_CAST") private fun connect(epoch: Int = 1) {
+    private fun connect(epoch: Int = 1) {
         val client = graph.client
         val socket = object : okhttp3.WebSocket {
             override fun request() = okhttp3.Request.Builder().url("http://localhost/").build()
@@ -49,7 +49,7 @@ class DictationDeliveryTest {
             override fun cancel() {}
         }
         client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.set(client, socket)
-        (client.connectedDashboard as MutableStateFlow<String?>).value = store.activeId
+        client.bindFixtureTicket(store)
         graph.javaClass.getDeclaredMethod("setConnectedEpoch", Int::class.javaPrimitiveType).apply { isAccessible = true }.invoke(graph, epoch)
         client.connected.value = true
         looper.idle()

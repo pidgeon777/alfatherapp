@@ -28,11 +28,11 @@ import app.hermesandroid.R
 import app.hermesandroid.HermesApp
 import app.hermesandroid.login.VerifiedConnection
 import app.hermesandroid.net.Store
+import app.hermesandroid.net.bindFixtureTicket
 import app.hermesandroid.net.str
 import app.hermesandroid.ui.theme.AfTheme
 import java.time.Duration
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.*
 import org.junit.After
 import org.junit.Assert.*
@@ -63,7 +63,7 @@ class ChatDictationUiTest {
     private val speech get() = Shadows.shadowOf(ShadowSpeechRecognizer.getLatestSpeechRecognizer())
     private fun words(text: String) = Bundle().apply { putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(text)) }
 
-    @Suppress("UNCHECKED_CAST") private fun mount(grant: Boolean = true, content: @Composable () -> Unit = { ChatScreen(graph, {}) }) {
+    private fun mount(grant: Boolean = true, content: @Composable () -> Unit = { ChatScreen(graph, {}) }) {
         if (grant) Shadows.shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)
         Shadows.shadowOf(app.packageManager).addResolveInfoForIntent(Intent(RecognitionService.SERVICE_INTERFACE), ResolveInfo().apply {
             serviceInfo = ServiceInfo().apply { packageName = "test.speech"; name = "test.speech.Recognizer" }
@@ -79,7 +79,7 @@ class ChatDictationUiTest {
             override fun close(code: Int, reason: String?) = true
             override fun cancel() {}
         })
-        (client.connectedDashboard as MutableStateFlow<String?>).value = graph.store.activeId
+        client.bindFixtureTicket(graph.store)
         graph.javaClass.getDeclaredMethod("setConnectedEpoch", Int::class.javaPrimitiveType).apply { isAccessible = true }.invoke(graph, 1)
         client.connected.value = true
         chat.prepareLocalDraft()

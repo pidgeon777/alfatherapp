@@ -13,6 +13,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -26,6 +27,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -45,6 +47,8 @@ class HermesClientTest {
     private val server = MockWebServer()
     private val tickets = AtomicInteger()
     private val sockets = CopyOnWriteArrayList<WebSocket>()
+    private val upgrades = CopyOnWriteArrayList<String?>()
+    @Volatile private var capabilities: (WebSocket, Int) -> Unit = { ws, id -> ws.send(result(id, "{}")) }
     /** How the fake Hermes answers every RPC except client.capabilities: (socket, id, method). */
     @Volatile private var answer: (WebSocket, Int, String) -> Unit = { ws, id, _ -> ws.send(result(id, "{}")) }
     // AppGraph uses MainScope: socket lifecycle continuations run serially. A plain IO
@@ -52,6 +56,7 @@ class HermesClientTest {
     // Keep real network I/O on OkHttp, and real delays, deadlines and RPC assertions.
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private lateinit var client: HermesClient
+    private lateinit var store: Store
 
     private val hermes = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -63,7 +68,7 @@ class HermesClientTest {
             val o = Json.parseToJsonElement(text).jsonObject
             val id = o["id"]?.jsonPrimitive?.intOrNull ?: return
             when (val method = o["method"]?.jsonPrimitive?.content ?: return) {
-                "client.capabilities" -> webSocket.send(result(id, "{}"))
+                "client.capabilities" -> capabilities(webSocket, id)
                 else -> answer(webSocket, id, method)
             }
         }
@@ -80,12 +85,15 @@ class HermesClientTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.url.encodedPath) {
                 "/api/auth/ws-ticket" -> MockResponse.Builder().body("""{"ticket":"t${tickets.incrementAndGet()}"}""").build()
-                "/api/ws" -> MockResponse.Builder().webSocketUpgrade(hermes).build()
+                "/api/ws" -> {
+                    upgrades += request.url.queryParameter("ticket")
+                    MockResponse.Builder().webSocketUpgrade(hermes).build()
+                }
                 else -> MockResponse.Builder().code(404).build()
             }
         }
         server.start()
-        val store = Store(RuntimeEnvironment.getApplication(), encrypted = false)
+        store = Store(RuntimeEnvironment.getApplication(), encrypted = false)
         store.addDashboard()
         store.baseUrl = server.url("/").toString()
         client = HermesClient(store, scope)
@@ -179,6 +187,83 @@ class HermesClientTest {
             withTimeout(10_000) { while (!(tickets.get() == 2 && client.connected.value)) delay(20) }
         }
         release.complete(Unit)
+    }
+
+    @Test
+    fun lateIdentityWaitsForAnInFlightSubmitBeforeTakingOneFreshTicket() = runBlocking {
+        store.password = "fixture"
+        val submit = CompletableDeferred<Pair<WebSocket, Int>>()
+        val submissions = AtomicInteger()
+        answer = { ws, id, method ->
+            if (method == "prompt.submit") {
+                submissions.incrementAndGet()
+                submit.complete(ws to id)
+            } else ws.send(result(id, "{}"))
+        }
+        connect()
+        assertNull(client.authenticatedOrigin)
+        val result = async { runCatching { client.call("prompt.submit") } }
+        val (socket, id) = withTimeout(5_000) { submit.await() }
+
+        store.username = "fixture"
+        assertNoSecondTicket()
+        assertNull("The old socket may not inherit the new principal", client.authenticatedOrigin)
+        assertTrue(socket.send(result(id, "{}")))
+        assertEquals(JsonObjectText, withTimeout(5_000) { result.await().getOrThrow() }.toString())
+        withTimeout(5_000) { while (!client.connected.value || client.authenticatedOrigin == null) delay(10) }
+        assertEquals(store.recordingPrincipal(store.activeId), client.authenticatedOrigin?.principal)
+        assertEquals(listOf("t1", "t2"), upgrades.toList())
+
+        store.password = "fixture-refresh"
+        assertEquals(JsonObjectText, client.call("gateway.ping").toString())
+        assertEquals(2, tickets.get())
+        assertEquals(1, submissions.get())
+    }
+
+    @Test
+    fun ticketWithKnownPrincipalIsNotRotatedForAnotherAccountDuringHandshake() = runBlocking {
+        store.username = "first"
+        store.password = "fixture"
+        val firstCapabilities = CompletableDeferred<Pair<WebSocket, Int>>()
+        capabilities = { ws, id ->
+            if (tickets.get() == 1) firstCapabilities.complete(ws to id) else ws.send(result(id, "{}"))
+        }
+        client.start()
+        val (socket, id) = withTimeout(5_000) { firstCapabilities.await() }
+        store.username = "second"
+        assertTrue(socket.send(result(id, "{}")))
+        withTimeout(5_000) { client.connected.first { it } }
+
+        assertNoSecondTicket()
+        assertNull(client.authenticatedOrigin)
+        assertEquals(listOf("t1"), upgrades.toList())
+    }
+
+    @Test
+    fun explicitStopPreventsDeferredRotationFromReopening() = runBlocking {
+        store.password = "fixture"
+        val submit = CompletableDeferred<Unit>()
+        answer = { _, _, _ -> submit.complete(Unit) }
+        connect()
+        val result = async { runCatching { client.call("prompt.submit") } }
+        withTimeout(5_000) { submit.await() }
+
+        store.username = "fixture"
+        assertNoSecondTicket()
+        client.stop()
+        assertTrue(withTimeout(5_000) { result.await().exceptionOrNull() } is IOException)
+        assertNoSecondTicket()
+        assertTrue(!client.connected.value)
+        assertNull(client.authenticatedOrigin)
+
+        connect()
+        assertEquals(listOf("t1", "t2"), upgrades.toList())
+        assertEquals(store.recordingPrincipal(store.activeId), client.authenticatedOrigin?.principal)
+    }
+
+    private suspend fun assertNoSecondTicket() {
+        val unexpected = withTimeoutOrNull(750) { while (tickets.get() == 1) delay(10); tickets.get() }
+        assertNull("Unexpected ticket while the first socket is still owned", unexpected)
     }
 
     private companion object { const val JsonObjectText = "{}" }

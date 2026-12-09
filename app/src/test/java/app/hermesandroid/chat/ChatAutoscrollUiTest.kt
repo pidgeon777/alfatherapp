@@ -17,6 +17,7 @@ import app.hermesandroid.AppGraph
 import app.hermesandroid.HermesApp
 import app.hermesandroid.net.HermesEvent
 import app.hermesandroid.net.Store
+import app.hermesandroid.net.bindFixtureTicket
 import app.hermesandroid.ui.theme.AfTheme
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
@@ -57,7 +58,9 @@ class ChatAutoscrollUiTest {
     @OptIn(InternalComposeApi::class)
     private fun mount() {
         host = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        val store = Store(host.get(), false).apply { activeId = "qa-dashboard" }
+        val store = Store(host.get(), false).apply {
+            activeId = "qa-dashboard"; baseUrl = "http://127.0.0.1:1"; username = "fixture"; password = "fixture"
+        }
         graph = AppGraph(host.get().applicationContext, store)
         // Same transport seam as DeviceChatTest. request() constructs metadata, never opens a socket.
         val socket = object : WebSocket {
@@ -69,6 +72,7 @@ class ChatAutoscrollUiTest {
             override fun cancel() {}
         }
         graph.client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.set(graph.client, socket)
+        graph.client.bindFixtureTicket(store)
         graph.client.connected.value = true
         chat.prepareLocalDraft(); chat.draft = "Synthetic prompt"; chat.send(); main.idle()
         val request = calls.single { it["method"]?.jsonPrimitive?.content == "session.create" }

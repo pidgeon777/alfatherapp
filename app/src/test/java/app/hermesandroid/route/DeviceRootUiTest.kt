@@ -18,6 +18,7 @@ import androidx.compose.ui.text.AnnotatedString
 import app.hermesandroid.*
 import app.hermesandroid.devices.*
 import app.hermesandroid.net.Store
+import app.hermesandroid.net.bindFixtureTicket
 import app.hermesandroid.sessions.SessionRow
 import app.hermesandroid.ui.theme.AfTheme
 import kotlinx.coroutines.*
@@ -78,6 +79,7 @@ class DeviceRootUiTest {
             override fun cancel() {}
         }
         graph.client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.set(graph.client, transport)
+        graph.client.bindFixtureTicket(graph.store)
         graph.client.connected.value = true
     }
 
@@ -243,6 +245,7 @@ class DeviceRootUiTest {
         assertEquals("Demo",graph.chats.query); assertEquals(app.hermesandroid.sessions.Filter.Starred,graph.chats.filter)
         assertFalse(nodes().single { SemanticsActions.SetText in it.config }.config.getOrNull(SemanticsProperties.Focused) == true)
         state.requestScrollToItem(0); settle(); assertTrue(text("Demo worker").any()); assertTrue(label("Collapse delegates: Demo parent").any())
+        assertFalse("The mounted socket must not request another ticket", "/api/auth/ws-ticket" in paths)
     }
     @Test fun integratedTreeOriginal() = exerciseIntegratedTree(false)
     @Test fun integratedTreeRailChosenInSettings() = exerciseIntegratedTree(true)
