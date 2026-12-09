@@ -21,6 +21,10 @@ internal data class TaskPlanView(
 
 internal data class TaskPlanProjection(val rows: List<PlanDisplayRow>, val total: Int, val completed: Int)
 
+private data class BranchRank(val statusPriority: Int = 0, val changeOrderRank: Int = 0)
+
+private val branchRankOrder = compareBy(BranchRank::statusPriority, BranchRank::changeOrderRank)
+
 internal fun projectTaskPlan(entries: List<LoadedPlanEntry>, order: TaskPlanOrder, filters: Set<TaskPlanStatus>): TaskPlanProjection {
     val steps = entries.map(LoadedPlanEntry::step)
     val canonical = taskPlanForest(steps)
@@ -34,22 +38,28 @@ internal fun projectTaskPlan(entries: List<LoadedPlanEntry>, order: TaskPlanOrde
     }
     val byId = entries.associateBy { it.step.id }
     val matching = steps.filter { TaskPlanStatus.forStep(it) in filters }.mapTo(hashSetOf(), PlanStep::id)
-    val ranks = mutableMapOf<String, Int>()
+    val ranks = mutableMapOf<String, BranchRank>()
     for (row in canonical.asReversed()) {
         val id = row.step.id
-        val own = byId.getValue(id)
-        val rank = if (id !in matching) null else when (order) {
-            TaskPlanOrder.Plan -> 0
-            TaskPlanOrder.OpenFirst -> TaskPlanStatus.forStep(row.step).ordinal
-            TaskPlanOrder.Newest -> -own.changeOrder
-            TaskPlanOrder.Oldest -> own.changeOrder
+        val changeOrder = byId.getValue(id).changeOrder
+        var best = if (id !in matching) null else when (order) {
+            TaskPlanOrder.Plan -> BranchRank()
+            TaskPlanOrder.OpenFirst -> BranchRank(TaskPlanStatus.forStep(row.step).ordinal, -changeOrder)
+            TaskPlanOrder.Newest -> BranchRank(changeOrderRank = -changeOrder)
+            TaskPlanOrder.Oldest -> BranchRank(changeOrderRank = changeOrder)
         }
-        val best = listOfNotNull(rank, branches[id]?.mapNotNull { ranks[it.step.id] }?.minOrNull()).minOrNull()
+        // Inherit one matching row's whole rank; a lower-priority edit cannot refresh it.
+        for (child in branches[id].orEmpty()) {
+            val childRank = ranks[child.step.id] ?: continue
+            if (best == null || branchRankOrder.compare(childRank, best) < 0) best = childRank
+        }
         if (best != null) ranks[id] = best
     }
     val stack = ArrayDeque<PlanDisplayRow>()
+    val rowRankOrder = compareBy(branchRankOrder) { row: PlanDisplayRow -> ranks.getValue(row.step.id) }
     fun enqueue(parent: String?) {
-        branches[parent].orEmpty().filter { it.step.id in ranks }.sortedBy { ranks[it.step.id] }
+        // Stable sort keeps canonical sibling order when both rank components are equal.
+        branches[parent].orEmpty().filter { it.step.id in ranks }.sortedWith(rowRankOrder)
             .asReversed().forEach(stack::addLast)
     }
     enqueue(null)

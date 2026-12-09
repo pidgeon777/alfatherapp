@@ -23,6 +23,36 @@ class TaskPlanHierarchyTest {
         org.junit.Assert.assertEquals(0, selected.completed)
         org.junit.Assert.assertTrue(projectTaskPlan(entries, TaskPlanOrder.Plan, emptySet()).rows.isEmpty())
     }
+    @Test fun openFirstRanksBranchesByStatusThenMostRecentMatchingChange() {
+        fun entry(id: String, status: String, changeOrder: Int, parent: String? = null) =
+            LoadedPlanEntry(PlanStep(id, id, status, parent), 0L, changeOrder)
+        val entries = listOf(
+            entry("done-old", "completed", 1),
+            entry("active-old", "in_progress", 2),
+            entry("pending-z", "pending", 4),
+            entry("parent", "completed", 13),
+            entry("child-old", "in_progress", 3, "parent"),
+            entry("child-new", "in_progress", 7, "parent"),
+            entry("child-pending", "pending", 14, "parent"),
+            entry("active-new", "in_progress", 9),
+            entry("pending-a", "pending", 4),
+            entry("pending-new", "pending", 11),
+            entry("done-new", "completed", 8),
+            entry("cancelled", "cancelled", 12),
+            entry("removed", "removed", 15),
+        )
+        val all = projectTaskPlan(entries, TaskPlanOrder.OpenFirst, TaskPlanStatus.all)
+        assertEquals(
+            listOf("active-new", "parent", "child-new", "child-old", "child-pending", "active-old",
+                "pending-new", "pending-z", "pending-a", "done-new", "done-old", "cancelled", "removed"),
+            all.rows.map { it.step.id },
+        )
+        val active = projectTaskPlan(entries, TaskPlanOrder.OpenFirst, setOf(TaskPlanStatus.Active))
+        assertEquals(listOf("active-new", "parent", "child-new", "child-old", "active-old"), active.rows.map { it.step.id })
+        assertEquals(listOf(0, 0, 1, 1, 0), active.rows.map { it.depth })
+        assertEquals(listOf("parent"), active.rows.filter(PlanDisplayRow::contextOnly).map { it.step.id })
+    }
+
     private fun step(id: String, parent: String? = null, status: String = "pending") = PlanStep(id, id, status, parent)
 
     @Test fun descendantsFollowParentsWithoutChangingSiblingOrderOrStatus() {
