@@ -35,7 +35,7 @@ internal fun ChatState.transcriptPrefixRows() = (if (hasOlder) 1 else 0) + (if (
     LaunchedEffect(landing,thread,s.opened,list) {
         if (target == null || landing == null) return@LaunchedEffect
         try {
-            fun index() = target.locate(s.searchThread(),s.opened,s.messages)
+            fun index() = target.locate(s.searchThread(),s.opened,s.transcript)
             val idx = index()
             if (idx == null) { graph.notify(tr(R.string.drawer_search_gone)); return@LaunchedEffect }
             detach()
@@ -46,7 +46,7 @@ internal fun ChatState.transcriptPrefixRows() = (if (hasOlder) 1 else 0) + (if (
                 while (stable < 6) {
                     withFrameNanos {}
                     val i = index() ?: return@withTimeoutOrNull false
-                    val key = s.messages[i].key
+                    val key = s.transcript[i].key
                     val info = list.layoutInfo
                     val item = info.visibleItemsInfo.firstOrNull { it.key == key }
                     if (item == null) {

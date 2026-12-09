@@ -506,15 +506,78 @@ class DraftModelPickerUiTest {
         s.interruptSubagent("C");await("second stop") { calls["subagent.interrupt"]?.size==2 };reply(pending("subagent.interrupt"),"""{"subagent_id":"C","found":true}""");await("read roster only after positive ACK") { calls["subagent.list"]?.size==2 }
         reply(pending("subagent.list"),"""{"subagents":[]}""");await("removed after roster return") { s.subagents.isEmpty() }
     }
+    private val planRows = """[{"id":"p","content":"verify fixture","status":"in_progress"},{"id":"q","parent":"p","content":"child step","status":"pending"}]"""
+
+    private fun todoComplete(id: String, args: String, rows: String, revision: Int) {
+        event("tool.complete", "old-runtime", """{"tool_id":"$id","name":"todo_list","args":$args,"result":{"todos":$rows,"revision":$revision,"summary":{"total":99}},"todos":$rows,"revision":$revision}""")
+        event("todo.updated", "old-runtime", """{"todos":$rows,"revision":$revision}""")
+    }
+
+    private fun storedTodo(id: Int, name: String, args: String, result: String): String {
+        val call = "todo-$id"
+        return """{"id":$id,"role":"assistant","tool_calls":[{"id":"$call","type":"function","function":{"name":"$name","arguments":${JsonPrimitive(args)}}}]},{"id":${id+1},"role":"tool","tool_call_id":"$call","content":${JsonPrimitive(result)}}"""
+    }
+
     @Test fun sessionPlanUpdatesAndClearsWithoutChangingComposer() {
         authority=false;contextFixture=true;mount();graph.chat.open("existing","Thread");drawer=false;pending("subagent.list")
-        graph.chat.draft="untouched"
-        event("todo.updated","old-runtime","""{"revision":2,"todos":[{"id":"p","content":"verify fixture","status":"in_progress"}]}""")
-        await("plan received on active runtime") { graph.chat.plan.steps.singleOrNull()?.content=="verify fixture" }
-        await("visible plan") { measureRows(); hasText("verify fixture") }
-        event("todo.updated","old-runtime","""{"revision":1,"todos":[]}""");repeat(6){tick()};assertTrue(hasText("verify fixture"))
-        event("todo.updated","old-runtime","""{"revision":3,"todos":[]}""");await("clear complete plan") { !hasText("verify fixture") };assertEquals("untouched",graph.chat.draft)
+        val s=graph.chat; s.draft="untouched"
+        transcriptRows="""{"id":11,"role":"user","content":"plan from desktop"}"""
+        event("message.start","old-runtime","""{"turn_id":"plan-turn"}""")
+        await("canonical user boundary") { s.messages.any { it.rowId==11L } }
+        val write="""{"todos":$planRows}"""
+        transcriptRows += ","+storedTodo(12,"todo_list",write,"""{"todos":$planRows,"revision":2}""")
+        todoComplete("todo-12", write, planRows, 2)
+        await("visible compact plan") { measureRows(); hasText("0/2") && hasText("verify fixture") }
+        assertFalse(hasText("child step")); tap("Expand task plan")
+        await("expanded plan") { measureRows(); hasText("child step") && hasText("Pending") }
+        event("message.start","old-runtime","""{"turn_id":"plan-turn"}""") // replay, not an admission
+        event("todo.updated","old-runtime","""{"revision":1,"todos":[]}""");repeat(6){tick()}
+        assertTrue(hasText("child step")); tap("Collapse task plan")
+        await("compact again") { measureRows(); !hasText("child step") && hasText("0/2") }
+        transcriptRows += ","+storedTodo(14,"todo_list","""{"todos":[]}""","""{"todos":[],"revision":3}""")
+        todoComplete("todo-14", """{"todos":[]}""", "[]", 3)
+        await("clear complete plan") { measureRows(); !hasText("verify fixture") && s.plan.steps.isEmpty() }
+        assertEquals("untouched",s.draft)
     }
+
+    @Test fun latestTurnAloneOwnsPlanAfterReopenIncludingWrappedWrites() {
+        authority=false; contextFixture=true; mount(); drawer=false
+        val result="""{"todos":$planRows,"revision":2,"summary":{"total":99}}"""
+        val wrapped="""{"calls":[{"name":"todo_list","arguments":{"todos":$planRows}}]}"""
+        transcriptRows="""{"id":1,"role":"user","content":"first"},${storedTodo(2,"tool_call",wrapped,result)},{"id":4,"role":"assistant","content":"first answer"}"""
+        val s=graph.chat; s.open("existing","Thread"); pending("subagent.list")
+        await("reopen reads last completed plan") { s.messages.lastOrNull()?.rowId == 4L && s.plan.steps.map { it.content } == listOf("verify fixture","child step") }
+        assertTrue(s.messages.any { it.toolId == "todo-2" && it.result == result })
+        s.draft="kept on return"
+        transcriptRows += """,{"id":5,"role":"user","content":"second ordinary turn"}"""
+        event("message.start","old-runtime","""{"turn_id":"second-turn"}""")
+        event("todo.updated","old-runtime","""{"todos":$planRows,"revision":2}""")
+        await("second starts with no plan") { s.messages.any { it.rowId == 5L } && s.plan.steps.isEmpty() }
+        transcriptRows += """,{"id":6,"role":"assistant","content":"no plan this time"}"""
+        event("message.complete","old-runtime","""{"status":"complete","text":"no plan this time","persisted_turn":{"user_row_id":5,"row_ids":[5,6],"final_assistant_row_id":6,"complete":true}}""")
+        await("second answer committed") { !s.running && s.messages.lastOrNull()?.rowId==6L }
+        s.close(); s.open("existing","Thread")
+        await("reopened second answer") { !s.offline && s.messages.lastOrNull()?.rowId==6L }
+        assertTrue(s.plan.steps.isEmpty()); assertEquals("kept on return",s.draft)
+    }
+    @Test fun mergeUsesCanonicalRowsAndPreservesToolsThatArentPlanWrites() {
+        authority=false; contextFixture=true; mount(); drawer=false
+        val historical="""[{"id":"old","content":"older session task","status":"completed"}]"""
+        val first="""{"todos":$historical,"revision":1}"""
+        val update="""[{"id":"old","content":"older session task","status":"completed"},{"id":"p","content":"parent work","status":"completed"},{"id":"c","parent":"p","content":"child work","status":"pending"}]"""
+        val added="""[{"id":"old","status":"completed"},{"id":"p","content":"parent work","status":"completed"},{"id":"c","parent":"p","content":"child work","status":"pending"}]"""
+        val final=update.replace("pending","cancelled")
+        transcriptRows="""{"id":1,"role":"user","content":"old"},${storedTodo(2,"todo","""{"todos":$historical}""",first)},{"id":4,"role":"assistant","content":"previous answer"},{"id":5,"role":"user","content":"real latest"},${storedTodo(6,"todo_list","""{"todos":$added,"merge":true}""","""{"todos":$update,"revision":2}""")},{"id":8,"role":"user","display_kind":"steer","content":"clarification"},${storedTodo(9,"todo","""{"todos":[{"id":"c","status":"cancelled"}],"merge":true}""","""{"todos":$final,"revision":3}""")},${storedTodo(11,"todo_list","""{"todos":[{}]}""","""{"error":"missing content"}""")},${storedTodo(13,"tool_call","""{"calls":[{"name":"todo"},{"name":"terminal"}]}""","""{"error":"mixed tool call"}""")},${storedTodo(15,"tool_call","""{"name":"terminal","arguments":{}}""","""{"todos":[{"id":"bogus","content":"not a todo","status":"pending"}]}""")},${storedTodo(17,"todo_list","{}","""{"todos":$final,"revision":3}""")},{"id":19,"role":"assistant","content":"last answer"},{"id":20,"role":"user","display_kind":"hidden","content":"automatic"},${storedTodo(21,"todo_list","""{"todos":[]}""","""{"todos":[],"revision":4}""")}"""
+        val s=graph.chat; s.open("existing","Thread"); pending("subagent.list")
+        await("merged turn plan") { s.plan.steps.map { it.content to it.status } == listOf("parent work" to "completed","child work" to "cancelled") }
+        await("compact completed count") { measureRows(); hasText("1/2") }; tap("Expand task plan")
+        await("status labels") { measureRows(); hasText("Cancelled") && hasText("Completed") }
+        val raw = s.messages.filter { it.role == Role.Tool }
+        assertEquals(8, raw.size)
+        assertEquals(listOf("todo-11","todo-13","todo-15","todo-17"), s.transcript.filter { it.role == Role.Tool }.map { it.toolId })
+        assertTrue(raw.any { it.result.contains("mixed tool call") })
+    }
+
     @Test fun thinkingDotsYieldToToolAndAssistantText() {
         authority=false; contextFixture=true; mount(); graph.chat.open("existing","Thread"); drawer=false;pending("subagent.list")
         fun dots()=run { measureRows(); tree() }.any { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text.matches(Regex("thinking[.]{1,3}",RegexOption.IGNORE_CASE)) } }

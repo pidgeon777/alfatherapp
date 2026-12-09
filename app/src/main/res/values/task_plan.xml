@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="task_plan_title">Task plan</string>
+    <string name="task_plan_count">%1$d/%2$d</string>
+    <string name="task_plan_expand">Expand task plan</string>
+    <string name="task_plan_collapse">Collapse task plan</string>
+    <string name="task_plan_expanded">Expanded</string>
+    <string name="task_plan_collapsed">Collapsed</string>
+    <string name="task_plan_active">In progress</string>
+    <string name="task_plan_pending">Pending</string>
+    <string name="task_plan_done">Completed</string>
+    <string name="task_plan_cancelled">Cancelled</string>
+</resources>

@@ -248,7 +248,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                                         // not the disappearing load button. Re-evaluate each page if the reader moves.
                                         val anchor = list.layoutInfo.visibleItemsInfo.firstOrNull { it.key is Long }
                                         if (anchor != null) {
-                                            val index = s.messages.indexOfFirst { it.key == anchor.key }
+                                            val index = s.transcript.indexOfFirst { it.key == anchor.key }
                                             if (index >= 0) list.requestScrollToItem(index + s.transcriptPrefixRows(), -anchor.offset)
                                         }
                                     }
@@ -256,24 +256,18 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                             }
                         }
                         if (s.offline) row("offline") { StatusLine(stringResource(R.string.chatscreen_offline), c.secondary, AF.Sync) }
-                        if (s.messages.isEmpty() && !s.running && s.plan.steps.isEmpty()) row("empty") { EmptyChat(s.agentName) { s.draft = it } }
+                        if (s.transcript.isEmpty() && !s.running && s.plan.steps.isEmpty()) row("empty") { EmptyChat(s.agentName) { s.draft = it } }
                         // The agent's name heads a turn once; tool steps split a turn into several replies.
-                        itemsIndexed(s.messages, key = { _, m -> m.key }) { index, m ->
+                        val rows = s.transcript
+                        itemsIndexed(rows, key = { _, m -> m.key }) { index, m ->
                             Box(listItem()) {
                                 val marked = searchLanding?.takeIf { it.match.generation == s.opened && it.match.row == m.rowId && it.match.role == m.role && it.match.source == m.text }
                                 CompositionLocalProvider(LocalSearchLanding provides marked) { MessageItem(s, m, s.chatProfile ?: graph.profile,
-                                    opensTurn = index == 0 || s.messages[index - 1].role == Role.User,
-                                    streaming = s.running && index == s.messages.lastIndex) }
+                                    opensTurn = index == 0 || rows[index - 1].role == Role.User,
+                                    streaming = s.running && m.key == s.messages.lastOrNull()?.key) }
                             }
                         }
-                        if (s.plan.steps.isNotEmpty()) row("plan", glide = false) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                s.plan.steps.forEach { step -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text(step.status, style = CType.caption, color = c.secondary)
-                                    Text(step.content, style = CType.subheadline, color = c.text)
-                                } }
-                            }
-                        }
+
                         s.pendingSend?.let { text -> row("pending", glide = false) { PendingBubble(text) { s.cancelPendingSend() } } }
                         if (s.takeoverOffered) row("takeover") {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) { SettingsButton(stringResource(R.string.chatscreen_take_over), prominent = true) { s.takeOver() } }
@@ -316,6 +310,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                     s.requests.forEach { RequestCard(s, it) }
                     graph.phone.changes.open.forEach { PhoneChangeCard(graph, it) }
                     DictationRecoveries(s.dictationDelivery)
+                    TurnPlanCard(s.plan)
                     Composer(s, s.chatProfile ?: graph.profile, onModel = { sheet = Sheet.Model }, onContext = showContext, onAgents = { sheet = Sheet.Agents }, voice = s.composerDictation.binding())
                 }
             }

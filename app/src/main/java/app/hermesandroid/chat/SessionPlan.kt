@@ -7,40 +7,148 @@ import app.hermesandroid.net.obj
 import app.hermesandroid.net.str
 import kotlinx.serialization.json.*
 
-internal data class PlanStep(val content: String, val status: String)
+internal data class PlanStep(val id: String, val content: String, val status: String, val parent: String?)
 
+/** The latest confirmed user turn, not the session's TodoStore. WS receipts invalidate the bounded
+ * REST tail: tool.complete follows the durable append, but neither it nor todo.updated carries a
+ * turn id. Only the canonical transcript can prove which admitted user owns the write. */
 internal class SessionPlan {
-    var steps by mutableStateOf(emptyList<PlanStep>())
+    private data class Turn(val row: Long? = null, val steps: List<PlanStep> = emptyList())
+    private var turn by mutableStateOf(Turn())
+    val steps get() = turn.steps
+    var expanded by mutableStateOf(false)
         private set
-    private var revision: Long? = null
-    private var live = false
+    private val seenCalls = LinkedHashSet<String>()
+    private var head = emptySet<Long>()
+    private var headEnd: Long? = null
+    private var physicalSession: String? = null
+    private var knownRevision: Long? = null
 
-    fun reset() { live = false; revision = null; steps = emptyList() }
+    fun toggle() { expanded = !expanded }
 
-    fun update(payload: JsonObject) {
-        val next = payload.str("revision")?.toLongOrNull()
-        if (revision != null && (next == null || next < revision!!)) return
-        val rows = decode(payload) ?: return
-        steps = rows; revision = next; live = true
+    fun reset() {
+        turn = Turn(); expanded = false; seenCalls.clear(); head = emptySet(); headEnd = null
+        physicalSession = null; knownRevision = null
     }
 
-    fun hydrate(messages: List<ChatMsg>) {
-        if (live) return
-        for (row in messages.asReversed()) {
-            if (row.role != Role.Tool || row.toolName != "todo") continue
-            for (json in listOf(row.result, row.args)) {
-                val obj = runCatching { Json.parseToJsonElement(json).obj() }.getOrNull() ?: continue
-                decode(obj)?.let { steps = it; return }
+    /** The producer also sends a session-only todo.updated for the same result. Only this receipt
+     * requests a read; replay, reads and failed writes don't create another refresh. */
+    fun needsRead(payload: JsonObject): Boolean {
+        val id = payload.str("tool_id")?.takeIf(String::isNotBlank) ?: return false
+        val args = todoArguments(payload.str("name"), payload["args"].asObject()) ?: return false
+        if (args["todos"] !is JsonArray) return false
+        val receipt = snapshot(payload["result"].asObject()) ?: return false
+        if (!remember(id)) return false
+        return knownRevision?.let { receipt.revision >= it } ?: true
+    }
+
+    private fun remember(id: String): Boolean {
+        if (!seenCalls.add(id)) return false
+        if (seenCalls.size > 1024) seenCalls.remove(seenCalls.first())
+        return true
+    }
+
+    fun latestPage(rows: List<JsonObject>, session: String?, truncated: Boolean) {
+        val ids = rows.mapNotNull { it.str("id")?.toLongOrNull() }
+        // A delayed prefix cannot overwrite the accepted tail, even at the same store revision.
+        if (session == physicalSession && ids.lastOrNull()?.let { it in head && headEnd !in ids } == true) return
+        physicalSession = session; head = ids.toSet(); headEnd = ids.lastOrNull()
+        val anchor = rows.indexOfLast(::ordinaryUser)
+        val row = rows.getOrNull(anchor)?.str("id")?.toLongOrNull()
+        val calls = mutableMapOf<String, JsonObject>()
+        var baseline: TodoSnapshot? = null
+        var userScope = false
+        val members = mutableSetOf<String>()
+        var steps = emptyList<PlanStep>()
+        for ((i, message) in rows.withIndex()) {
+            when (message.str("role")) {
+                "user" -> if (!isSteer(message)) { calls.clear(); userScope = i == anchor && row != null }
+                "assistant" -> for (entry in (message["tool_calls"] as? JsonArray).orEmpty()) {
+                    val call = entry.obj() ?: continue
+                    val id = call.str("id")?.takeIf(String::isNotBlank) ?: continue
+                    val fn = call["function"].obj() ?: continue
+                    val args = todoArguments(fn.str("name"), fn["arguments"].asObject()) ?: continue
+                    calls[id] = args
+                }
+                "tool" -> {
+                    val id = message.str("tool_call_id") ?: continue
+                    val args = calls.remove(id) ?: continue
+                    val next = snapshot(message["content"].asObject()) ?: continue
+                    remember(id)
+                    val before = baseline
+                    if (before != null && (next.revision < before.revision ||
+                                next.revision == before.revision && next.steps != before.steps)) continue
+                    baseline = next
+                    val writes = args["todos"] as? JsonArray ?: continue // reads can attest a baseline, never membership
+                    if (!userScope) continue
+                    val merge = (args["merge"] as? JsonPrimitive)?.booleanOrNull == true
+                    if (!merge) {
+                        members.clear()
+                        // A replace (including []) is an authoritative declaration of membership.
+                        members += next.steps.map(PlanStep::id)
+                    } else if (before != null || !truncated && next.revision == 1L) {
+                        val touched = writes.mapNotNull { it.obj()?.str("id")?.trim()?.takeIf(String::isNotEmpty) }.toSet()
+                        val old = before?.steps.orEmpty().associateBy(PlanStep::id)
+                        members += next.steps.filter { it.id in touched && old[it.id] != it }.map(PlanStep::id)
+                    }
+                    steps = next.steps.filter { it.id in members }
+                }
             }
         }
+        knownRevision = baseline?.revision
+        if (turn.row != row) expanded = false
+        turn = Turn(row, steps)
     }
+}
 
-    private fun decode(payload: JsonObject): List<PlanStep>? {
-        val rows = sequenceOf(payload, payload["result"].obj(), payload["args"].obj(), payload["parameters"].obj())
-            .firstNotNullOfOrNull { it?.get("todos") as? JsonArray } ?: return null
-        return rows.map { raw ->
-            val row = raw.obj() ?: return null
-            PlanStep(row.str("content")?.takeIf(String::isNotBlank) ?: return null, row.str("status").orEmpty())
-        }
+private fun isSteer(row: JsonObject) = row.str("display_kind") == ChatState.STEER_MARK ||
+    row.str("content")?.startsWith("[OUT-OF-BAND USER MESSAGE") == true
+
+internal fun ordinaryUser(row: JsonObject) = row.str("role") == "user" &&
+    row.str("display_kind").isNullOrBlank() && !isSteer(row) &&
+    row.str("content")?.trimStart()?.let { !it.startsWith("[System:") && !it.startsWith("[Result:") } != false
+
+private fun String.parseJson(): JsonElement? = if (length <= 512_000) runCatching { Json.parseToJsonElement(this) }.getOrNull() else null
+private fun JsonElement?.unquoted(): JsonElement? = if (this is JsonPrimitive && isString) content.parseJson() else this
+private fun JsonElement?.asObject() = unquoted().obj()
+
+private fun todoArguments(name: String?, args: JsonObject?): JsonObject? {
+    if (name == "todo_list" || name == "todo") return args
+    if (name != "tool_call" || args == null) return null
+    val entry = when (val calls = args["calls"].unquoted()) {
+        null, JsonNull -> args // legacy single entry
+        is JsonArray -> calls.singleOrNull().obj()
+        is JsonObject -> calls
+        else -> null
+    } ?: return null
+    val inner = entry["arguments"]
+    val arguments = if (inner == null || inner == JsonNull || (inner as? JsonPrimitive)?.contentOrNull?.isBlank() == true)
+        JsonObject(emptyMap()) else inner.asObject()
+    return when (entry.str("name")?.trim()) { "todo_list", "todo" -> arguments; else -> null }
+}
+
+private data class TodoSnapshot(val revision: Long, val steps: List<PlanStep>)
+private val todoStatuses = setOf("pending", "in_progress", "completed", "cancelled")
+private fun snapshot(value: JsonObject?): TodoSnapshot? {
+    if (value == null || "error" in value || "errors" in value || (value["success"] as? JsonPrimitive)?.booleanOrNull == false) return null
+    val revision = value.str("revision")?.toLongOrNull()?.takeIf { it >= 0 } ?: return null
+    val rows = value["todos"] as? JsonArray ?: return null
+    val ids = HashSet<String>()
+    val steps = rows.map { raw ->
+        val row = raw.obj() ?: return null
+        val id = row.str("id")?.takeIf { it.isNotBlank() && ids.add(it) } ?: return null
+        val text = row.str("content")?.takeIf(String::isNotBlank) ?: return null
+        val status = row.str("status")?.takeIf(todoStatuses::contains) ?: return null
+        PlanStep(id, text, status, row.str("parent"))
     }
+    return TodoSnapshot(revision, steps)
+}
+
+/** Presentation only. Keep failures, GETs, foreign/batched wrappers and any extra output. */
+internal fun ChatMsg.isTodoWriteReceipt(): Boolean {
+    if (role != Role.Tool || toolId.isBlank() || !done) return false
+    val args = todoArguments(toolName, args.parseJson().obj()) ?: return false
+    if (args["todos"] !is JsonArray || args.keys.any { it !in setOf("todos", "merge") }) return false
+    val out = result.parseJson().obj() ?: return false
+    return out.keys.all { it in setOf("todos", "revision", "summary") } && snapshot(out) != null
 }

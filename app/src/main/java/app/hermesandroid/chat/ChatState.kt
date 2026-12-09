@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -328,6 +329,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     internal val pendingChild = mutableStateListOf<String>()
     internal val childReceipts = androidx.compose.runtime.mutableStateMapOf<String,String>()
     internal val plan = SessionPlan()
+    // Keep the raw model/indexes for reconciliation. UI and search scroll against the same display projection.
+    internal val transcript by derivedStateOf { messages.filterNot(ChatMsg::isTodoWriteReceipt) }
     private fun resetLivePanels() { pendingChild.clear(); childReceipts.clear(); plan.reset() }
     internal val delegateObservation = app.hermesandroid.sessions.DelegateObservation()
     private fun attestDelegation(reply: JsonObject) {
@@ -733,7 +736,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         graph.modelCatalog.load(pickerProfile)
         val epoch=graph.connectedEpoch
         if(runtimeId!=null) {
-            resetLivePanels(); tailFlight?.cancel(); tailFlight = null; refreshTail()
+            pendingChild.clear(); childReceipts.clear(); tailFlight?.cancel(); tailFlight = null; refreshTail()
             keepIndicators(); cachedAgents=if(agentsKnown) subagents.count { it.status=="running" } else if (agentsSnapshot) subagents.count { it.status=="running" }.takeIf { it>0 } else cachedAgents
             agentsKnown=false; subagents.clear(); percentCached=contextPercent!=null; listFlight?.cancel(); listFlight=null
             runtimeId=null; attachedPickTarget=null; infoFresh=false; indicatorKey=null
@@ -918,8 +921,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             messages.clear(); messages.addAll(merged)
             offline = false; cachedKeys = emptySet()
             current = messages.lastIndex.takeIf { messages.lastOrNull()?.key == streamingKey } ?: -1
+            plan.latestPage(accepted.rows, accepted.resolved, accepted.remaining != 0L)
         }
-        plan.hydrate(messages)
         return accepted.rows.size
     }
 
@@ -957,7 +960,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                         val fn = call["function"].obj()
                         val toolId = call.str("id").orEmpty()
                         out += msg(Role.Tool, "").copy(toolName = fn?.str("name").orEmpty(), toolId = toolId,
-                            args = fn?.str("arguments").orEmpty(), result = pendingHistoryResults.remove(toolId).orEmpty())
+                            args = fn?.get("arguments")?.let { if (it is JsonObject) it.toString() else (it as? JsonPrimitive)?.contentOrNull }.orEmpty(),
+                            result = pendingHistoryResults.remove(toolId).orEmpty())
                     }
                 }
                 "tool" -> {
@@ -1642,7 +1646,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 current = -1
             }
             "tool.start", "tool_call" -> {
-                val args = p.str("args_text") ?: p.str("context") ?: p["args"]?.toString().orEmpty()
+                val args = if (p.str("name") == "todo" || p.str("name") == "todo_list" || p.str("name") == "tool_call")
+                    p["args"].obj()?.toString() ?: p.str("args_text") ?: p.str("context").orEmpty()
+                else p.str("args_text") ?: p.str("context") ?: p["args"]?.toString().orEmpty()
                 val id = p.str("tool_id").orEmpty()
                 if (id.isEmpty() || messages.none { it.role == Role.Tool && it.toolId == id })
                     messages += msg(Role.Tool, "").copy(toolName = p.str("name").orEmpty(), toolId = id, args = args, done = false)
@@ -1655,11 +1661,21 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             }
             "tool.complete", "tool_result" -> {
                 val i = messages.indexOfLast { it.role == Role.Tool && it.toolId == p.str("tool_id") }
+                val raw = p["result"]?.let { if (it is JsonPrimitive) it.contentOrNull else it.toString() }
+                val out = p.str("output") ?: raw ?: p.str("result_text") ?: p.str("summary").orEmpty()
                 if (i >= 0) {
-                    val raw = p["result"]?.let { if (it is JsonPrimitive) it.contentOrNull else it.toString() }
-                    val out = p.str("output") ?: raw ?: p.str("result_text") ?: p.str("summary").orEmpty()
-                    messages[i] = messages[i].copy(result = out, text = p.str("summary").orEmpty(), done = true)
+                    val previous = messages[i]
+                    val confirmedArgs = p["args"].obj()?.toString()?.takeIf {
+                        previous.toolName == "todo" || previous.toolName == "todo_list" || previous.toolName == "tool_call"
+                    }
+                    messages[i] = previous.copy(args = confirmedArgs ?: previous.args, result = out, text = p.str("summary").orEmpty(), done = true)
+                } else if (p.str("name") in setOf("todo", "todo_list") && !p.str("tool_id").isNullOrBlank()) {
+                    // This completion is delivered even with tool-progress off (so its start can be absent).
+                    messages += msg(Role.Tool, p.str("summary").orEmpty()).copy(toolId = p.str("tool_id").orEmpty(),
+                        toolName = p.str("name").orEmpty(), args = p["args"].obj()?.toString().orEmpty(), result = out)
+                    current = -1
                 }
+                if (e.type == "tool.complete" && plan.needsRead(p)) refreshTail()
             }
             "message.complete" -> {
                 if (contextBinding() != null) acceptUsage(p["usage"].obj())
@@ -1695,7 +1711,6 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     sidecarContextReady(binding, p)
                 }
             }
-            "todo.updated" -> plan.update(p)
             "model.update" -> if (!sendingRoute && contextBinding()?.let { matchesInfo(p, it) } == true) applyInfo(p)
             "session.usage" -> if (contextBinding() != null) acceptUsage(p["usage"].obj() ?: p)
             "message.reaction" -> {
