@@ -90,6 +90,16 @@ class HistoryHttpTest {
         until { !chat.loadingOlder }
         assertTrue(chat.loadedPlan.entries.isEmpty()); assertFalse(chat.loadedPlan.partial)
     }
+
+    @Test fun delayedOlderPlanResponseFromPreviousEndpointCannotAdvanceWindow() {
+        planFixture(); start(2, 4)
+        pauseAt = 1; chat.loadOlder(null); until { requests.size == 2 }
+        graph.store.baseUrl = "http://127.0.0.1:1"
+        release.countDown(); until { !chat.loadingOlder }
+        assertTrue(chat.loadedPlan.entries.isEmpty())
+        assertEquals(0L, chat.historyProgress)
+        assertTrue(chat.hasOlder)
+    }
     @Test fun knownRemainderFromThisPageLimitsLastTap() {
         total = 10; exact = true; start(7, 120)
         chat.loadOlder(); until { !chat.loadingOlder && chat.messages.size > 7 }

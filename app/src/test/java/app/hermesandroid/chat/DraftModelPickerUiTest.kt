@@ -613,8 +613,9 @@ class DraftModelPickerUiTest {
         assertTimeline(); assertEquals(1, s.transcript.indexOfFirst { it.key == anchor })
         assertFalse(s.loadedPlan.partial); assertFalse(s.plan.expanded)
         tap("Expand task plan"); await("one child after replay and prepend") { measureRows(); widgets() == 1 }
-        s.openNew(); await("no previous plan in new chat") { measureRows(); !hasText("Task plan") }
+        s.openNew()
         assertTrue(s.loadedPlan.entries.isEmpty()); assertTrue(s.transcript.isEmpty())
+        await("no previous activity in new chat") { measureRows(); widgets() == 0 }
     }
 
     @Test fun onePlanMovesOutsideTranscriptAndKeepsManualDisclosure() {

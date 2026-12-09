@@ -168,6 +168,9 @@ internal fun todoCalls(message: JsonObject): List<Pair<String, JsonObject>> =
 
 internal data class TodoSnapshot(val revision: Long, val steps: List<PlanStep>)
 internal fun todoResult(message: JsonObject) = snapshot(message["content"].asObject())
+internal fun todoResultFailed(message: JsonObject): Boolean = message["content"].asObject()?.let {
+    "error" in it || "errors" in it || (it["success"] as? JsonPrimitive)?.booleanOrNull == false
+} == true
 private val todoStatuses = setOf("pending", "in_progress", "completed", "cancelled")
 private fun snapshot(value: JsonObject?): TodoSnapshot? {
     if (value == null || "error" in value || "errors" in value || (value["success"] as? JsonPrimitive)?.booleanOrNull == false) return null

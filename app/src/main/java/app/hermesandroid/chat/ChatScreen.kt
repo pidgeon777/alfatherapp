@@ -149,7 +149,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
     val autoScrollEnabled = graph.chatAutoScroll
     val s = graph.chat
     val planAtTop = graph.taskPlanPosition == TaskPlanPosition.Top
-    val planCard = remember(s.plan, graph) { androidx.compose.runtime.movableContentOf {
+    val planCard = remember(s.plan, graph, s.opened) { androidx.compose.runtime.movableContentOf {
         TurnPlanCard(s.plan, s.loadedPlan, graph.taskPlanView, graph::changeTaskPlanView)
     } }
     val c = C.colors

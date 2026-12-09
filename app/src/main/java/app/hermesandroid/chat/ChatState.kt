@@ -907,6 +907,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private suspend fun readHistoryPage(stored: String, generation: Int, older: Boolean, desired: Long,
                                         onPrepend: () -> Unit = {}, liveRefresh: Boolean = false): Int = pageLock.withLock {
         val epoch = graph.connectedEpoch
+        val endpoint = graph.store.baseUrl
         currentCoroutineContext().ensureActive()
         if (!sameHistory(stored, generation)) throw kotlinx.coroutines.CancellationException("Chat changed")
         val q = window.request(older, desired)
@@ -919,7 +920,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             val response = requireNotNull(client.rest("GET", path, dashboard = graph.activeDashboard).obj())
             currentCoroutineContext().ensureActive()
             if (!sameHistory(stored, generation)) throw kotlinx.coroutines.CancellationException("Chat changed")
-            if (epoch != graph.connectedEpoch) throw CancellationException("Connection changed")
+            if (epoch != graph.connectedEpoch || endpoint != graph.store.baseUrl) throw CancellationException("Connection changed")
             val accepted = window.validate(q, response, profile)
             val page = parseHistory(accepted.rows)
             val rebased = !older && window.extendTail(accepted)

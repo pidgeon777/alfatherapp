@@ -17,7 +17,7 @@ internal class LoadedTaskPlan {
     private sealed interface Fact {
         data class Prompt(val ordinary: Boolean) : Fact
         data class Calls(val intents: List<Pair<String, Intent>>) : Fact
-        data class Result(val callId: String, val state: TodoSnapshot) : Fact
+        data class Result(val callId: String, val state: TodoSnapshot?) : Fact
     }
     private data class Evidence(val row: Long, val physical: String?, val fact: Fact)
     private val evidence = ArrayDeque<Evidence>()
@@ -70,8 +70,9 @@ internal class LoadedTaskPlan {
             }.takeIf(List<*>::isNotEmpty) ?: return null)
             "tool" -> {
                 val call = row.str("tool_call_id")?.takeIf(String::isNotBlank) ?: return null
-                val state = todoResult(row) ?: return null
-                Fact.Result(call, state.copy(steps = state.steps.map { steps.getOrPut(it) { it } }))
+                val state = todoResult(row)
+                if (state == null && !todoResultFailed(row)) return null
+                Fact.Result(call, state?.copy(steps = state.steps.map { steps.getOrPut(it) { it } }))
             }
             else -> return null
         }
@@ -126,9 +127,12 @@ internal class LoadedTaskPlan {
                 is Fact.Result -> {
                     if (source to fact.callId in receipts) continue
                     val intent = calls.remove(fact.callId)
-                    if (intent == null) { gap(null); continue }
+                    if (intent == null) {
+                        if (fact.state != null) gap(null)
+                        continue
+                    }
                     receipts += source to fact.callId
-                    val next = fact.state
+                    val next = fact.state ?: continue // explicit failure has no effect on a proven baseline
                     val previous = before
                     if (intent.ids == null) { // GET only anchors a baseline, never updates the activity list.
                         if (previous != null && previous != next) gap(next)
