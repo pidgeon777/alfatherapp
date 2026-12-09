@@ -163,6 +163,37 @@ class DeviceRootUiTest {
         assertEquals("fixture-session", graph.chat.storedId)
     }
 
+    @Test fun newChatFromTheTopBarRemovesThePreviousPlanInTheSameRoute() {
+        mount(HomeDestination.Draft)
+        val todos = """[{"id":"one","content":"Previous route task","status":"in_progress"}]"""
+        val write = JsonPrimitive("""{"todos":$todos}""")
+        val result = JsonPrimitive("""{"todos":$todos,"revision":1}""")
+        val body = """{"session_id":"fixture-route","profile":"default","messages":[{"id":1,"role":"user","session_id":"fixture-route","content":"Previous route message"},{"id":2,"role":"assistant","session_id":"fixture-route","tool_calls":[{"id":"call","function":{"name":"todo_list","arguments":$write}}]},{"id":3,"role":"tool","session_id":"fixture-route","tool_call_id":"call","content":$result}]}"""
+        val transport = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val response = if (req.url.encodedPath == "/api/sessions/fixture-route/messages") body else "{}"
+            okhttp3.Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("OK").body(response.toResponseBody()).build()
+        }.build()
+        graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.set(graph.client, transport)
+        socket(); tap(text("Lab").single())
+        graph.changeTaskPlanView(app.hermesandroid.chat.TaskPlanView(scope = app.hermesandroid.chat.TaskPlanScope.Loaded))
+        val routeEntry = graph.route.entry
+        graph.chat.open("fixture-route", "Old chat")
+        val plan = host.get().getString(R.string.task_plan_title)
+        fun waitForPlan() {
+            repeat(150) { settle(1); if (text(plan).any()) return; Thread.sleep(3) }
+            fail("previous plan did not render")
+        }
+        waitForPlan()
+        assertTrue(text("Previous route task").any())
+        tap(label(host.get().getString(R.string.chatscreen_new_chat)).single())
+        assertEquals(routeEntry, graph.route.entry)
+        assertNull(graph.chat.storedId)
+        assertTrue(text(host.get().getString(R.string.chatscreen_empty_title)).any())
+        assertFalse(text(plan).any()); assertFalse(text("Previous route task").any()); assertFalse(text("Previous route message").any())
+    }
+
     @Test fun backDuringDrawerOpeningDoesNotSkipTheList() {
         mount(HomeDestination.Draft); socket(); tap(text("Lab").single())
         val dispatcher = host.get().onBackPressedDispatcher

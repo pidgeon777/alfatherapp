@@ -615,7 +615,13 @@ class DraftModelPickerUiTest {
         tap("Expand task plan"); await("one child after replay and prepend") { measureRows(); widgets() == 1 }
         s.openNew()
         assertTrue(s.loadedPlan.entries.isEmpty()); assertTrue(s.transcript.isEmpty())
-        await("no previous activity in new chat") { measureRows(); widgets() == 0 }
+        val planTitle = host.get().getString(R.string.task_plan_title)
+        val emptyTitle = host.get().getString(R.string.chatscreen_empty_title)
+        await("new transcript is rendered without any previous activity") {
+            measureRows()
+            assertTrue(s.loadedPlan.entries.isEmpty()); assertTrue(s.transcript.isEmpty())
+            hasText(emptyTitle) && widgets() == 0 && !hasText(planTitle) && !hasText("same question")
+        }
     }
 
     @Test fun onePlanMovesOutsideTranscriptAndKeepsManualDisclosure() {

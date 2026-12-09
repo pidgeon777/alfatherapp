@@ -224,7 +224,9 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
             if (atEnd && !s.loadingOlder) following = true
             else if (layout != null && following && !jumpingToStart && !list.isScrollInProgress) {
                 val end = layout.totalItemsCount - 1
-                if (end >= 0) list.scrollToItem(end, Int.MAX_VALUE / 2)
+                // A snapshot observer can resume from inside measure. Request the next layout
+                // instead of forcing a nested measure with scrollToItem.
+                if (end >= 0) list.requestScrollToItem(end, Int.MAX_VALUE / 2)
             }
         }
     }

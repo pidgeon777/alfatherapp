@@ -12,6 +12,7 @@ import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.semantics.*
@@ -50,7 +51,7 @@ class TranscriptAutoScrollTest {
 
     private val bottomInset = androidx.compose.runtime.mutableIntStateOf(0)
 
-    private fun mount() {
+    private fun mount(deliverSnapshotsDuringMeasure: Boolean = false) {
         host = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         graph = AppGraph(host.get().applicationContext, Store(host.get(), false).apply {
             activeId = "fixture"; baseUrl = "http://127.0.0.1:1"; username = "fixture"; password = "fixture"
@@ -61,7 +62,15 @@ class TranscriptAutoScrollTest {
             setParentCompositionContext(recomposer)
             setContent { AfTheme {
                 Box(Modifier.fillMaxSize().padding(bottom = bottomInset.intValue.dp)) {
-                    ChatScreen(graph, onMenu = {}) {}
+                    if (deliverSnapshotsDuringMeasure) {
+                        Layout(content = { ChatScreen(graph, onMenu = {}) }, modifier = Modifier.fillMaxSize()) { children, constraints ->
+                            val child = children.single().measure(constraints)
+                            // Deliver the lazy list's new layout while the owner is still measuring,
+                            // as Compose can do when another lazy list initializes derived state.
+                            Snapshot.sendApplyNotifications()
+                            layout(child.width, child.height) { child.place(0, 0) }
+                        }
+                    } else ChatScreen(graph, onMenu = {})
                 }
             } }
         })
@@ -278,6 +287,21 @@ class TranscriptAutoScrollTest {
         chat.messages.addAll(0, List(5) { ChatMsg(-1L - it, Role.User, "Older $it") }); settle()
         assertEquals("prepend preserves the same keyed visible row", anchor, textTop("History 0"), 0f)
         chat.openNew(); history(); assertTrue("new chat does not inherit detached state", atEnd())
+    }
+
+    @Test fun viewportRemeasureKeepsFollowingWithoutReenteringLayout() {
+        mount(deliverSnapshotsDuringMeasure = true)
+        history()
+        assertTrue("initial transcript follows the end", atEnd())
+        bottomInset.intValue = 160 // a layout change independent of chat state
+        settle()
+        assertTrue("recomposer must survive synchronous layout notifications",
+            recomposer.currentState.value >= Recomposer.State.Idle)
+        assertTrue("the smaller viewport still follows the absolute end", atEnd())
+        chat.openNew(); settle()
+        assertTrue(nodes().any { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any {
+            it.text == host.get().getString(R.string.chatscreen_empty_title)
+        } })
     }
 
     @Test fun disablingDuringAnAppendCancelsFollowBeforeLayout() {
