@@ -33,6 +33,9 @@ class Store(context: Context, private val encrypted: Boolean = true) {
     private val prefs = context.getSharedPreferences("hermes", Context.MODE_PRIVATE)
     private val settings = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
+    internal fun pickerPins(scope: String) = settings.getString("picker-pins:$scope", null)
+    internal fun savePickerPins(scope: String, value: String) = settings.edit().putString("picker-pins:$scope",value).apply()
+
     init {
         // Single-dashboard installs (≤ 0.4) kept their keys unprefixed: move them under an id.
         if (prefs.contains("url") && !prefs.contains("active")) {

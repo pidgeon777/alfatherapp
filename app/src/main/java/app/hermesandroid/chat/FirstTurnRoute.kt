@@ -21,14 +21,23 @@ internal data class PickTarget(val runtime: String, val stored: String, val cano
 internal suspend fun applyFirstPick(pick: DraftPick, target: PickTarget, data: PickerData, checkBinding: () -> Unit,
     call: PickRpc, legacyInfo: suspend () -> JsonObject, confirm: suspend (String) -> Boolean): JsonObject {
     checkBinding()
-    val row = requireNotNull(data.row(pick.provider)); val option = requireNotNull(data.option(pick.provider,pick.model))
+    val row = requireNotNull(data.row(pick.provider))
+    if (pick.explicitModel) requireNotNull(data.option(pick.provider,pick.model))
+    val option = requireNotNull(data.capability(pick.provider,pick.model))
     require(pick.effort == null || pick.effort in option.efforts)
+    require(pick.fast == null || option.fast == true)
     val sid = target.runtime
+    if (target.canonical) check(sid == target.stored && target.fence != null)
     suspend fun rpc(method: String, params: JsonObject): JsonObject {
         checkBinding(); val reply = requireNotNull(call(method,params).obj()); checkBinding(); return reply
     }
     fun route(info: JsonObject) = info.str("model") == pick.model && info.str("provider") in row.names
-    val info = if (target.canonical) {
+    val info = if (!pick.explicitModel && pick.effort == null) {
+        // Fast-only means inherit the route, but prove this runtime still uses the model that supports it.
+        rpc("session.info",buildJsonObject { put("session_id",sid) }).also {
+            if (target.canonical) check(it.str("desktop_protocol") == "hermes-gateway-v1" && it.str("profile_name") == pick.owner.profile)
+        }
+    } else if (target.canonical) {
         check(sid == target.stored); val fence = checkNotNull(target.fence)
         val op = if(pick.explicitModel) "model" else "reasoning"
         suspend fun mutate(token: String?): JsonObject = rpc("session.mutate",buildJsonObject {
@@ -62,5 +71,14 @@ internal suspend fun applyFirstPick(pick: DraftPick, target: PickTarget, data: P
     }
     checkBinding(); check(info.str("profile_name")?.let { it==pick.owner.profile } != false); check(route(info)) { "Gateway did not verify the selected model and provider" }
     pick.effort?.let { e -> check(info.str("reasoning_effort")==e && (info.str("reasoning_effort_wire")==e || e=="none" && option.disable==true && info.str("reasoning_effort_wire")=="")) { "Gateway did not verify the requested thinking level" } }
-    return info
+    return pick.fast?.let { JsonObject(info + ("fast" to JsonPrimitive(setSessionFast(sid,it,::rpc)))) } ?: info
+}
+
+/** Same live-session config contract as Hermes Mobile; missing or clamped ACK is not success. */
+internal suspend fun setSessionFast(sid: String, requested: Boolean, call: suspend (String,JsonObject) -> JsonObject): Boolean {
+    val ack = call("config.set",buildJsonObject { put("session_id",sid); put("key","fast"); put("value",if (requested) "fast" else "normal") })
+    val effective = when (ack.str("value")) { "fast", "priority" -> true; "normal", "default" -> false; else -> null }
+    check(ack.str("key") == "fast" && ack.str("scope") in setOf(null,"session") && ack.str("session_id")?.let { it == sid } != false &&
+        ack.bool("deferred") != true && effective == requested) { app.hermesandroid.tr(app.hermesandroid.R.string.picker_change_unconfirmed) }
+    return requested
 }

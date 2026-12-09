@@ -26,6 +26,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.foundation.selection.toggleable
@@ -82,7 +84,7 @@ internal val REASONING = listOf(
 )
 
 /** An effort's name ("high" → "High"); an unknown one as it comes. */
-internal fun reasoningLabel(value: String) = REASONING.firstOrNull { it.first == value }?.second?.let { tr(it) } ?: value.replaceFirstChar { it.uppercase() }
+internal fun reasoningLabel(value: String) = REASONING.firstOrNull { it.first.equals(value, ignoreCase = true) }?.second?.let { tr(it) } ?: value.replaceFirstChar { it.uppercase() }
 
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -126,18 +128,45 @@ fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
     val profile = s.pickerProfile
     val connection by s.graph.client.connected.collectAsState()
     val identity by s.graph.store.identityChanges.collectAsState()
+    val refused by s.graph.client.authRefused.collectAsState()
+    val owner = remember(connection, identity, profile, s.graph.connectedEpoch) { s.graph.modelCatalog.owner(profile) }
     val catalog = remember(connection,identity,s.inventory) { s.inventory }
     val providers = catalog?.providers.orEmpty()
     val picked = s.pickerModel to s.pickerProvider
-    var open by remember(s.opened, catalog) { mutableStateOf(picked.second ?: providers.firstOrNull()?.slug) }
+    var pins by remember(owner) { mutableStateOf(owner?.let(s.graph.modelCatalog::pins) ?: PickerPins()) }
+    var query by remember(s.opened, owner) { mutableStateOf("") }
+    val search = query.trim()
+    val visible = remember(providers, search, pins.providers) {
+        providers.mapNotNull { p ->
+            val providerMatch = (p.names + p.title).any { it.contains(search, ignoreCase = true) }
+            val rows = if (providerMatch) p.models else p.models.filter { m ->
+                (m.aliases + listOfNotNull(m.id, m.label, modelLabel(m.id))).any { it.contains(search, ignoreCase = true) }
+            }
+            if (rows.isEmpty()) null else p to rows
+        }.sortedBy { (p, _) -> pins.providers.indexOf(p.slug).takeIf { it >= 0 } ?: Int.MAX_VALUE }
+    }
+    val pinned = remember(pins.models, visible) {
+        pins.models.mapNotNull { route ->
+            visible.firstOrNull { it.first.slug == route.provider }?.let { (p, rows) -> rows.firstOrNull { it.id == route.model }?.let { p to it } }
+        }
+    }
+    var open by remember(s.opened, catalog) { mutableStateOf(catalog?.row(picked.second)?.slug?.takeIf { slug -> providers.any { it.slug == slug } } ?: providers.firstOrNull()?.slug) }
     var error by remember(s.opened) { mutableStateOf<String?>(null) }
-    LaunchedEffect(s.opened, profile, s.graph.connectedEpoch) { s.graph.modelCatalog.load(profile) }
+    LaunchedEffect(s.opened, profile, owner, s.graph.connectedEpoch) { s.graph.modelCatalog.load(profile) }
+    val inventoryStatus = when {
+        refused || s.graph.modelCatalog.refused(profile) -> R.string.picker_auth_refused
+        !connection -> R.string.picker_socket_connecting
+        owner == null -> R.string.picker_identity_pending
+        s.graph.modelCatalog.failed(profile) && providers.isEmpty() -> R.string.picker_inventory_failed
+        catalog == null -> R.string.sheets_loading
+        else -> null
+    }
 
     // Every pick applies at once (a separate "apply" button sat below the model list, and closing the sheet
     // without reaching it silently dropped the choice).
     fun run(block: suspend () -> Unit) = scope.launch {
         error = null
-        try { block() } catch (e: Exception) { error = e.message }
+        try { block() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { error = e.message }
     }
     fun pickModel(m: String, p: String) = run { s.setModel(m, p) }
 
@@ -145,15 +174,19 @@ fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
         LazyColumn(Modifier.fillMaxWidth().heightIn(max = 640.dp), contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(24.dp)) {
             item { Text(stringResource(R.string.sheets_model), style = CType.headline, color = c.text, modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) }
             error?.let { item { app.hermesandroid.ui.components.ErrorState(it, inset = 0.dp) } }
-            item {
+            if (inventoryStatus == null || s.pickerCapability != null) item {
                 SettingsGroup(stringResource(R.string.sheets_reasoning), AF.Psychology) {
                     if (s.canInherit && s.visiblePick?.effort!=null) TextButton({ s.resetRequestedEffort() }) { Text(stringResource(R.string.picker_default_effort)) }
-                    if (catalog?.option(picked.second,picked.first)?.let { it.reasoning != false && it.levels == null } == true)
+                    if (s.pickerCapability?.let { it.reasoning == true && it.levels == null } == true)
                         Text(stringResource(R.string.picker_requested_effort),style=CType.footnote,color=c.secondary,modifier=Modifier.padding(12.dp))
                     Row(Modifier.horizontalScroll(rememberScrollState()).padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val option = catalog?.option(picked.second,picked.first)
+                        val option = s.pickerCapability
                         val efforts = option?.efforts.orEmpty()
-                        if (efforts.isEmpty()) Text(stringResource(R.string.picker_no_effort),style=CType.footnote,color=c.secondary)
+                        if (efforts.isEmpty()) Text(stringResource(when {
+                            s.preparingSession -> R.string.chat_session_preparing
+                            option?.reasoning == false || option?.levels?.isEmpty() == true -> R.string.picker_no_effort
+                            else -> R.string.picker_effort_unknown
+                        }),style=CType.footnote,color=c.secondary)
                         efforts.forEach { value ->
                             val sel = s.pickerEffort == value
                             Text(
@@ -173,47 +206,55 @@ fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
             item {
                 SettingsGroup(stringResource(R.string.sheets_model), AF.Memory) {
                     if (s.canInherit) TextButton({ s.inheritPick() }) { Text(stringResource(R.string.picker_inherit)) }
-                    if (!connection || s.graph.modelCatalog.owner(profile)==null) Text(stringResource(R.string.picker_disconnected),style=CType.footnote,color=c.secondary)
-                    else if (catalog == null && !s.graph.modelCatalog.failed(profile)) Text(stringResource(R.string.sheets_loading), style = CType.footnote, color = c.secondary, modifier = Modifier.padding(16.dp))
+                    inventoryStatus?.let { Text(stringResource(it), style = CType.footnote, color = c.secondary, modifier = Modifier.padding(16.dp)) }
                     if (connection && (s.graph.modelCatalog.failed(profile) || catalog != null)) TextButton({ s.graph.modelCatalog.load(profile,true) }) {
                         Text(stringResource(if (s.graph.modelCatalog.failed(profile)) R.string.controls_retry else R.string.picker_refresh))
                     }
-                    providers.forEachIndexed { i, p ->
-                        if (i > 0) app.hermesandroid.ui.components.Divider(inset = 46.dp)
-                        val expanded = open == p.slug
-                        Row(Modifier.fillMaxWidth().heightIn(min = 50.dp).pressable(haptic = Haptic.Light) { open = if (expanded) null else p.slug }.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(AF.ViewInAr, null, tint = c.accent, modifier = Modifier.width(20.dp).size(18.dp))
-                            Spacer(Modifier.width(10.dp))
-                            Text(p.title, style = CType.subheadline.semibold(), color = c.text, modifier = Modifier.weight(1f))
-                            Text("${p.models.size}", style = CType.caption, color = c.secondary)
-                            Icon(AF.ExpandMore, null, tint = c.tertiary, modifier = Modifier.rotate(if (expanded) 180f else 0f))
+                    if (providers.isNotEmpty()) {
+                        val hint = stringResource(R.string.picker_search)
+                        OutlinedTextField(query, { query = it }, label = { Text(hint) }, singleLine = true,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp).semantics { contentDescription = hint })
+                    }
+                    if (pinned.isNotEmpty()) {
+                        Text(stringResource(R.string.picker_pinned), style = CType.subheadline.semibold(), color = c.text, modifier = Modifier.padding(12.dp))
+                        pinned.forEach { (p, m) ->
+                            PickerModelRow(m, p.title, picked == (m.id to p.slug), true, { pickModel(m.id,p.slug) }) {
+                                owner?.let { pins = s.graph.modelCatalog.pin(it,p.slug,m.id) }
+                            }
                         }
-                        if (expanded) p.models.forEach { (id, label) ->
-                            val sel = picked.first == id && picked.second == p.slug
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(12.dp))
-                                    .background(if (sel) c.accent.copy(alpha = if (c.dark) 0.14f else 0.08f) else androidx.compose.ui.graphics.Color.Transparent)
-                                    .pressable(haptic = Haptic.Selection) { if (!sel) pickModel(id, p.slug) }
-                                    .padding(start = 34.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    // The name the composer's pill shows, then the server's label and the id it stands for.
-                                    Text(modelLabel(id), style = CType.subheadline.medium(), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    listOfNotNull(label, id.takeIf { it != modelLabel(it) }).joinToString(" · ").takeIf { it.isNotEmpty() }
-                                        ?.let { Text(it, style = CType.caption, color = c.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                                }
-                                if (sel) Icon(AF.CheckCircle, null, tint = c.accent)
+                    }
+                    if (search.isNotEmpty() && visible.isEmpty()) Text(stringResource(R.string.picker_search_empty),modifier=Modifier.padding(12.dp),color=c.secondary)
+                    visible.forEachIndexed { i, (p, rows) ->
+                        if (i > 0) app.hermesandroid.ui.components.Divider(inset = 46.dp)
+                        val expanded = search.isNotEmpty() || open == p.slug
+                        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(Modifier.weight(1f).heightIn(min = 50.dp).pressable(haptic = Haptic.Light) { open = if (expanded) null else p.slug }, verticalAlignment = Alignment.CenterVertically) {
+                                Icon(AF.ViewInAr, null, tint = c.accent, modifier = Modifier.width(20.dp).size(18.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Text(p.title, style = CType.subheadline.semibold(), color = c.text, modifier = Modifier.weight(1f))
+                                Text("${rows.size}", style = CType.caption, color = c.secondary)
+                                Icon(AF.ExpandMore, null, tint = c.tertiary, modifier = Modifier.rotate(if (expanded) 180f else 0f))
+                            }
+                            PickerPin(p.title, p.slug in pins.providers) { owner?.let { pins = s.graph.modelCatalog.pin(it,p.slug) } }
+                        }
+                        if (expanded) rows.filterNot { ModelRoute(p.slug,it.id) in pins.models }.forEach { m ->
+                            PickerModelRow(m, null, picked == (m.id to p.slug), false, { pickModel(m.id,p.slug) }) {
+                                owner?.let { pins = s.graph.modelCatalog.pin(it,p.slug,m.id) }
                             }
                         }
                     }
                 }
             }
             item {
-                if (!s.localPicker) SettingsGroup(stringResource(R.string.sheets_execution), AF.Tune) {
-                    ToggleRow(stringResource(R.string.sheets_fast_mode), stringResource(R.string.sheets_fast_mode_detail), s.fast) { on -> run { s.setOption("fast", if (on) "fast" else "normal") } }
-                    app.hermesandroid.ui.components.Divider(inset = 16.dp)
-                    ToggleRow("YOLO", stringResource(R.string.sheets_yolo_detail), s.yolo) { on -> run { s.setOption("yolo", if (on) "1" else "0") } }
+                if (!s.localPicker || s.pickerModel != null) SettingsGroup(stringResource(R.string.sheets_execution), AF.Tune) {
+                    when (s.pickerCapability?.fast) {
+                        true -> ToggleRow(stringResource(R.string.sheets_fast_mode), stringResource(R.string.sheets_fast_mode_detail), s.pickerFast) { on -> run { s.setOption("fast", if (on) "fast" else "normal") } }
+                        else -> Text(stringResource(if (s.pickerCapability?.fast == false) R.string.picker_fast_unsupported else R.string.picker_fast_unknown), color=c.secondary, style=CType.footnote, modifier=Modifier.padding(12.dp))
+                    }
+                    if (!s.localPicker) {
+                        app.hermesandroid.ui.components.Divider(inset = 16.dp)
+                        ToggleRow("YOLO", stringResource(R.string.sheets_yolo_detail), s.yolo) { on -> run { s.setOption("yolo", if (on) "1" else "0") } }
+                    }
                 }
             }
         }
@@ -222,10 +263,35 @@ fun ModelPickerSheet(s: ChatState, onDismiss: () -> Unit) {
 }
 
 @Composable
+private fun PickerPin(name: String, pinned: Boolean, onClick: () -> Unit) {
+    IconButton(onClick) { Icon(if (pinned) AF.Star else AF.StarBorder, stringResource(if (pinned) R.string.picker_unpin else R.string.picker_pin,name), tint = if (pinned) C.colors.accent else C.colors.secondary) }
+}
+
+@Composable
+private fun PickerModelRow(model: PickerModel, provider: String?, selected: Boolean, pinned: Boolean, onSelect: () -> Unit, onPin: () -> Unit) {
+    val c = C.colors
+    val title = modelLabel(model.id)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(12.dp))
+        .background(if (selected) c.accent.copy(alpha = if (c.dark) 0.14f else 0.08f) else androidx.compose.ui.graphics.Color.Transparent), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).heightIn(min = 48.dp).pressable(label = title, haptic = Haptic.Selection) { if (!selected) onSelect() }
+            .padding(start = 30.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = CType.subheadline.medium(), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                listOfNotNull(provider, model.label, model.id.takeIf { it != title }).joinToString(" · ").takeIf(String::isNotEmpty)
+                    ?.let { Text(it, style = CType.caption, color = c.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            }
+            if (selected) Icon(AF.CheckCircle, null, tint = c.accent)
+        }
+        PickerPin(title,pinned,onPin)
+    }
+}
+
+@Composable
 private fun ToggleRow(title: String, detail: String, value: Boolean, onChange: (Boolean) -> Unit) {
     val c = C.colors
     Row(
         Modifier.fillMaxWidth().toggleable(value, interactionSource = null, indication = null, role = Role.Switch, onValueChange = onChange)
+            .semantics { contentDescription = title }
             .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -245,12 +311,13 @@ internal fun ContextSheet(s: ChatState, initial: ContextSheetRead?, onDismiss: (
     val view = s.opened
     val runtime = s.runtimeId
     val epoch = s.graph.connectedEpoch
-    var data by remember(view, runtime, epoch) { mutableStateOf<JsonObject?>(null) }
-    var loaded by remember(view, runtime, epoch) { mutableStateOf(false) }
+    val route = s.contextRouteVersion
+    var data by remember(view, runtime, epoch, route) { mutableStateOf<JsonObject?>(null) }
+    var loaded by remember(view, runtime, epoch, route) { mutableStateOf(false) }
     var focus by remember(view) { mutableStateOf("") }
-    LaunchedEffect(view, runtime, epoch) {
+    LaunchedEffect(view, runtime, epoch, route) {
         if (runtime != null) {
-            val original = initial?.takeIf { it.epoch == epoch && it.runtime == runtime }?.request
+            val original = initial?.takeIf { it.epoch == epoch && it.runtime == runtime }?.request?.takeUnless { it.isCancelled }
             data = (original ?: s.requestContext())?.await()
             loaded = true
         }

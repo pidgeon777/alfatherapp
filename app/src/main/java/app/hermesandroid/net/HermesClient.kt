@@ -159,6 +159,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     private val liveDashboard = MutableStateFlow<String?>(null)
     val connectedDashboard: kotlinx.coroutines.flow.StateFlow<String?> get() = liveDashboard
     val lastError = MutableStateFlow<String?>(null)
+    internal val authRefused = MutableStateFlow(false)
     var declinesNotShown = false
         private set
     /** Runs after every successful (re)connect, once the socket is ready for RPCs. */
@@ -171,6 +172,18 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     @Volatile private var wantConnected = false
     private var connectJob: Job? = null
     private var pingJob: Job? = null
+
+    init {
+        // Never retroactively assign a ready socket to a principal that arrived after its ticket.
+        scope.launch {
+            kotlinx.coroutines.flow.combine(connected, store.identityChanges) { live, _ -> live }
+                .collect { live ->
+                    if (live && connected.value && authenticatedOrigin == null && origin() != null) {
+                        stop(); start()
+                    }
+                }
+        }
+    }
 
     private val base get() = store.baseUrl.trimEnd('/')
 
@@ -320,11 +333,13 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
             try {
                 openSocket()
                 lastError.value = null
+                if (authenticatedOrigin != null) authRefused.value = false
                 return
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 lastError.value = e.message ?: e.toString()
+                if (e is HttpError && e.code in setOf(401, 403)) authRefused.value = true
                 android.util.Log.w("HermesClient", "connect attempt $attempt failed: ${lastError.value}")
                 val half = ws
                 half?.cancel()
@@ -341,10 +356,12 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
         val dashboard = store.activeId
         sessionAuthority = false
         val identity = origin()
-        val ticket = rest("POST", "/api/auth/ws-ticket").obj()?.str("ticket") ?: throw IOException(tr(R.string.hermesclient_no_ticket))
+        val endpoint = base
+        val ticket = rest("POST", "/api/auth/ws-ticket", dashboard = dashboard).obj()?.str("ticket") ?: throw IOException(tr(R.string.hermesclient_no_ticket))
+        if (endpoint != base || identity != origin()) throw IOException(tr(R.string.hermesclient_connection_lost))
         val gate = CompletableDeferred<Unit>()
         ready = gate
-        val url = "$base/api/ws?ticket=" + URLEncoder.encode(ticket, "UTF-8")
+        val url = "$endpoint/api/ws?ticket=" + URLEncoder.encode(ticket, "UTF-8")
         // The host plugin tells its clients apart by this header (reply-source filtering); the name is its protocol.
         val socket = wsHttp.newWebSocket(Request.Builder().url(url).header("X-Conduit-Client", "conduit").build(), Listener())
         ws = socket
@@ -407,6 +424,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) { if(ws===webSocket) handle(bytes.utf8()) }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (ws === webSocket && response?.code in setOf(401, 403)) authRefused.value = true
             lastError.value = response?.let { tr(R.string.hermesclient_ws_refused, it.code) } ?: t.message
             lost(webSocket)
         }

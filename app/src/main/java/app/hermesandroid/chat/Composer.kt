@@ -33,6 +33,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.key
@@ -105,6 +107,13 @@ internal fun Composer(s: ChatState, profile: String, onModel: () -> Unit, onCont
     Column {
         val slashQuery = s.draft.takeIf { it.startsWith("/") && ' ' !in it }?.drop(1)?.lowercase()
         AppearWith(slashQuery) { q -> SlashPopover(s.slashCommands.filter { it.name.startsWith(q) }) { s.draft = "/${it.name} " } }
+        val connected by s.graph.client.connected.collectAsState()
+        val refused by s.graph.client.authRefused.collectAsState()
+        if (connected && !refused && s.preparingSession) {
+            Text(stringResource(R.string.chat_session_preparing), style = CType.footnote, color = c.secondary, modifier = Modifier.padding(horizontal = 20.dp))
+        } else if (connected && s.sessionPreparationFailed && !s.workerChat) {
+            TextButton(onClick = s::retryPreparation) { Text(stringResource(R.string.chat_session_retry)) }
+        }
         ComposerCard {
             Appear(s.attachments.isNotEmpty() || s.council) { AttachmentStrip(s) }
             Row(verticalAlignment = Alignment.Top) {

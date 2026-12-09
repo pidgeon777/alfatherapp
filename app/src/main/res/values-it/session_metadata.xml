@@ -1,0 +1,18 @@
+<resources>
+    <string name="chat_session_preparing">Preparazione della sessione in corso…</string>
+    <string name="chat_session_retry">Riprova preparazione sessione</string>
+    <string name="picker_socket_connecting">Connessione alla dashboard in corso…</string>
+    <string name="picker_identity_pending">Verifica dell’account in corso…</string>
+    <string name="picker_auth_refused">Autenticazione rifiutata. Verifica l’accesso alla dashboard.</string>
+    <string name="picker_inventory_failed">Nessun modello ricevuto. Controlla la dashboard o riprova.</string>
+    <string name="picker_effort_unknown">La dashboard non ha indicato i livelli di ragionamento del modello attivo.</string>
+    <string name="picker_search">Cerca modelli e provider</string>
+    <string name="picker_search_empty">Nessun modello corrispondente</string>
+    <string name="picker_pinned">Modelli fissati</string>
+    <string name="picker_pin">Fissa %1$s</string>
+    <string name="picker_unpin">Rimuovi %1$s dai fissati</string>
+    <string name="picker_fast_unknown">Supporto per la modalità Veloce non dichiarato.</string>
+    <string name="picker_fast_unsupported">La modalità Veloce non è disponibile per questo modello.</string>
+    <string name="picker_fast_draft">Disponibile dopo la creazione della sessione.</string>
+    <string name="picker_change_unconfirmed">La dashboard non ha confermato il cambio.</string>
+</resources>

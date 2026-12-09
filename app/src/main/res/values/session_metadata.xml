@@ -1,0 +1,18 @@
+<resources>
+    <string name="chat_session_preparing">Preparing the session…</string>
+    <string name="chat_session_retry">Retry session preparation</string>
+    <string name="picker_socket_connecting">Connecting to the dashboard…</string>
+    <string name="picker_identity_pending">Verifying the account…</string>
+    <string name="picker_auth_refused">Authentication was refused. Check your dashboard sign-in.</string>
+    <string name="picker_inventory_failed">No models received. Check the dashboard or retry.</string>
+    <string name="picker_effort_unknown">No thinking capability reported for the active model.</string>
+    <string name="picker_search">Search models and providers</string>
+    <string name="picker_search_empty">No matching models</string>
+    <string name="picker_pinned">Pinned models</string>
+    <string name="picker_pin">Pin %1$s</string>
+    <string name="picker_unpin">Unpin %1$s</string>
+    <string name="picker_fast_unknown">Fast mode capability not reported.</string>
+    <string name="picker_fast_unsupported">Fast mode is not available for this model.</string>
+    <string name="picker_fast_draft">Available after the session is created.</string>
+    <string name="picker_change_unconfirmed">The dashboard did not confirm the change.</string>
+</resources>

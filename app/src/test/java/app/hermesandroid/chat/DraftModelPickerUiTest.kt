@@ -47,11 +47,13 @@ class DraftModelPickerUiTest {
     @Volatile private var socket: WebSocket? = null
     private val historyGate = java.util.concurrent.CountDownLatch(1)
     @Volatile private var httpCatalog: String? = null
+    @Volatile private var httpModelInfo: String? = null
     @Volatile private var transcriptRows = ""
     private var heldHistory = false
     private var contextFixture = false
     private var autoResumeContext = true
     private var authority = true
+    private var delayedIdentity = false
     private val countersOnly = """{"input":91234,"output":1234,"total":92468,"calls":7,"model":"plain"}"""
     private fun breakdown(used: Long, max: Long, percent: Int) =
         """{"categories":[{"id":"system_prompt","color":"blue","label":"System prompt","tokens":3200}],"estimated_total":3200,"context_used":$used,"context_max":$max,"context_percent":$percent,"context_estimated":true,"context_source":"local_estimate","model":"plain"}"""
@@ -96,12 +98,13 @@ class DraftModelPickerUiTest {
             return when(request.url.encodedPath) {
                 "/api/sessions/existing/messages" -> MockResponse.Builder().body("""{"session_id":"existing","profile":"default","messages":[$transcriptRows]}""").build()
                 "/api/model/options" -> httpCatalog?.let { MockResponse.Builder().body(it).build() } ?: MockResponse.Builder().code(404).build()
+                "/api/model/info" -> httpModelInfo?.let { MockResponse.Builder().body(it).build() } ?: MockResponse.Builder().code(404).build()
                 "/api/auth/ws-ticket" -> MockResponse.Builder().body("""{"ticket":"fixture"}""").build()
                 "/api/ws" -> MockResponse.Builder().webSocketUpgrade(listener).build()
                 else -> MockResponse.Builder().body("""{"messages":[],"sessions":[]}""").build()
             }
         } }; server.start()
-        graph = AppGraph(host.get().applicationContext, Store(host.get(), false).apply { addDashboard(); username="fixture"; password="fixture"; baseUrl=server.url("/").toString().trimEnd('/') })
+        graph = AppGraph(host.get().applicationContext, Store(host.get(), false).apply { addDashboard(); username=if (delayedIdentity) "" else "fixture"; password="fixture"; baseUrl=server.url("/").toString().trimEnd('/') })
         val view=ComposeView(host.get()); scope.launch { recomposer.runRecomposeAndApplyChanges() }; view.setParentCompositionContext(recomposer)
         view.setContent { AfTheme { if (drawer) Sidebar(graph) { drawer=false } else ChatScreen(graph,{drawer=true}) } }; host.get().setContentView(view)
         graph.client.start(); await("authenticated ready") { graph.connectedEpoch > 0 }
@@ -117,12 +120,58 @@ class DraftModelPickerUiTest {
         assertNull(graph.chat.runtimeId); assertNull(calls["session.create"]); assertNull(calls["config.set"])
         assertEquals(1,calls.getValue("model.options").size)
     }
+    @Test fun coldDraftRecoversWhenIdentityArrivesAfterSocketReady() {
+        delayedIdentity=true; httpCatalog=catalog; mount(); fresh(); tap("Model")
+        assertNull(graph.modelCatalog.data(graph.profile))
+        val epoch=graph.connectedEpoch
+        graph.store.username="fixture"
+        await("fresh authenticated socket preloads the explicit inventory") { graph.connectedEpoch > epoch && graph.modelCatalog.data(graph.profile)!=null }
+        tap("example(ext)"); tap("High")
+        assertEquals("example(ext)",graph.chat.pickerModel); assertEquals("high",graph.chat.pickerEffort)
+        assertEquals(1,urls.count { it=="/api/model/options" }); assertNull(calls["session.create"]); assertNull(calls["config.set"])
+    }
     @Test fun pickerSelectsOnFreshLocalComposerBeforeFirstSend() {
         mount(); fresh(); tap("Model"); await("catalog requested") { calls["model.options"] != null }; reply(calls.getValue("model.options").single(),catalog)
         await("provider row") { button("Fixture Proxy") != null }; if (button("example(ext)")==null) tap("Fixture Proxy")
         tap("example(ext)"); tap("High"); repeat(4){tick()}
         assertTrue("local choice is visible before a runtime exists",tree().any { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == "example(ext)" } && n.config.getOrNull(SemanticsActions.OnClick)?.label == "Model" } || graph.chat.model == "example(ext)")
         assertNull(calls["config.set"]); assertNull(calls["session.create"])
+    }
+    @Test fun draftSearchAndPinsAreLocalAndIsolated() {
+        httpCatalog=catalog.replace("\"example(ext)\",\"plain\"", "{\"id\":\"example(ext)\",\"aliases\":[\"external-route\"]},\"plain\"")
+        mount(); fresh(); tap("Model"); tap("Pin Fixture Proxy"); tap("Pin example(ext)")
+        val search=host.get().getString(R.string.picker_search)
+        fun query(value:String) {
+            val input=tree().first { SemanticsActions.SetText in it.config && search in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() }
+            assertTrue(input.config[SemanticsActions.SetText].action!!.invoke(AnnotatedString(value)))
+        }
+        query("external-route"); await("model alias result") { button("example(ext)")!=null && button("plain")==null }
+        query("custom:proxy-fixture"); await("provider alias result") { button("plain")!=null }
+        dismissPicker(); tap("Model"); tap("Unpin example(ext)")
+        await("model unpinned") { button("Pin example(ext)")!=null }
+        val epoch=graph.connectedEpoch
+        graph.store.username="other"; graph.client.stop(); graph.client.start()
+        await("separate account") { graph.connectedEpoch > epoch && graph.chat.inventory != null }
+        await("no pins from previous account") { button("Pin Fixture Proxy")!=null && button("Unpin Fixture Proxy")==null }
+        assertNull(calls["session.create"]); assertNull(calls["config.set"])
+    }
+    private fun dismissPicker() {
+        org.robolectric.shadows.ShadowDialog.getLatestDialog().onBackPressed()
+        await("picker dismissed") { !graph.chat.showModelPicker }
+    }
+    @Test fun draftFastAndExactEffortApplyOnlyAfterRuntimeAndReadback() {
+        httpCatalog=catalog.replace("\"can_disable_reasoning\":false", "\"can_disable_reasoning\":false,\"fast\":true,\"reasoning_efforts\":[\"xhigh\",\"max\"]")
+        mount(); fresh(); tap("Model"); tap("example(ext)"); tap(reasoningLabel("xhigh")); tap(host.get().getString(R.string.sheets_fast_mode))
+        assertEquals("xhigh",graph.chat.pickerEffort); assertNull(calls["session.create"]); assertNull(calls["config.set"])
+        dismissPicker(); graph.chat.draft="tier fixture"; graph.chat.send(); val create=pending("session.create")
+        reply(create,"""{"session_id":"new","stored_session_id":"new","revision":4,"execution_generation":2,"info":{"profile_name":"default","desktop_protocol":"hermes-gateway-v1","model":"base","provider":"custom:proxy-fixture"}}""")
+        val mutation=pending("session.mutate"); assertEquals("xhigh",mutation["params"].obj()?.get("payload").obj()?.str("reasoning"))
+        reply(mutation,"""{"session_id":"new","operation":"model","revision":5,"execution_generation":3}""")
+        reply(pending("session.info"),"""{"desktop_protocol":"hermes-gateway-v1","profile_name":"default","model":"example(ext)","provider":"custom:proxy-fixture","reasoning_effort":"xhigh","reasoning_effort_wire":"xhigh"}""")
+        val fast=pending("config.set"); val p=fast["params"].obj()!!
+        assertEquals("fast",p.str("key")); assertEquals("new",p.str("session_id")); assertEquals("fast",p.str("value")); assertNull(calls["prompt.submit"])
+        reply(fast,"""{"key":"fast","value":"priority","scope":"session"}""")
+        assertEquals("new",pending("prompt.submit")["params"].obj()?.str("session_id")); assertEquals(1,calls.getValue("config.set").size)
     }
     private fun pending(method: String): JsonObject { await("request $method") { calls[method]?.isNotEmpty()==true }; return calls.getValue(method).last() }
     private fun selectAndSend() {
@@ -140,6 +189,83 @@ class DraftModelPickerUiTest {
         reply(mutation,"""{"session_id":"new","operation":"model","model":"example(ext)","provider":"custom:proxy-fixture","revision":5,"execution_generation":3,"effort":"high"}""")
         val verify=pending("session.info"); assertNull(calls["prompt.submit"]); reply(verify,"""{"desktop_protocol":"hermes-gateway-v1","profile_name":"default","model":"example(ext)","provider":"custom:proxy-fixture","reasoning_effort":"high","reasoning_effort_wire":"high"}""")
         val prompt=pending("prompt.submit"); val params=prompt["params"].obj()!!; assertFalse(params.str("submission_id").isNullOrBlank()); assertEquals("first turn",params.str("text")); reply(prompt,"""{"admission_id":"turn","ref":{"profile_id":"/fixture","session_id":"new"},"status":"started","outcome":null}"""); await("admitted and draft retired") { graph.chat.visiblePick==null }; assertEquals(1,calls.getValue("prompt.submit").size)
+    }
+    @Test fun partialLegacyResumeHydratesFromItsRuntimeWhileHistoryIsBlocked() {
+        authority=false; autoResumeContext=false; heldHistory=true; httpCatalog=catalog; mount()
+        graph.chat.open("existing","Existing"); drawer=false
+        reply(pending("session.resume"),"""{"session_id":"old-runtime","resumed":"existing","info":{"profile_name":"default","model":"plain","provider":"proxy-fixture"}}""")
+        val info=pending("session.info")
+        assertEquals("old-runtime",info["params"].obj()?.str("session_id"))
+        reply(info,"""{"model":"plain","provider":"proxy-fixture","reasoning_effort_wire":"low"}""")
+        await("wire-only metadata reaches the composer") { graph.chat.reasoning=="low" }
+        assertEquals(1L,historyGate.count)
+        assertNull(calls["session.mutate"])
+    }
+    @Test fun explicitCatalogKeepsHiddenActiveModelCapabilitiesSeparate() {
+        authority=false; autoResumeContext=false
+        httpCatalog=catalog.replace("\"plain\":{\"reasoning\":false}","\"plain\":{\"reasoning\":false},\"hidden\":{\"reasoning\":true,\"supported_efforts\":[\"low\",\"high\"]}")
+        mount(); graph.chat.open("existing","Existing"); drawer=false
+        reply(pending("session.resume"),"""{"session_id":"old-runtime","stored_session_id":"existing","info":{"model":"hidden","provider":"custom:proxy-fixture","reasoning_effort":"low"}}""")
+        await("hidden session model") { graph.chat.model=="hidden" }; tap("Model")
+        await("exact effort and selectable offered model") { button("High")!=null && button("example(ext)")!=null }
+        assertNull(button("Pin hidden")); assertNull(button("Medium")); assertNull(calls["config.set"])
+    }
+    @Test fun profileCapabilitiesForTheSameRouteDoNotAddHiddenRowsOrLeakToAnotherProvider() {
+        authority=false; autoResumeContext=false; httpCatalog=catalog
+        httpModelInfo="""{"provider":"custom:proxy-fixture","model":"hidden","capabilities":{"supports_reasoning":true,"reasoning_efforts":["max"],"fast":true}}"""
+        mount(); graph.chat.open("existing","Existing"); drawer=false
+        reply(pending("session.resume"),"""{"session_id":"old-runtime","resumed":"existing","info":{"model":"hidden","provider":"proxy-fixture","reasoning_effort":"max"}}""")
+        await("REST capability overlays only the exact active route") { graph.chat.pickerCapability?.efforts == listOf("max") }
+        tap("Model"); await("Max on exact hidden route") { button(reasoningLabel("max"))!=null }
+        assertNull(button("Pin hidden")); assertNull(button(host.get().getString(R.string.sheets_fast_mode)))
+        assertNull(graph.chat.inventory?.capability("different-provider","hidden"))
+    }
+    @Test fun idleMeterFallsBackToScopedUsageWhenBreakdownHasNoCapacity() {
+        contextFixture=true; httpCatalog=catalog; mount(); graph.chat.open("existing","Existing"); drawer=false
+        reply(pending("session.context_breakdown"),breakdown(0,0,0))
+        val usage=pending("session.usage")
+        assertEquals("existing",usage["params"].obj()?.str("session_id"))
+        reply(usage,"""{"context_used":8192,"context_max":32768,"context_percent":99,"input":91234,"model":"plain"}""")
+        await("meter uses real occupancy, not counters or a mismatched percentage") { graph.chat.contextPercent==25 }
+    }
+    @Test fun effectiveModelSwitchRefreshesTheIdleMeterAndRejectsLateOldCapacity() {
+        contextFixture=true; httpCatalog=catalog; mount(); graph.chat.open("existing","Existing"); drawer=false
+        val old=pending("session.context_breakdown")
+        scope.launch { graph.chat.setModel("example(ext)","proxy-fixture") }
+        val mutation=pending("session.mutate")
+        assertEquals("model",mutation["params"].obj()?.str("operation"))
+        reply(mutation,"""{"session_id":"existing","operation":"model","revision":2,"execution_generation":2}""")
+        reply(pending("session.info"),"""{"desktop_protocol":"hermes-gateway-v1","profile_name":"default","model":"example(ext)","provider":"custom:proxy-fixture","reasoning_effort":"low"}""")
+        await("fresh context read after model readback") { calls["session.context_breakdown"]?.size == 2 }
+        reply(pending("session.context_breakdown"),breakdown(16384,32768,50).replace("plain","example(ext)"))
+        await("new model occupancy") { graph.chat.contextPercent==50 }
+        reply(old,breakdown(8192,32768,25)); repeat(12){tick()}
+        assertEquals(50,graph.chat.contextPercent); assertEquals(1,calls.getValue("session.mutate").size)
+    }
+    @Test fun effortSwitchAndReconnectRetireOlderReadsForTheSameStoredId() {
+        contextFixture=true; httpCatalog=catalog; autoResumeContext=false; mount(); graph.chat.open("existing","Existing"); drawer=false
+        val resume=resumed("existing","existing").replace("plain","example(ext)")
+        reply(pending("session.resume"),resume)
+        val old=pending("session.context_breakdown")
+        scope.launch { graph.chat.setOption("reasoning","high") }
+        val mutation=pending("session.mutate"); val p=mutation["params"].obj()!!
+        assertEquals("reasoning",p.str("operation")); assertEquals("high",p["payload"].obj()?.str("effort"))
+        reply(mutation,"""{"session_id":"existing","operation":"reasoning","revision":2,"execution_generation":2}""")
+        reply(pending("session.info"),"""{"desktop_protocol":"hermes-gateway-v1","profile_name":"default","model":"example(ext)","provider":"custom:proxy-fixture","reasoning_effort":"high","reasoning_effort_wire":"high"}""")
+        await("read after effort ACK") { calls["session.context_breakdown"]?.size == 2 }
+        assertEquals("high",graph.chat.reasoning)
+        reply(old,breakdown(8192,32768,25).replace("plain","example(ext)")); repeat(8){tick()}; assertNull(graph.chat.contextPercent)
+        val previous=pending("session.context_breakdown"); val epoch=graph.connectedEpoch
+        val previousSocket=socket!!
+        graph.client.stop(); graph.client.start()
+        await("second resume in new epoch") { graph.connectedEpoch > epoch && calls["session.resume"]?.size == 2 }
+        reply(pending("session.resume"),resume.replace("\"execution_generation\":1","\"execution_generation\":2"))
+        await("new epoch context") { calls["session.context_breakdown"]?.size == 3 }
+        previousSocket.send("""{"id":${previous["id"]},"result":${breakdown(16384,32768,50).replace("plain","example(ext)")}}""")
+        repeat(8){tick()}; assertNull(graph.chat.contextPercent)
+        reply(pending("session.context_breakdown"),breakdown(24576,32768,75).replace("plain","example(ext)"))
+        await("new epoch alone publishes occupancy") { graph.chat.contextPercent==75 }
+        assertEquals(1,calls.getValue("session.mutate").size)
     }
     @Test fun existingRingLoadsBreakdownWithoutOpeningMenuOrWaitingForHistory() {
         contextFixture=true; heldHistory=true; httpCatalog=catalog; mount()
@@ -204,6 +330,7 @@ class DraftModelPickerUiTest {
         contextMenu()
         await("sheet joined the blocked request") { button(host.get().getString(R.string.sheets_compress_now))!=null }
         reply(request,breakdown(0,0,0))
+        reply(pending("session.usage"),countersOnly)
         val unknown=host.get().getString(R.string.composer_context_unknown)
         await("unknown is shown instead of zero tokens or endless loading") { hasText(unknown) }
         assertNull(graph.chat.contextPercent); assertNull(graph.chat.contextAmount)
@@ -214,7 +341,7 @@ class DraftModelPickerUiTest {
         repeat(60) { Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1)); Thread.sleep(3); tick() }
         assertEquals("no reconnect during the idle-window assertion",epoch,graph.connectedEpoch)
         assertEquals(1,calls.getValue("session.context_breakdown").size)
-        assertNull(calls["session.usage"])
+        assertEquals(1,calls.getValue("session.usage").size)
     }
     @Test fun newUsageWinsAndManualRefreshStillShowsTheMeter() {
         contextFixture=true; httpCatalog=catalog; mount(); graph.chat.open("existing","Existing"); drawer=false

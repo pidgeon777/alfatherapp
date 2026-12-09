@@ -136,13 +136,20 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private var attachedPickTarget: PickTarget? = null
     private var attachedEpoch = -1
     private data class IndicatorKey(val host: ModelOwner,val physical: String)
-    private data class LastIndicators(val model: String?,val provider: String?,val effort: String?,val percent: Int?,val agents: Int?, val generation: Long?)
+    private data class LastIndicators(val model: String?,val provider: String?,val effort: String?,val amount: ContextAmount?,val agents: Int?, val generation: Long?)
     // Store no messages, goals, provider credentials or child IDs. Evict by recency; process death drops it all.
     private val lastIndicators = object : LinkedHashMap<IndicatorKey,LastIndicators>(16,.75f,true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<IndicatorKey,LastIndicators>?) = size > 16
     }
     private var indicatorKey: IndicatorKey? = null
     private var infoFresh = false
+    private var metadataVersion = 0L
+    private var infoFlight: Pair<ContextBinding, Job>? = null
+    private var sessionPreparing by mutableStateOf(false)
+    internal var sessionPreparationFailed by mutableStateOf(false)
+        private set
+    internal val preparingSession get() = storedId != null && !workerChat && (sessionPreparing || infoPreparing || (runtimeId == null && !sessionPreparationFailed))
+    private var infoPreparing by mutableStateOf(false)
     private var indicatorGeneration: Long? = null
     private var agentsSnapshot = false
     internal var percentCached by mutableStateOf(false); private set
@@ -151,6 +158,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private var listFlight: Job? = null
     private var touchedDuringList: MutableSet<String>? = null
     private var usageVersion = 0L
+    internal var contextRouteVersion by mutableStateOf(0)
+        private set
     internal var contextAmount by mutableStateOf<ContextAmount?>(null)
         private set
     private data class ContextBinding(val view: Int, val epoch: Int, val owner: ModelOwner, val stored: String?, val runtime: String)
@@ -166,10 +175,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         return ContextBinding(opened, attachedEpoch, owner, storedId, sid)
     }
 
-    private fun clearContextRead() {
+    private fun clearContextRead(clearAmount: Boolean = true) {
+        infoFlight?.second?.cancel()
+        infoFlight = null; infoPreparing = false
         contextFlight?.second?.cancel()
         contextFlight = null
-        contextAmount = null
+        if (clearAmount) contextAmount = null
         sidecarReady = false
         sidecarRetried = false
         usageVersion++
@@ -178,16 +189,30 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private fun seedIndicators(stored: String) {
         val k=graph.modelCatalog.owner(pickerProfile)?.let { IndicatorKey(it,stored) } ?: return
         val h=lastIndicators[k] ?: return
-        indicatorGeneration=h.generation; model=h.model; provider=h.provider; reasoning=h.effort; contextPercent=h.percent; percentCached=h.percent!=null; cachedAgents=h.agents
+        indicatorGeneration=h.generation; model=h.model; provider=h.provider; reasoning=h.effort; contextAmount=h.amount; contextPercent=h.amount?.percent; percentCached=h.amount!=null; cachedAgents=h.agents
     }
     private fun keepIndicators() {
         val k=indicatorKey ?: return
         if(k.host!=graph.modelCatalog.owner(pickerProfile) || k.physical!=storedId || !infoFresh) return
-        lastIndicators[k]=LastIndicators(model,provider,reasoning,contextPercent,if(agentsKnown) subagents.count { it.status=="running" } else if (agentsSnapshot) subagents.count { it.status=="running" }.takeIf { it>0 } else cachedAgents,indicatorGeneration)
+        lastIndicators[k]=LastIndicators(model,provider,reasoning,contextAmount,if(agentsKnown) subagents.count { it.status=="running" } else if (agentsSnapshot) subagents.count { it.status=="running" }.takeIf { it>0 } else cachedAgents,indicatorGeneration)
     }
     private fun acceptUsage(payload: JsonObject?) {
         payload ?: return
-        contextPercentOf(payload)?.let { acceptContext(it, contextAmountOf(payload)) }
+        if (matchesContextModel(payload)) contextAmountOf(payload)?.let { acceptContext(it.percent, it) }
+    }
+
+    private fun sameProvider(a: String?, b: String?): Boolean = a == b || inventory?.row(a)?.let { b in it.names } == true
+
+    private fun matchesContextModel(payload: JsonObject): Boolean {
+        val active = model ?: return true // a scoped live read can precede session metadata
+        val reported = payload.str("model") ?: return true
+        return reported == active || inventory?.row(provider)?.names.orEmpty().any { reported == "$it/$active" }
+    }
+
+    private fun invalidateRouteContext() {
+        contextRouteVersion++
+        contextFlight?.second?.cancel(); contextFlight = null; usageVersion++
+        contextAmount = null; contextPercent = null; percentCached = false
     }
     private fun acceptContext(percent: Int, amount: ContextAmount?) {
         contextPercent = percent
@@ -219,7 +244,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             val info=applyFirstPick(p,target,data,::bound,{ method,params -> client.call(method,JsonObject(params + ("profile" to JsonPrimitive(p.owner.profile))),scoped=false) }, {
                 kotlinx.coroutines.withTimeoutOrNull(12_000) { events.first { it!=null } } ?: error("Gateway did not attest this session route")
             }, { message -> check(visible()); confirmPrice(message) })
-            if(visible() && runtimeId==target.runtime) applyInfo(info)
+            if(visible() && runtimeId==target.runtime) {
+                target.fence?.let { indicatorGeneration = it.generation }
+                applyInfo(info)
+            }
         } finally { if(!target.canonical) graph.unlisten(observe) }
     }
     private var draftPick by mutableStateOf<DraftPick?>(null)
@@ -227,12 +255,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     internal val inventory get() = graph.modelCatalog.data(pickerProfile)
     internal val localPicker get() = composerSlot is ComposerSlot.Fresh || composerSlot == ComposerSlot.Local || draftPick != null
     internal val visiblePick get() = draftPick?.takeIf { it.owner == graph.modelCatalog.owner(pickerProfile) }
-    internal val pickerModel get() = if (localPicker) visiblePick?.model ?: inventory?.defaultModel else model
-    internal val pickerProvider get() = inventory?.row(if (localPicker) visiblePick?.provider ?: inventory?.defaultProvider else provider)?.slug
+    internal val pickerModel get() = if (localPicker) visiblePick?.model ?: inventory?.profileRoute?.second else model
+    internal val pickerProvider get() = (if (localPicker) visiblePick?.provider ?: inventory?.profileRoute?.first else provider).let { inventory?.row(it)?.slug ?: it }
     internal val pickerEffort get() = if (localPicker) visiblePick?.effort else reasoning
+    internal val pickerCapability get() = inventory?.capability(pickerProvider,pickerModel)
+    internal val pickerFast get() = if (localPicker) visiblePick?.fast == true else fast
     internal val canInherit get() = storedId==null && runtimeId==null && sending==null && pendingSend==null && draftPick!=null
     internal fun inheritPick() { if (canInherit) { draftPick=null; saveComposer() } }
-    internal fun resetRequestedEffort() { if(sending==null && pendingSend==null) { draftPick=visiblePick?.takeIf { it.explicitModel }?.copy(effort=null); saveComposer() } }
+    internal fun resetRequestedEffort() { if(sending==null && pendingSend==null) { draftPick=visiblePick?.takeIf { it.explicitModel || it.fast!=null }?.copy(effort=null); saveComposer() } }
     var fast by mutableStateOf(false)
         private set
     var yolo by mutableStateOf(false)
@@ -647,6 +677,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         remember()
         storedId?.let { id -> writeCache(id); if (boundOwner == activeOwner()) graph.chats.markSeen(id) }
         keepIndicators(); indicatorKey=null; indicatorGeneration=null; infoFresh=false; percentCached=false; cachedAgents=null; agentsKnown=false; listFlight=null; touchedDuringList=null; agentsSnapshot=false
+        sessionPreparing=false; sessionPreparationFailed=false
         clearContextRead()
         priceQuestion?.answer?.complete(false); priceQuestion=null; attachedPickTarget=null; attachedEpoch=-1
         sendingRoute=false; admission=null
@@ -698,16 +729,20 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     private suspend fun resume(stored: String) {
         if (resumeEpoch==graph.connectedEpoch || storedId != stored || runtimeId!=null && attachedEpoch==graph.connectedEpoch) return
+        val owner = graph.modelCatalog.owner(pickerProfile) ?: return
+        graph.modelCatalog.load(pickerProfile)
         val epoch=graph.connectedEpoch
         if(runtimeId!=null) {
             resetLivePanels(); tailFlight?.cancel(); tailFlight = null; refreshTail()
             keepIndicators(); cachedAgents=if(agentsKnown) subagents.count { it.status=="running" } else if (agentsSnapshot) subagents.count { it.status=="running" }.takeIf { it>0 } else cachedAgents
             agentsKnown=false; subagents.clear(); percentCached=contextPercent!=null; listFlight?.cancel(); listFlight=null
             runtimeId=null; attachedPickTarget=null; infoFresh=false; indicatorKey=null
-            clearContextRead()
+            clearContextRead(clearAmount = false)
         }
         val generation = opened
         resumeEpoch = epoch
+        sessionPreparing = true
+        sessionPreparationFailed = false
         try {
             val r = rpc(
                 "session.resume",
@@ -718,8 +753,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     put("omit_messages", true)
                 },
                 timeoutMs = 60_000,
-            ).obj() ?: return
-            if (storedId != stored || epoch!=graph.connectedEpoch || !currentSearchOwner()) return
+            ).obj() ?: error("Missing session response")
+            if (generation != opened || storedId != stored || epoch!=graph.connectedEpoch || !currentSearchOwner() || graph.modelCatalog.owner(pickerProfile) != owner) return
             val resumedRuntime = r.str("session_id")?.takeIf(String::isNotBlank) ?: error("Missing runtime session id")
             val info = r["info"].obj()
             // The sidecar can follow a rotated SID. Preserve its existing attach behavior, but never
@@ -727,29 +762,32 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             val identities = listOfNotNull(r.str("stored_session_id"), r.str("session_key"), r.str("resumed"), info?.str("stored_session_id"))
                 .filter(String::isNotBlank)
             require(r.str("stored_session_id")?.let { it==stored } != false && info?.str("profile_name")?.let { it==pickerProfile } != false)
-            attachedPickTarget = if (r.str("stored_session_id")==stored) targetFor(r,resumedRuntime,stored,pickerProfile) else null
+            val confirmed = identities.isNotEmpty() && identities.all { it == stored }
+            attachedPickTarget = if (confirmed && r.str("stored_session_id")==stored && (!client.sessionAuthority || info?.str("desktop_protocol")=="hermes-gateway-v1" && resumedRuntime==stored)) targetFor(r,resumedRuntime,stored,pickerProfile) else null
             val nextGeneration=r["execution_generation"]?.let { (it as? JsonPrimitive)?.contentOrNull?.toLongOrNull() }
-            if(indicatorGeneration!=null && nextGeneration!=indicatorGeneration) { model=null;provider=null;reasoning=null;contextPercent=null;percentCached=false;cachedAgents=null }
+            if (indicatorGeneration != null && nextGeneration != indicatorGeneration || !confirmed) {
+                model=null; provider=null; reasoning=null; contextPercent=null; contextAmount=null; percentCached=false; cachedAgents=null
+            }
             indicatorGeneration=nextGeneration; runtimeId = resumedRuntime; attachedEpoch=epoch
-            indicatorKey=if(identities.isNotEmpty() && identities.all { it == stored }) graph.modelCatalog.owner(pickerProfile)?.let { IndicatorKey(it,stored) } else null
+            indicatorKey=if(confirmed) IndicatorKey(owner,stored) else null
             attestDelegation(r)
             running = r.bool("running") ?: false
-            applyInfo(info)
-            if (indicatorKey != null && (contextPercent == null || percentCached)) {
-                contextBinding()?.let { readContext(it) }
-            }
+            applyInfo(info, acceptInfoUsage = confirmed)
             graph.adoptOpenRequests(r["open_requests"] as? JsonArray)
             afterAttach()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: RpcException) {
-            if (generation != opened) return
+            if (generation != opened || epoch != graph.connectedEpoch || graph.modelCatalog.owner(pickerProfile) != owner) return
+            sessionPreparationFailed = true
             cancelPendingSend()
             // 4132: a Kanban worker's transcript. Hermes never lets it continue outside the board, so it's read-only here.
             if (e.code == 4132) { workerChat = true; offline = false; statusText = tr(R.string.chatstate_worker_chat) }
             else addSystem(tr(R.string.chatstate_open_failed, e.message.toString()), error = true)
         } catch (e: Exception) {
-            if (generation == opened && epoch==graph.connectedEpoch) { cancelPendingSend(); addSystem(tr(R.string.chatstate_open_failed, e.message.toString()), error = true) }
+            if (generation == opened && epoch==graph.connectedEpoch && graph.modelCatalog.owner(pickerProfile) == owner) { sessionPreparationFailed = true; cancelPendingSend(); addSystem(tr(R.string.chatstate_open_failed, e.message.toString()), error = true) }
         } finally {
-            if (generation == opened && resumeEpoch==epoch) resumeEpoch = -1
+            if (generation == opened && resumeEpoch==epoch) { resumeEpoch = -1; sessionPreparing = false }
         }
     }
 
@@ -760,28 +798,62 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     /** Runs once a runtime session exists: flush a pending send, load per-session catalogs. */
     private suspend fun afterAttach() {
         if (pendingSend != null) { pendingSend = null; sending?.let { dispatch(it, null) } }
-        val sid=runtimeId ?: return
-        val attached=attachedEpoch; val beforeModel=model; val beforeReason=reasoning
-        if (client.sessionAuthority && sending==null && attachedPickTarget!=null && (model.isNullOrBlank() || reasoning==null)) viewScope.launch {
-            val info=runCatching { rpc("session.info",buildJsonObject { put("session_id",sid) }).obj() }.getOrNull()
-            if(runtimeId==sid && attached==attachedEpoch && info?.str("desktop_protocol")=="hermes-gateway-v1" && info.str("profile_name")==pickerProfile) {
-                if(model==beforeModel && model.isNullOrBlank()) model=info.str("model")
-                if(provider==null) provider=info.str("provider")
-                if(reasoning==beforeReason && reasoning==null) reasoning=info.str("reasoning_effort_wire")?.takeIf(String::isNotBlank) ?: info.str("reasoning_effort")?.takeIf(String::isNotBlank)
-            }
+        contextBinding()?.takeIf { indicatorKey != null }?.let { binding ->
+            if (sending == null && (model == null || provider == null || reasoning == null)) readInfo(binding)
+            if (contextPercent == null || percentCached) readContext(binding)
         }
         refreshSubagents()
         viewScope.launch { loadSlashCatalog() }; viewScope.launch { loadBusyMode() }
     }
 
-    private fun applyInfo(info: JsonObject?) {
+    private fun matchesInfo(info: JsonObject, binding: ContextBinding): Boolean =
+        listOf("stored_session_id", "session_key", "resumed").all { info.str(it)?.let { value -> value == binding.stored } != false } &&
+            info.str("session_id")?.let { it == binding.runtime } != false &&
+            info.str("profile_name")?.let { it == binding.owner.profile } != false &&
+            (!client.sessionAuthority || info.str("desktop_protocol")?.let { it == "hermes-gateway-v1" } != false)
+
+    private fun readInfo(binding: ContextBinding) {
+        if (infoFlight?.let { it.first == binding && it.second.isActive } == true) return
+        infoFlight?.second?.cancel()
+        val routeAtStart = metadataVersion
+        val usageAtStart = usageVersion
+        val job = viewScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val info = readContextRpc("session.info", buildJsonObject { put("session_id",binding.runtime) }) ?: return@launch
+                if (contextBinding() != binding || !matchesInfo(info, binding)) return@launch
+                if (metadataVersion == routeAtStart && !sendingRoute) applyInfo(info, usageAtStart == usageVersion)
+                else if (usageAtStart == usageVersion && !sendingRoute) acceptUsage(info["usage"].obj())
+                sidecarContextReady(binding, info)
+            } finally {
+                if (infoFlight?.second == coroutineContext[Job]) { infoFlight = null; infoPreparing = false }
+            }
+        }
+        infoFlight = binding to job
+        infoPreparing = true
+        job.start()
+    }
+
+    internal fun retryPreparation() {
+        val stored = storedId ?: return
+        viewScope.launch { resume(stored) }
+    }
+
+    private fun applyInfo(info: JsonObject?, acceptInfoUsage: Boolean = true) {
         info ?: return
         infoFresh=true
-        acceptUsage(info["usage"].obj())
+        val previousModel = model
+        val previousProvider = provider
+        val previousEffort = reasoning
         info.str("model")?.takeIf(String::isNotBlank)?.let { model = it }
-        info.str("provider")?.let { provider = it }
-        if ("reasoning_effort" in info) reasoning=info.str("reasoning_effort_wire")?.takeIf(String::isNotBlank) ?: info.str("reasoning_effort")?.takeIf(String::isNotBlank)
-        info.bool("fast")?.let { fast = it }
+        info.str("provider")?.takeIf(String::isNotBlank)?.let { provider = it }
+        val modelChanged = previousModel != null && previousModel != model || previousProvider != null && !sameProvider(previousProvider,provider)
+        if (modelChanged || "reasoning_effort" in info || "reasoning_effort_wire" in info) reasoning=info.str("reasoning_effort_wire")?.takeIf(String::isNotBlank) ?: info.str("reasoning_effort")?.takeIf(String::isNotBlank)
+        if (info.keys.any { it in setOf("model", "provider", "reasoning_effort", "reasoning_effort_wire") }) metadataVersion++
+        val routeChanged = modelChanged || infoFresh && previousModel != null && previousEffort != reasoning && previousEffort != null
+        if (routeChanged) invalidateRouteContext()
+        if (acceptInfoUsage) acceptUsage(info["usage"].obj())
+        if (routeChanged) contextBinding()?.takeIf { indicatorKey != null }?.let { readContext(it) }
+        (info.bool("fast") ?: info.str("service_tier")?.let { it == "priority" })?.let { fast = it }
         info.bool("yolo")?.let { yolo = it }
         // A Bot Chat keeps its bot's name; the stored title is always "Bot Chat".
         if (chatProfile == null) info.str("title")?.takeIf { it.isNotBlank() && it != BOT_CHAT_TITLE }?.let { title = app.hermesandroid.sessions.ChatsState.readablePreview(it) }
@@ -907,7 +979,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val text = draft.trim()
         if (text.isEmpty() && attachments.isEmpty()) return
         if (workerChat) { addSystem(tr(R.string.chatstate_worker_no_messages, agentName)); return }
-        if (!client.connected.value) return // Still editable; reconnect alone is not consent to send.
+        if (!client.connected.value || graph.modelCatalog.owner(pickerProfile) == null) return // Still editable; reconnect alone is not consent to send.
         if (!isOpen || boundOwner != activeOwner() || pendingSend != null || sending != null || dictationDelivery.isPendingHere()) return
         if (runtimeId == null && composerSlot == ComposerSlot.PendingBot) return // no send target yet
         if (attachments.isEmpty() && text.lowercase() in setOf("/new", "/reset")) { draft = ""; openNew(); return }
@@ -1272,15 +1344,15 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 data = readContextRpc("session.context_breakdown", params)
                 if (contextBinding() != binding || usageVersion != observedUsage) return@async null
             }
-            val amount = data?.let(::contextAmountOf)
+            val amount = data?.takeIf(::matchesContextModel)?.let(::contextAmountOf)
             if (amount != null) {
                 acceptContext(amount.percent, amount)
-            } else if (data == null && !client.sessionAuthority && binding.stored != null && (contextPercent == null || percentCached)) {
-                // Older sidecars can lack breakdown. Keep their old flat usage read as a fallback only.
+            } else if (binding.stored != null && indicatorKey?.physical == binding.stored && (contextPercent == null || percentCached)) {
+                // A missing breakdown or an uninitialized compressor can still have scoped live usage.
                 val usage = readContextRpc("session.usage", params)
-                if (contextBinding() == binding && usageVersion == observedUsage) acceptUsage(usage)
+                if (contextBinding() == binding && usageVersion == observedUsage) acceptUsage(usage?.get("usage").obj() ?: usage)
             }
-            data
+            data?.takeIf(::matchesContextModel)
         }
         contextFlight = binding to request
         request.start()
@@ -1331,14 +1403,16 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (localPicker) {
             check(isOpen && !workerChat && sending == null && pendingSend == null)
             val who = requireNotNull(graph.modelCatalog.owner(pickerProfile)); val row = requireNotNull(inventory?.row(provider))
-            require(row.models.any { it.id == model }); val e = visiblePick?.effort
-            require(e == null || e in row.models.single { it.id == model }.efforts) { "Reset thinking effort before changing model" }
-            draftPick=DraftPick(who,model,row.slug,e); saveComposer(); return
+            val option = row.models.single { it.id == model }
+            val effort = visiblePick?.effort?.takeIf { it in option.efforts }
+            val tier = visiblePick?.fast?.takeIf { option.fast == true }
+            draftPick=DraftPick(who,model,row.slug,effort,fast=tier); saveComposer(); return
         }
         applyLivePick(model,provider,null,true)
     }
 
     private suspend fun applyLivePick(m: String,p: String,e: String?,modelChosen: Boolean) {
+        checkNotNull(indicatorKey)
         val target = attachedPickTarget ?: run {
             // Legacy set is scoped to the attested runtime, not a stored-row mutation.
             check(!client.sessionAuthority && attachedEpoch == graph.connectedEpoch)
@@ -1350,10 +1424,31 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     }
 
     suspend fun setOption(key: String, value: String) {
+        if (key == "fast") {
+            require(value in setOf("fast","normal") && pickerCapability?.fast == true)
+            val requested = value == "fast"
+            if (localPicker) {
+                check(isOpen && !workerChat && sending == null && pendingSend == null)
+                val old = visiblePick ?: DraftPick(requireNotNull(graph.modelCatalog.owner(pickerProfile)),requireNotNull(pickerModel),requireNotNull(pickerProvider),explicitModel=false)
+                draftPick = old.copy(fast = requested.takeIf { it }).takeIf { it.explicitModel || it.effort != null || it.fast != null }
+                saveComposer(); return
+            }
+            val binding = checkNotNull(contextBinding())
+            check(indicatorKey != null && !sendingRoute && sending==null && pendingSend==null && !running && !workerChat)
+            if (client.sessionAuthority) check(attachedPickTarget?.fence != null)
+            val current = model to provider
+            sendingRoute = true
+            try {
+                fast = setSessionFast(binding.runtime,requested) { method, params ->
+                    requireNotNull(rpc(method,params).obj()).also { check(contextBinding() == binding && current == (model to provider) && !running) }
+                }
+            } finally { if (opened == binding.view) sendingRoute = false }
+            return
+        }
         if (key == "reasoning" && localPicker) {
             check(isOpen && !workerChat && sending == null && pendingSend == null)
             val p = requireNotNull(pickerProvider); val m = requireNotNull(pickerModel)
-            require(value in requireNotNull(inventory?.option(p,m)).efforts)
+            require(value in requireNotNull(pickerCapability).efforts)
             draftPick = (visiblePick ?: DraftPick(requireNotNull(graph.modelCatalog.owner(pickerProfile)),m,p,explicitModel=false)).copy(effort=value)
             saveComposer(); return
         }
@@ -1361,7 +1456,6 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val sid = liveId()
         rpc("config.set", buildJsonObject { put("key", key); put("session_id", sid); put("value", value) })
         when (key) {
-            "fast" -> fast = value == "fast"
             "yolo" -> yolo = value == "1"
         }
     }
@@ -1595,14 +1689,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             "error" -> addSystem(p.str("message") ?: "Error", error = true)
             "status.update" -> statusText = p.str("text")?.takeIf { p.str("kind") != "compacted" }
             "session.info" -> {
-                p.bool("running")?.let { running = it }
-                if (p.str("profile_name")?.let { it == pickerProfile } != false) contextBinding()?.let { binding ->
-                    applyInfo(p)
+                contextBinding()?.takeIf { matchesInfo(p, it) }?.let { binding ->
+                    p.bool("running")?.let { running = it }
+                    if (!sendingRoute) applyInfo(p)
                     sidecarContextReady(binding, p)
                 }
             }
             "todo.updated" -> plan.update(p)
-            "model.update" -> { p.str("model")?.let { model = it }; p.str("provider")?.let { provider = it } }
+            "model.update" -> if (!sendingRoute && contextBinding()?.let { matchesInfo(p, it) } == true) applyInfo(p)
             "session.usage" -> if (contextBinding() != null) acceptUsage(p["usage"].obj() ?: p)
             "message.reaction" -> {
                 val row = p.num("row_id")?.toLong()
