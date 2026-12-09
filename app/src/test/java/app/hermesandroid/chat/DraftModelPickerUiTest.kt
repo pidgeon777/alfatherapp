@@ -530,25 +530,104 @@ class DraftModelPickerUiTest {
         return """{"id":$id$owner,"role":"assistant","tool_calls":[{"id":"$call","type":"function","function":{"name":"$name","arguments":${JsonPrimitive(args)}}}]},{"id":${id+1}$owner,"role":"tool","tool_call_id":"$call","content":${JsonPrimitive(result)}}"""
     }
 
-    @Test fun loadedPlanRepresentsFilteredEmptyAndRestoresWithoutChangingDisclosureOrComposer() {
-        authority=false; contextFixture=true; mount(); drawer=false
-        transcriptRows = """{"id":1,"session_id":"existing","role":"user","content":"first"},${storedTodo(2,"todo_list","""{"todos":$planRows}""","""{"todos":$planRows,"revision":1}""","existing")},{"id":4,"session_id":"existing","role":"user","content":"current"}"""
+    private fun assertNoTaskPlan(reason: String) {
+        val context = host.get()
+        repeat(3) { tick(); measureRows() }
+        assertFalse("$reason: task plan title must be absent", hasText(context.getString(R.string.task_plan_title)))
+        assertFalse("$reason: zero count must be absent", hasText(context.getString(R.string.task_plan_count, 0, 0)))
+        assertFalse("$reason: partial-history note must be absent", hasText(context.getString(R.string.task_plan_partial)))
+        assertFalse("$reason: no filtered-empty placeholder", hasText("No tasks match the selected statuses."))
+        assertNull("$reason: recovery is not in the chat", button(context.getString(R.string.task_plan_show_all)))
+    }
+
+    private fun hasComposerDraft(draft: String) = tree().any {
+        SemanticsActions.SetText in it.config && it.config.getOrNull(SemanticsProperties.EditableText)?.text == draft
+    }
+
+    @Test fun emptyPartialLoadedPlanIsAbsentAboveComposer() =
+        assertEmptyPartialLoadedPlanIsAbsent(TaskPlanPosition.AboveComposer)
+
+    @Test fun emptyPartialLoadedPlanIsAbsentAtTop() =
+        assertEmptyPartialLoadedPlanIsAbsent(TaskPlanPosition.Top)
+
+    private fun assertEmptyPartialLoadedPlanIsAbsent(position: TaskPlanPosition) {
+        authority = false; contextFixture = true; pageCanonicalFixture = true; mount(); drawer = false
+        graph.store.historyOpen = 1
+        graph.changeTaskPlanPosition(position)
+        graph.changeTaskPlanView(TaskPlanView(scope = TaskPlanScope.Loaded))
+        transcriptRows = """{"id":1,"session_id":"existing","role":"user","content":"older message"},{"id":2,"session_id":"existing","role":"user","content":"latest message"}"""
         val s = graph.chat
         s.open("existing", "Thread"); pending("subagent.list")
         s.draft = "untouched draft"
-        await("latest turn has no card") { s.messages.lastOrNull()?.rowId == 4L }
-        assertTrue(s.plan.steps.isEmpty()); assertFalse(hasText("Task plan"))
+        await("partial history with an older page but without tasks") {
+            measureRows(); s.loadedPlan.partial && s.hasOlder && hasText("latest message")
+        }
+        assertTrue(s.loadedPlan.entries.isEmpty())
+        assertNoTaskPlan("empty partial history at $position")
+        assertTrue(hasComposerDraft("untouched draft"))
+        assertEquals(1, urls.count { it.endsWith("/messages") })
+    }
+
+    @Test fun loadedPlanHidesFilteredEmptyAndRestoresWithoutChangingDisclosureOrComposer() {
+        authority = false; contextFixture = true; pageCanonicalFixture = true; mount(); drawer = false
+        graph.store.historyOpen = 4
+        transcriptRows = """{"id":1,"session_id":"existing","role":"user","content":"older"},{"id":2,"session_id":"existing","role":"user","content":"first"},${storedTodo(3,"todo_list","""{"todos":$planRows}""","""{"todos":$planRows,"revision":1}""","existing")},{"id":5,"session_id":"existing","role":"user","content":"current"}"""
+        val s = graph.chat
+        s.open("existing", "Thread"); pending("subagent.list")
+        s.draft = "untouched draft"
+        await("latest turn has no tasks but loaded history has two and is partial") {
+            s.messages.lastOrNull()?.rowId == 5L && s.hasOlder && s.loadedPlan.partial && s.loadedPlan.entries.size == 2
+        }
+        assertTrue(s.plan.steps.isEmpty()); assertNoTaskPlan("no tasks in the latest turn")
         val reads = urls.count { it.endsWith("/messages") }
-        graph.changeTaskPlanView(TaskPlanView(scope = TaskPlanScope.Loaded, statuses = emptySet()))
-        await("visible filtered empty state") { measureRows(); hasText("No tasks match the selected statuses.") }
+        val filtered = TaskPlanView(TaskPlanScope.Loaded, TaskPlanOrder.Newest, setOf(TaskPlanStatus.Completed))
+        graph.changeTaskPlanView(filtered)
+        assertNoTaskPlan("no loaded tasks match above the composer")
+        graph.changeTaskPlanPosition(TaskPlanPosition.Top)
+        assertNoTaskPlan("no loaded tasks match at the top")
+        assertEquals(filtered, graph.store.taskPlanView)
         assertFalse(s.plan.expanded)
-        tap("Show all statuses")
-        await("restored statuses without opening") { measureRows(); hasText("0/2") }
+        val childOnly = filtered.copy(statuses = setOf(TaskPlanStatus.Pending))
+        graph.changeTaskPlanView(childOnly)
+        await("matching child restores the card and partial note without opening") {
+            measureRows(); hasText("0/1") && hasText("Partial history")
+        }
         assertFalse(s.plan.expanded)
         tap("Expand task plan")
+        await("parent is context but is not counted") {
+            measureRows(); hasText("child step") && hasPlanStatus("Parent for context · In progress") && hasText("0/1")
+        }
+        graph.changeTaskPlanView(childOnly.copy(scope = TaskPlanScope.Turn))
+        assertNoTaskPlan("switching to an empty turn removes the previous visible plan")
+        graph.changeTaskPlanView(childOnly)
+        graph.changeTaskPlanPosition(TaskPlanPosition.AboveComposer)
+        await("loaded plan appears again at the other position, still open") {
+            measureRows(); hasText("child step") && hasText("Partial history")
+        }
+        assertTrue(s.plan.expanded); assertEquals("untouched draft", s.draft); assertTrue(hasComposerDraft("untouched draft"))
+        assertTrue(s.hasOlder)
+        assertEquals(reads, urls.count { it.endsWith("/messages") })
+    }
+
+    @Test fun turnPlanHidesWhenNoStatusMatchesAndPreservesManualDisclosure() {
+        authority = false; contextFixture = true; mount(); drawer = false
+        val write = """{"todos":$planRows}"""
+        transcriptRows = """{"id":1,"role":"user","content":"current turn"},${storedTodo(2,"todo_list",write,"""{"todos":$planRows,"revision":1}""")}"""
+        val s = graph.chat
+        s.open("existing", "Thread"); pending("subagent.list")
+        await("canonical plan in the current turn") { measureRows(); hasText("0/2") }
+        tap("Expand task plan")
+        await("the current plan is visible before a filter change") { measureRows(); hasText("child step") }
+        val reads = urls.count { it.endsWith("/messages") }
+        val filtered = TaskPlanView(statuses = emptySet())
+        graph.changeTaskPlanView(filtered)
+        assertNoTaskPlan("no turn tasks match above the composer")
         graph.changeTaskPlanPosition(TaskPlanPosition.Top)
-        await("single moved card, still open") { measureRows(); hasText("child step") }
-        assertTrue(s.plan.expanded); assertEquals("untouched draft", s.draft)
+        assertNoTaskPlan("no turn tasks match at the top")
+        assertEquals(filtered, graph.store.taskPlanView)
+        graph.changeTaskPlanView(filtered.copy(statuses = setOf(TaskPlanStatus.Pending)))
+        await("making a task visible restores the open card") { measureRows(); hasText("0/1") && hasText("child step") }
+        assertTrue(s.plan.expanded)
         assertEquals(reads, urls.count { it.endsWith("/messages") })
     }
 
@@ -607,6 +686,7 @@ class DraftModelPickerUiTest {
         s.close(); s.open("existing", "Thread")
         await("split result in a partial opening window") { !s.offline && "todo-14" in visibleTools() && s.loadedPlan.partial }
         assertTrue(s.loadedPlan.entries.isEmpty())
+        assertNoTaskPlan("partial window still lacks the paired call")
         val anchor = s.transcript.first { it.rowId == 4L }.key
         s.loadOlder(null)
         await("overlap and prepend reconcile the split pair") { !s.loadingOlder && s.loadedPlan.entries.size == 2 }
@@ -708,6 +788,7 @@ class DraftModelPickerUiTest {
         transcriptRows += ","+storedTodo(14,"todo_list","""{"todos":[]}""","""{"todos":[],"revision":3}""")
         todoComplete("todo-14", """{"todos":[]}""", "[]", 3)
         await("clear complete plan") { measureRows(); !hasText("verify fixture") && s.plan.steps.isEmpty() }
+        assertNoTaskPlan("empty replacement clears the visible turn plan")
         assertEquals("untouched",s.draft)
     }
 

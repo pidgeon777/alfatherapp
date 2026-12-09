@@ -27,7 +27,6 @@
     <string name="task_plan_order_oldest">Oldest first</string>
     <string name="task_plan_filters">Show statuses</string>
     <string name="task_plan_partial">Partial history</string>
-    <string name="task_plan_filtered">No tasks match the selected statuses.</string>
     <string name="task_plan_show_all">Show all statuses</string>
     <string name="task_plan_context_status">Parent for context · %1$s</string>
 </resources>

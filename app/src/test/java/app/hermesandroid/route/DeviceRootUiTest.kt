@@ -16,6 +16,10 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.AnnotatedString
 import app.hermesandroid.*
+import app.hermesandroid.chat.TaskPlanOrder
+import app.hermesandroid.chat.TaskPlanScope
+import app.hermesandroid.chat.TaskPlanStatus
+import app.hermesandroid.chat.TaskPlanView
 import app.hermesandroid.devices.*
 import app.hermesandroid.net.Store
 import app.hermesandroid.net.bindFixtureTicket
@@ -192,6 +196,36 @@ class DeviceRootUiTest {
         assertNull(graph.chat.storedId)
         assertTrue(text(host.get().getString(R.string.chatscreen_empty_title)).any())
         assertFalse(text(plan).any()); assertFalse(text("Previous route task").any()); assertFalse(text("Previous route message").any())
+    }
+
+    @Test fun taskPlanSettingsRestoreAllStatusesWithoutChangingScopeOrOrder() {
+        mount(HomeDestination.Draft); socket(); tap(text("Lab").single())
+        val filtered = TaskPlanView(TaskPlanScope.Loaded, TaskPlanOrder.Newest, emptySet())
+        graph.changeTaskPlanView(filtered)
+        back(); tap(drawerSettings())
+        fun reveal(resource: Int, scrollAnchor: Int): SemanticsNode {
+            val title = host.get().getString(resource)
+            val anchor = host.get().getString(scrollAnchor)
+            fun containsText(node: SemanticsNode, value: String) = walk(node).any {
+                it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { text -> text.text == value }
+            }
+            repeat(12) {
+                nodes().firstOrNull { SemanticsActions.OnClick in it.config && it.boundsInWindow.height > 0 && containsText(it, title) }
+                    ?.let { return it }
+                // Settings home remains behind the subpage. Find the scroll pane by its content, not tree order.
+                val scroll = requireNotNull(nodes().lastOrNull {
+                    SemanticsProperties.VerticalScrollAxisRange in it.config && containsText(it, anchor)
+                }) { "Settings scroll pane is absent: $anchor" }
+                assertTrue(scroll.config[SemanticsActions.ScrollBy].action!!.invoke(0f, 300f))
+                settle()
+            }
+            throw AssertionError("Settings control is absent: $title (text present: ${text(title).any()})")
+        }
+        tap(reveal(R.string.settingsscreen_page_chat, R.string.settingsscreen_connection))
+        tap(reveal(R.string.task_plan_show_all, R.string.task_plan_position))
+        val restored = filtered.copy(statuses = TaskPlanStatus.all)
+        assertEquals(restored, graph.store.taskPlanView)
+        assertEquals(restored, graph.taskPlanView)
     }
 
     @Test fun backDuringDrawerOpeningDoesNotSkipTheList() {

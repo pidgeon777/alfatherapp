@@ -13,7 +13,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -37,15 +36,14 @@ import app.hermesandroid.ui.theme.Radii
 import app.hermesandroid.ui.theme.reducedMotion
 
 @Composable
-internal fun TurnPlanCard(plan: SessionPlan, loaded: LoadedPlan, view: TaskPlanView, change: (TaskPlanView) -> Unit) {
+internal fun TurnPlanCard(plan: SessionPlan, loaded: LoadedPlan, view: TaskPlanView) {
     val historical = view.scope == TaskPlanScope.Loaded
     val entries = if (historical) loaded.entries else plan.entries
-    val partial = historical && loaded.partial
-    if (entries.isEmpty() && !partial) return
+    if (entries.isEmpty()) return
     val projected = remember(entries, view.effectiveOrder, view.statuses) {
         projectTaskPlan(entries, view.effectiveOrder, view.statuses)
     }
-    val filtered = entries.isNotEmpty() && projected.total == 0
+    if (projected.total == 0) return
     val c = C.colors
     val expanded = plan.expanded
     val action = stringResource(if (expanded) R.string.task_plan_collapse else R.string.task_plan_expand)
@@ -68,15 +66,8 @@ internal fun TurnPlanCard(plan: SessionPlan, loaded: LoadedPlan, view: TaskPlanV
                 }
                 Text(if (expanded) "▴" else "▾", color = c.secondary, modifier = Modifier.clearAndSetSemantics {})
             }
-            if (partial) Text(stringResource(R.string.task_plan_partial), style = CType.caption, color = c.secondary,
+            if (historical && loaded.partial) Text(stringResource(R.string.task_plan_partial), style = CType.caption, color = c.secondary,
                 modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp))
-            if (filtered) {
-                Text(stringResource(R.string.task_plan_filtered), style = CType.caption, color = c.secondary,
-                    modifier = Modifier.padding(horizontal = 12.dp))
-                TextButton(onClick = { change(view.copy(statuses = TaskPlanStatus.all)) }) {
-                    Text(stringResource(R.string.task_plan_show_all))
-                }
-            }
             if (expanded && projected.rows.isNotEmpty()) {
                 val list = rememberLazyListState()
                 val reduceMotion = reducedMotion()

@@ -27,7 +27,6 @@
     <string name="task_plan_order_oldest">Più vecchie prima</string>
     <string name="task_plan_filters">Filtra per stato</string>
     <string name="task_plan_partial">Storico parziale</string>
-    <string name="task_plan_filtered">Nessuna attività corrisponde agli stati selezionati.</string>
     <string name="task_plan_show_all">Mostra tutti gli stati</string>
     <string name="task_plan_context_status">Attività padre per contesto · %1$s</string>
 </resources>

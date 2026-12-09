@@ -648,6 +648,11 @@ fun ChatSettingsPage(graph: AppGraph) {
                 Text(stringResource(status.statusLabel()), style = CType.subheadline, color = c.text)
             }
         }
+        if (view.statuses != TaskPlanStatus.all) {
+            SettingsButton(stringResource(R.string.task_plan_show_all)) {
+                graph.changeTaskPlanView(view.copy(statuses = TaskPlanStatus.all))
+            }
+        }
     }
     HistorySettings(graph.store)
     Card(stringResource(R.string.configpages_vibration), AF.Vibration) {
