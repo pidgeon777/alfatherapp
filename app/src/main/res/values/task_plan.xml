@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="task_plan_title">Task plan</string>
+    <string name="task_plan_position">Position in chat</string>
+    <string name="task_plan_above_composer">Above input</string>
+    <string name="task_plan_top">Top of chat</string>
+    <string name="task_plan_auto_expand">Automatically expand on updates</string>
+    <string name="task_plan_auto_expand_help">Expand when a live update adds a task or changes its status or text.</string>
     <string name="task_plan_count">%1$d/%2$d</string>
     <string name="task_plan_expand">Expand task plan</string>
     <string name="task_plan_collapse">Collapse task plan</string>

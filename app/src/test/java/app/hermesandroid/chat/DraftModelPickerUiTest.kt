@@ -518,6 +518,71 @@ class DraftModelPickerUiTest {
         return """{"id":$id,"role":"assistant","tool_calls":[{"id":"$call","type":"function","function":{"name":"$name","arguments":${JsonPrimitive(args)}}}]},{"id":${id+1},"role":"tool","tool_call_id":"$call","content":${JsonPrimitive(result)}}"""
     }
 
+    @Test fun onePlanMovesOutsideTranscriptAndKeepsManualDisclosure() {
+        authority=false; contextFixture=true; mount(); drawer=false
+        val write="""{"todos":$planRows}"""
+        transcriptRows="""{"id":11,"role":"user","content":"plan anchor"},${storedTodo(12,"todo_list",write,"""{"todos":$planRows,"revision":1}""")}"""
+        val s=graph.chat; s.open("existing","Thread"); pending("subagent.list")
+        s.draft = "untouched draft"
+        fun titleY(text: String) = tree().filter { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == text } }
+            .map { it.boundsInRoot.top }.toList().single()
+        await("canonical plan in default slot") { measureRows(); hasText("Task plan") && hasText("plan anchor") }
+        assertTrue(titleY("Task plan") > titleY("plan anchor"))
+        tap("Expand task plan")
+        graph.changeTaskPlanPosition(TaskPlanPosition.Top)
+        await("expanded plan above transcript") { measureRows(); hasText("child step") && titleY("Task plan") < titleY("plan anchor") }
+        assertEquals("untouched draft", s.draft)
+        graph.changeTaskPlanPosition(TaskPlanPosition.AboveComposer)
+        await("single expanded plan back under transcript") { measureRows(); hasText("child step") && titleY("Task plan") > titleY("plan anchor") }
+    }
+
+    @Test fun onlyNewAttestedLivePlanEditsReopenManualCollapse() {
+        authority=false; contextFixture=true; mount(); drawer=false
+        fun write(rows: String) = """{"todos":$rows}"""
+        fun persisted(id: Int, rows: String, revision: Int) = storedTodo(id,"todo_list",write(rows),"""{"todos":$rows,"revision":$revision}""")
+        fun user(id: Int) = """{"id":$id,"role":"user","content":"turn $id"}"""
+        val s=graph.chat
+        graph.changeTaskPlanAutoExpand(true)
+        transcriptRows = "${user(11)},${persisted(12, planRows, 1)}"
+        s.open("existing","Thread"); pending("subagent.list")
+        await("cold canonical plan") { s.plan.steps.size == 2 }
+        assertFalse(s.plan.expanded)
+        todoComplete("todo-12", write(planRows), planRows, 1)
+        repeat(8) { tick() }; assertFalse(s.plan.expanded)
+        transcriptRows += ",${user(14)}"
+        event("message.start","old-runtime","""{"turn_id":"live-plan-b"}""")
+        await("new live user anchor") { s.messages.any { it.rowId == 14L } && s.plan.steps.isEmpty() }
+
+        transcriptRows += ",${persisted(15, planRows, 2)}"
+        todoComplete("todo-15", write(planRows), planRows, 2)
+        await("attested addition expands") { s.plan.expanded }
+        s.plan.toggle()
+        todoComplete("todo-15", write(planRows), planRows, 2)
+        event("sessions.changed", "", "{}")
+        repeat(8) { tick() }; assertFalse(s.plan.expanded)
+
+        transcriptRows += ",${persisted(17, planRows, 3)}"
+        todoComplete("todo-17", write(planRows), planRows, 3)
+        await("accepted no-op result") { s.messages.any { it.rowId == 17L || it.toolId == "todo-17" && it.result.startsWith("{") } }
+        repeat(8) { tick() }; assertFalse(s.plan.expanded)
+        val edited=planRows.replace("child step", "changed child").replace("pending", "completed")
+        transcriptRows += ",${persisted(19, edited, 4)}"
+        event("todo.updated", "old-runtime", """{"todos":$edited,"revision":4}""")
+        event("sessions.changed", "", "{}")
+        await("unattested canonical text still renders") { s.plan.steps.lastOrNull()?.content == "changed child" }
+        assertFalse(s.plan.expanded)
+        todoComplete("todo-19", write(edited), edited, 4)
+        repeat(8) { tick() }; assertFalse(s.plan.expanded)
+
+        val next=edited.replace("changed child", "live edit")
+        transcriptRows += ",${persisted(21, next, 5)}"
+        todoComplete("todo-21", write(next), next, 5)
+        await("new attested edit can reopen") { s.plan.expanded && s.plan.steps.lastOrNull()?.content == "live edit" }
+        transcriptRows += ",${user(23)},${persisted(24, next, 6)}"
+        event("message.start","old-runtime","""{"turn_id":"next-plan-b"}""")
+        await("new turn does not inherit expansion") { s.messages.any { it.rowId == 23L } && s.plan.steps.isNotEmpty() && !s.plan.expanded }
+    }
+
     @Test fun sessionPlanUpdatesAndClearsWithoutChangingComposer() {
         authority=false;contextFixture=true;mount();graph.chat.open("existing","Thread");drawer=false;pending("subagent.list")
         val s=graph.chat; s.draft="untouched"

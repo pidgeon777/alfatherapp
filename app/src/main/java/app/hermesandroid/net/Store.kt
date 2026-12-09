@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import app.hermesandroid.chat.TaskPlanPosition
 import java.security.KeyStore
 import java.util.UUID
 import javax.crypto.Cipher
@@ -226,6 +227,12 @@ class Store(context: Context, private val encrypted: Boolean = true) {
     var chatAutoScroll: Boolean
         get() = settings.getBoolean("chatAutoScroll", true)
         set(v) = settings.edit().putBoolean("chatAutoScroll", v).apply()
+    internal var taskPlanPosition: TaskPlanPosition
+        get() = if (settings.getString("taskPlanPosition", null) == "top") TaskPlanPosition.Top else TaskPlanPosition.AboveComposer
+        set(v) = settings.edit().putString("taskPlanPosition", if (v == TaskPlanPosition.Top) "top" else "above_composer").apply()
+    internal var taskPlanAutoExpand: Boolean
+        get() = settings.getBoolean("taskPlanAutoExpand", false)
+        set(v) = settings.edit().putBoolean("taskPlanAutoExpand", v).apply()
     private val observedDrawer = androidx.compose.runtime.mutableStateOf(app.hermesandroid.sessions.DrawerAppearance(
             app.hermesandroid.sessions.DrawerLayout.fromId(settings.getString("drawer.layout", null)),
             settings.getBoolean("drawer.modelPhase", false), settings.getBoolean("drawer.activityCount", false),

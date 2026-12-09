@@ -290,6 +290,13 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private val pageLock = kotlinx.coroutines.sync.Mutex()
     private var tailFlight: Job? = null
     private var tailDirty = false
+    private var planBaseline: Pair<Int, String>? = null
+    private class LivePlan(val binding: ContextBinding, val turn: SessionPlan.LiveTurn) {
+        var accepting = true
+        val receipts = linkedMapOf<String, SessionPlan.WriteReceipt>()
+    }
+    private var livePlan: LivePlan? = null
+    internal fun clearPlanAutoExpansion() { livePlan?.receipts?.clear() }
 
     private fun refreshTail() {
         val stored = storedId ?: return
@@ -300,7 +307,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         tailFlight = viewScope.launch {
             do {
                 tailDirty = false
-                try { readHistoryPage(stored, generation, false, graph.store.historyOpen.toLong()) }
+                try { readHistoryPage(stored, generation, false, graph.store.historyOpen.toLong(), liveRefresh = true) }
                 catch (e: CancellationException) { throw e }
                 catch (_: Exception) { return@launch } // keep the last proven page; never replay a send
             } while (tailDirty && epoch == graph.connectedEpoch && sameHistory(stored, generation))
@@ -331,7 +338,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     internal val plan = SessionPlan()
     // Keep the raw model/indexes for reconciliation. UI and search scroll against the same display projection.
     internal val transcript by derivedStateOf { messages.filterNot(ChatMsg::isTodoWriteReceipt) }
-    private fun resetLivePanels() { pendingChild.clear(); childReceipts.clear(); plan.reset() }
+    private fun resetLivePanels() {
+        pendingChild.clear(); childReceipts.clear(); plan.reset()
+        livePlan = null; planBaseline = null
+    }
     internal val delegateObservation = app.hermesandroid.sessions.DelegateObservation()
     private fun attestDelegation(reply: JsonObject) {
         delegateObservation.attach(graph.delegateHost()?.let { host ->
@@ -652,6 +662,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             if(attachedPickTarget==null && stored!=null && (!client.sessionAuthority || r["info"].obj()?.str("desktop_protocol")=="hermes-gateway-v1")) attachedPickTarget=targetFor(r,runtime,stored,pickerProfile)
             attachedEpoch=graph.connectedEpoch
             runtimeId = runtime
+            // A newly created, identified session has an empty baseline without a history request.
+            if (stored != null && generation == opened) planBaseline = attachedEpoch to stored
             r.str("stored_session_id")?.let { id ->
                 if (composerSlot == ComposerSlot.PendingBot) resolveBot(id) else {
                     if (pendingSend != null) threadOwner?.let { owner -> composerSlot?.let { slot ->
@@ -736,6 +748,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         graph.modelCatalog.load(pickerProfile)
         val epoch=graph.connectedEpoch
         if(runtimeId!=null) {
+            livePlan = null; planBaseline = null
             pendingChild.clear(); childReceipts.clear(); tailFlight?.cancel(); tailFlight = null; refreshTail()
             keepIndicators(); cachedAgents=if(agentsKnown) subagents.count { it.status=="running" } else if (agentsSnapshot) subagents.count { it.status=="running" }.takeIf { it>0 } else cachedAgents
             agentsKnown=false; subagents.clear(); percentCached=contextPercent!=null; listFlight?.cancel(); listFlight=null
@@ -889,7 +902,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     suspend fun goToHistoryStart(scrollToStart: suspend () -> Unit) = scrollToStart()
 
-    private suspend fun readHistoryPage(stored: String, generation: Int, older: Boolean, desired: Long, onPrepend: () -> Unit = {}): Int = pageLock.withLock {
+    private suspend fun readHistoryPage(stored: String, generation: Int, older: Boolean, desired: Long,
+                                        onPrepend: () -> Unit = {}, liveRefresh: Boolean = false): Int = pageLock.withLock {
         val epoch = graph.connectedEpoch
         currentCoroutineContext().ensureActive()
         if (!sameHistory(stored, generation)) throw kotlinx.coroutines.CancellationException("Chat changed")
@@ -897,33 +911,48 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val profile = chatProfile ?: graph.profile
         val id = URLEncoder.encode(stored, "UTF-8")
         val path = client.withProfile("/api/sessions/$id/messages?limit=${q.limit}&offset=${q.offset}&order=latest&include_compacted=true&inline_images=false", profile)
-        val response = requireNotNull(client.rest("GET", path, dashboard = graph.activeDashboard).obj())
-        currentCoroutineContext().ensureActive()
-        if (!sameHistory(stored, generation)) throw kotlinx.coroutines.CancellationException("Chat changed")
-        if (epoch != graph.connectedEpoch) throw CancellationException("Connection changed")
-        val accepted = window.validate(q, response, profile)
-        val page = parseHistory(accepted.rows)
-        val rebased = !older && window.extendTail(accepted)
-        if (!rebased) window.commit(accepted)
-        if (!rebased) remainingOlder = accepted.remaining
-        hasOlder = remainingOlder != 0L
-        if (!hasOlder) pendingHistoryResults.clear()
-        if (older) {
-            val known = messages.mapNotNullTo(HashSet()) { it.rowId?.let { id -> it.role to id } }
-            val calls = messages.mapNotNullTo(HashSet()) { it.toolId.takeIf(String::isNotBlank) }
-            val prepend = page.filterNot { it.role to it.rowId in known || it.toolId.isNotBlank() && it.toolId in calls }
-            messages.addAll(0, prepend)
-            if (current >= 0) current += prepend.size
-            onPrepend()
-        } else {
-            val streamingKey = messages.getOrNull(current)?.key
-            val merged = reconcileTail(messages.toList(), page, cachedKeys)
-            messages.clear(); messages.addAll(merged)
-            offline = false; cachedKeys = emptySet()
-            current = messages.lastIndex.takeIf { messages.lastOrNull()?.key == streamingKey } ?: -1
-            plan.latestPage(accepted.rows, accepted.resolved, accepted.remaining != 0L)
+        val pending = livePlan.takeIf { liveRefresh }
+        val requestedReceipts = pending?.receipts?.toMap().orEmpty()
+        try {
+            val response = requireNotNull(client.rest("GET", path, dashboard = graph.activeDashboard).obj())
+            currentCoroutineContext().ensureActive()
+            if (!sameHistory(stored, generation)) throw kotlinx.coroutines.CancellationException("Chat changed")
+            if (epoch != graph.connectedEpoch) throw CancellationException("Connection changed")
+            val accepted = window.validate(q, response, profile)
+            val page = parseHistory(accepted.rows)
+            val rebased = !older && window.extendTail(accepted)
+            if (!rebased) window.commit(accepted)
+            if (!rebased) remainingOlder = accepted.remaining
+            hasOlder = remainingOlder != 0L
+            if (!hasOlder) pendingHistoryResults.clear()
+            if (older) {
+                val known = messages.mapNotNullTo(HashSet()) { it.rowId?.let { id -> it.role to id } }
+                val calls = messages.mapNotNullTo(HashSet()) { it.toolId.takeIf(String::isNotBlank) }
+                val prepend = page.filterNot { it.role to it.rowId in known || it.toolId.isNotBlank() && it.toolId in calls }
+                messages.addAll(0, prepend)
+                if (current >= 0) current += prepend.size
+                onPrepend()
+            } else {
+                val streamingKey = messages.getOrNull(current)?.key
+                val merged = reconcileTail(messages.toList(), page, cachedKeys)
+                messages.clear(); messages.addAll(merged)
+                offline = false; cachedKeys = emptySet()
+                current = messages.lastIndex.takeIf { messages.lastOrNull()?.key == streamingKey } ?: -1
+                val scoped = accepted.resolved == stored
+                if (scoped) planBaseline = epoch to stored
+                val live = livePlan?.takeIf {
+                    scoped && liveRefresh && client.connected.value && it.binding == contextBinding()
+                }
+                plan.latestPage(accepted.rows, accepted.resolved, accepted.remaining != 0L, live?.turn,
+                    if (graph.taskPlanAutoExpand) live?.receipts.orEmpty() else emptyMap())
+                live?.receipts?.values?.removeAll { it.revision <= plan.acceptedRevision }
+            }
+            accepted.rows.size
+        } finally {
+            // Late receipts may match the page that was already in flight; otherwise they get the
+            // next coalesced read. A receipt submitted to this read cannot survive as deferred UI intent.
+            pending?.receipts?.entries?.removeAll { (id, receipt) -> requestedReceipts[id] === receipt }
         }
-        return accepted.rows.size
     }
 
     private fun projectedText(row: JsonObject): String {
@@ -1626,6 +1655,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         when (e.type) {
             "message.start" -> {
                 if (!replyCursor.start(p.str("turn_id"))) return
+                livePlan = contextBinding()?.takeIf {
+                    !p.str("turn_id").isNullOrBlank() && p.str("display_kind").isNullOrBlank() &&
+                        it.stored != null && planBaseline == (it.epoch to it.stored)
+                }?.let { LivePlan(it, plan.beginLiveTurn()) }
                 if (!running) startTurn() else { turnHadText = false; current = -1 }
                 p.str("display_text")?.takeIf { it.isNotBlank() && p.str("display_kind") !in setOf(null,"hidden") }?.let {
                     addSystem(it, label = p.str("display_kind"))
@@ -1675,9 +1708,18 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                         toolName = p.str("name").orEmpty(), args = p["args"].obj()?.toString().orEmpty(), result = out)
                     current = -1
                 }
-                if (e.type == "tool.complete" && plan.needsRead(p)) refreshTail()
+                if (e.type == "tool.complete") plan.writeReceipt(p)?.let { receipt ->
+                    livePlan?.takeIf { graph.taskPlanAutoExpand && it.accepting &&
+                        it.binding == contextBinding() && receipt.revision > plan.acceptedRevision
+                    }?.receipts?.let { receipts ->
+                        receipts[receipt.callId] = receipt
+                        if (receipts.size > 64) receipts.remove(receipts.keys.first())
+                    }
+                    refreshTail()
+                }
             }
             "message.complete" -> {
+                livePlan?.accepting = false
                 if (contextBinding() != null) acceptUsage(p["usage"].obj())
                 acceptReasoning(p.str("reasoning"))
                 running = false

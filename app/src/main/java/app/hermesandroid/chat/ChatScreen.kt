@@ -142,11 +142,14 @@ import app.hermesandroid.tr
 val LocalAvatars = androidx.compose.runtime.staticCompositionLocalOf<Map<String, ByteArray>> { emptyMap() }
 
 private enum class Sheet { Model, Context, Agents, Gateway }
+internal enum class TaskPlanPosition { AboveComposer, Top }
 
 @Composable
 fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {}) {
     val autoScrollEnabled = graph.chatAutoScroll
     val s = graph.chat
+    val planAtTop = graph.taskPlanPosition == TaskPlanPosition.Top
+    val planCard = remember(s.plan) { androidx.compose.runtime.movableContentOf { TurnPlanCard(s.plan) } }
     val c = C.colors
 
     val connected by graph.client.connected.collectAsStateWithLifecycle()
@@ -232,6 +235,7 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
                 ChatTopBar(s, s.chatProfile ?: graph.profile, connected, graph.client.lastError.collectAsStateWithLifecycle().value, graph.tasks.unread.isNotEmpty(), onMenu, onAgents = { sheet = Sheet.Agents }, onContext = showContext, onGateway = { sheet = Sheet.Gateway })
                 Divider(inset = 0.dp)
+                if (planAtTop) planCard()
                 Box(Modifier.weight(1f)) {
                     LazyColumn(
                         Modifier.fillMaxSize().onGloballyPositioned { viewportY = it.positionInWindow().y }.nestedScroll(readerScroll),
@@ -306,12 +310,18 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                     }
                 }
                 val density = LocalDensity.current
-                Column(Modifier.navigationBarsPadding().imePadding().animateContentSize(Motion.enter()).onSizeChanged { onComposer(with(density) { it.height.toDp() }) }) {
-                    s.requests.forEach { RequestCard(s, it) }
-                    graph.phone.changes.open.forEach { PhoneChangeCard(graph, it) }
-                    DictationRecoveries(s.dictationDelivery)
-                    TurnPlanCard(s.plan)
-                    Composer(s, s.chatProfile ?: graph.profile, onModel = { sheet = Sheet.Model }, onContext = showContext, onAgents = { sheet = Sheet.Agents }, voice = s.composerDictation.binding())
+                Column(Modifier.navigationBarsPadding().imePadding().onSizeChanged { onComposer(with(density) { it.height.toDp() }) }) {
+                    // Animate the existing bottom controls, not the card's relocation: either slot
+                    // consumes the same height from the transcript in the same layout pass.
+                    Column(Modifier.animateContentSize(Motion.enter())) {
+                        s.requests.forEach { RequestCard(s, it) }
+                        graph.phone.changes.open.forEach { PhoneChangeCard(graph, it) }
+                        DictationRecoveries(s.dictationDelivery)
+                    }
+                    if (!planAtTop) planCard()
+                    Column(Modifier.animateContentSize(Motion.enter())) {
+                        Composer(s, s.chatProfile ?: graph.profile, onModel = { sheet = Sheet.Model }, onContext = showContext, onAgents = { sheet = Sheet.Agents }, voice = s.composerDictation.binding())
+                    }
                 }
             }
         }

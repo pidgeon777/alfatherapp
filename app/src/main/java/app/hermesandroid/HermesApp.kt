@@ -11,6 +11,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.hermesandroid.chat.ChatState
+import app.hermesandroid.chat.TaskPlanPosition
 import app.hermesandroid.login.LoginState
 import app.hermesandroid.net.EMPTY_OBJECT
 import app.hermesandroid.net.HermesClient
@@ -101,6 +102,19 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
     var chatAutoScroll by mutableStateOf(store.chatAutoScroll)
         private set
     fun changeChatAutoScroll(enabled: Boolean) { store.chatAutoScroll = enabled; chatAutoScroll = enabled }
+    internal var taskPlanPosition by mutableStateOf(store.taskPlanPosition)
+        private set
+    internal var taskPlanAutoExpand by mutableStateOf(store.taskPlanAutoExpand)
+        private set
+    internal fun changeTaskPlanPosition(position: TaskPlanPosition) {
+        store.taskPlanPosition = position
+        taskPlanPosition = position
+    }
+    internal fun changeTaskPlanAutoExpand(enabled: Boolean) {
+        if (taskPlanAutoExpand != enabled && chatLoaded.isInitialized()) chat.clearPlanAutoExpansion()
+        store.taskPlanAutoExpand = enabled
+        taskPlanAutoExpand = enabled
+    }
     fun chooseLayout(layout: HomeLayout) { store.homeLayout = layout; homeLayout = layout }
     fun chooseDestination(destination: HomeDestination) { store.homeDestination = destination; homeDestination = destination }
     private var connectWork: kotlinx.coroutines.Job? = null

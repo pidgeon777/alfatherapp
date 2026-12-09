@@ -14,6 +14,11 @@ internal data class PlanStep(val id: String, val content: String, val status: St
  * turn id. Only the canonical transcript can prove which admitted user owns the write. */
 internal class SessionPlan {
     private data class Turn(val row: Long? = null, val steps: List<PlanStep> = emptyList())
+    class LiveTurn internal constructor(val afterRow: Long?) {
+        var row: Long? = null
+    }
+    data class WriteReceipt(val callId: String, val revision: Long, val steps: List<PlanStep>)
+
     private var turn by mutableStateOf(Turn())
     val steps get() = turn.steps
     var expanded by mutableStateOf(false)
@@ -24,22 +29,26 @@ internal class SessionPlan {
     private var physicalSession: String? = null
     private var knownRevision: Long? = null
 
+    var acceptedRevision = -1L
+        private set
+
     fun toggle() { expanded = !expanded }
+    fun beginLiveTurn() = LiveTurn(turn.row)
 
     fun reset() {
         turn = Turn(); expanded = false; seenCalls.clear(); head = emptySet(); headEnd = null
-        physicalSession = null; knownRevision = null
+        physicalSession = null; knownRevision = null; acceptedRevision = -1L
     }
 
     /** The producer also sends a session-only todo.updated for the same result. Only this receipt
      * requests a read; replay, reads and failed writes don't create another refresh. */
-    fun needsRead(payload: JsonObject): Boolean {
-        val id = payload.str("tool_id")?.takeIf(String::isNotBlank) ?: return false
-        val args = todoArguments(payload.str("name"), payload["args"].asObject()) ?: return false
-        if (args["todos"] !is JsonArray) return false
-        val receipt = snapshot(payload["result"].asObject()) ?: return false
-        if (!remember(id)) return false
-        return knownRevision?.let { receipt.revision >= it } ?: true
+    fun writeReceipt(payload: JsonObject): WriteReceipt? {
+        val id = payload.str("tool_id")?.takeIf(String::isNotBlank) ?: return null
+        val args = todoArguments(payload.str("name"), payload["args"].asObject()) ?: return null
+        if (args["todos"] !is JsonArray) return null
+        val receipt = snapshot(payload["result"].asObject()) ?: return null
+        if (!remember(id) || knownRevision?.let { receipt.revision < it } == true) return null
+        return WriteReceipt(id, receipt.revision, receipt.steps)
     }
 
     private fun remember(id: String): Boolean {
@@ -48,13 +57,18 @@ internal class SessionPlan {
         return true
     }
 
-    fun latestPage(rows: List<JsonObject>, session: String?, truncated: Boolean) {
+    fun latestPage(rows: List<JsonObject>, session: String?, truncated: Boolean, liveTurn: LiveTurn? = null,
+                   receipts: Map<String, WriteReceipt> = emptyMap()) {
         val ids = rows.mapNotNull { it.str("id")?.toLongOrNull() }
         // A delayed prefix cannot overwrite the accepted tail, even at the same store revision.
         if (session == physicalSession && ids.lastOrNull()?.let { it in head && headEnd !in ids } == true) return
         physicalSession = session; head = ids.toSet(); headEnd = ids.lastOrNull()
         val anchor = rows.indexOfLast(::ordinaryUser)
         val row = rows.getOrNull(anchor)?.str("id")?.toLongOrNull()
+        // A replayed start cannot claim a user row already known when it arrived.
+        if (liveTurn != null && liveTurn.row == null && row != null && row > (liveTurn.afterRow ?: 0L)) liveTurn.row = row
+        val live = row != null && liveTurn?.row == row
+        val changedLive = mutableMapOf<String, PlanStep>()
         val calls = mutableMapOf<String, JsonObject>()
         var baseline: TodoSnapshot? = null
         var userScope = false
@@ -91,15 +105,28 @@ internal class SessionPlan {
                         val old = before?.steps.orEmpty().associateBy(PlanStep::id)
                         members += next.steps.filter { it.id in touched && old[it.id] != it }.map(PlanStep::id)
                     }
-                    steps = next.steps.filter { it.id in members }
+                    val projected = next.steps.filter { it.id in members }
+                    if (live && next.revision > acceptedRevision && (before == null || next.revision > before.revision) &&
+                        receipts[id]?.let { it.revision == next.revision && it.steps == next.steps } == true) {
+                        val previous = steps.associateBy(PlanStep::id)
+                        projected.filter { it.differsFrom(previous[it.id]) }.forEach { changedLive[it.id] = it }
+                    }
+                    steps = projected
                 }
             }
         }
         knownRevision = baseline?.revision
-        if (turn.row != row) expanded = false
-        turn = Turn(row, steps)
+        baseline?.revision?.let { acceptedRevision = maxOf(acceptedRevision, it) }
+        val sameTurn = turn.row == row
+        val previouslyVisible = if (sameTurn) turn.steps.associateBy(PlanStep::id) else emptyMap()
+        if (row != null && !sameTurn) expanded = false
+        if (steps.any { step -> changedLive[step.id]?.let { !step.differsFrom(it) && step.differsFrom(previouslyVisible[step.id]) } == true }) expanded = true
+        // Losing the anchor from a bounded tail or clearing the checklist is not a new turn.
+        turn = Turn(row ?: turn.row, steps)
     }
 }
+
+private fun PlanStep.differsFrom(previous: PlanStep?) = content != previous?.content || status != previous?.status
 
 private fun isSteer(row: JsonObject) = row.str("display_kind") == ChatState.STEER_MARK ||
     row.str("content")?.startsWith("[OUT-OF-BAND USER MESSAGE") == true

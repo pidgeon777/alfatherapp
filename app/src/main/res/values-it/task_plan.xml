@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="task_plan_title">Piano attività</string>
+    <string name="task_plan_position">Posizione nella chat</string>
+    <string name="task_plan_above_composer">Sopra l’input</string>
+    <string name="task_plan_top">In cima alla chat</string>
+    <string name="task_plan_auto_expand">Espandi automaticamente agli aggiornamenti</string>
+    <string name="task_plan_auto_expand_help">Espande il piano quando un aggiornamento in tempo reale aggiunge un’attività o ne cambia lo stato o il testo.</string>
     <string name="task_plan_count">%1$d/%2$d</string>
     <string name="task_plan_expand">Espandi piano attività</string>
     <string name="task_plan_collapse">Comprimi piano attività</string>

@@ -1,6 +1,7 @@
 package app.hermesandroid.settings
 
 import app.hermesandroid.ui.shell.ScrollRule
+import app.hermesandroid.chat.TaskPlanPosition
 import app.hermesandroid.ui.shell.LocalPageScrolled
 import app.hermesandroid.ui.shell.ReportScroll
 import androidx.compose.runtime.CompositionLocalProvider
@@ -608,6 +609,14 @@ fun ChatSettingsPage(graph: AppGraph) {
     }
     Card(null, AF.Chat) {
         SwitchRow(stringResource(R.string.configpages_auto_scroll), stringResource(R.string.configpages_auto_scroll_help), graph.chatAutoScroll, onChange = graph::changeChatAutoScroll)
+    }
+    Card(stringResource(R.string.task_plan_title), AF.Chat) {
+        Help(stringResource(R.string.task_plan_position))
+        val positions = TaskPlanPosition.entries
+        Segmented(listOf(stringResource(R.string.task_plan_above_composer), stringResource(R.string.task_plan_top)),
+            positions.indexOf(graph.taskPlanPosition)) { graph.changeTaskPlanPosition(positions[it]) }
+        SwitchRow(stringResource(R.string.task_plan_auto_expand), stringResource(R.string.task_plan_auto_expand_help),
+            graph.taskPlanAutoExpand, onChange = graph::changeTaskPlanAutoExpand)
     }
     HistorySettings(graph.store)
     Card(stringResource(R.string.configpages_vibration), AF.Vibration) {
