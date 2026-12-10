@@ -1675,24 +1675,42 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             }
             "message.delta", "message.token" -> {
                 val wasGap = replyCursor.gap
-                replyCursor.delta(p)?.let { appendAssistant(text = it) }
+                replyCursor.delta(p)?.let { slice ->
+                    if (slice.newSegment) current = -1
+                    appendAssistant(text = slice.text)
+                }
                 if (!wasGap && replyCursor.gap) refreshTail()
             }
             "reasoning.delta", "message.reasoning", "message.reasoning.delta" ->
                 (p.str("reasoning") ?: p.str("reasoning_content") ?: p.str("text") ?: p.str("content"))?.let { appendAssistant(reasoning = it) }
             "reasoning.available" -> acceptReasoning(p.str("text"))
             "message.interim" -> {
+                val hadGap = replyCursor.gap
                 if (!replyCursor.seal(p)) return
-                if (p.bool("already_streamed") != true) p.str("text")?.takeIf { it.isNotBlank() }?.let { appendAssistant(text = it) }
+                val text = p.str("text")?.takeIf { it.isNotBlank() }
+                if (text != null && p.bool("already_streamed") != true) {
+                    val active = messages.getOrNull(current)?.takeIf { it.role == Role.Assistant && it.rowId == null }
+                    val t = text.trim()
+                    when {
+                        active != null && (hadGap || active.text.trim() == t || t.startsWith(active.text.trim()) || active.text.trim().startsWith(t)) ->
+                            messages[current] = active.copy(text = if (hadGap || t.length >= active.text.trim().length) text else active.text)
+                        active != null -> appendAssistant(text = text)
+                        messages.lastOrNull()?.takeIf { it.role == Role.Assistant && it.rowId == null }?.text?.trim() == t -> Unit
+                        else -> appendAssistant(text = text)
+                    }
+                }
                 current = -1
             }
             "tool.start", "tool_call" -> {
-                val args = if (p.str("name") == "todo" || p.str("name") == "todo_list" || p.str("name") == "tool_call")
+                val name = p.str("name").orEmpty()
+                val args = if (name == "todo" || name == "todo_list" || name == "tool_call")
                     p["args"].obj()?.toString() ?: p.str("args_text") ?: p.str("context").orEmpty()
                 else p.str("args_text") ?: p.str("context") ?: p["args"]?.toString().orEmpty()
                 val id = p.str("tool_id").orEmpty()
-                if (id.isEmpty() || messages.none { it.role == Role.Tool && it.toolId == id })
-                    messages += msg(Role.Tool, "").copy(toolName = p.str("name").orEmpty(), toolId = id, args = args, done = false)
+                val duplicate = if (id.isNotEmpty()) messages.any { it.role == Role.Tool && it.toolId == id }
+                else messages.lastOrNull()?.let { it.role == Role.Tool && it.toolId.isEmpty() && !it.done && it.toolName == name && it.args == args } == true
+                if (!duplicate)
+                    messages += msg(Role.Tool, "").copy(toolName = name, toolId = id, args = args, done = false)
                 current = -1
             }
             "tool.progress" -> {
@@ -1701,7 +1719,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 if (i >= 0) p.str("preview")?.let { messages[i] = messages[i].copy(result = it) }
             }
             "tool.complete", "tool_result" -> {
-                val i = messages.indexOfLast { it.role == Role.Tool && it.toolId == p.str("tool_id") }
+                val id = p.str("tool_id").orEmpty()
+                val name = p.str("name").orEmpty()
+                val i = if (id.isNotEmpty()) messages.indexOfLast { it.role == Role.Tool && it.toolId == id }
+                else messages.indexOfLast { it.role == Role.Tool && it.toolId.isEmpty() && !it.done && (name.isEmpty() || it.toolName == name) }
                 val raw = p["result"]?.let { if (it is JsonPrimitive) it.contentOrNull else it.toString() }
                 val out = p.str("output") ?: raw ?: p.str("result_text") ?: p.str("summary").orEmpty()
                 if (i >= 0) {
@@ -1710,10 +1731,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                         previous.toolName == "todo" || previous.toolName == "todo_list" || previous.toolName == "tool_call"
                     }
                     messages[i] = previous.copy(args = confirmedArgs ?: previous.args, result = out, text = p.str("summary").orEmpty(), done = true)
-                } else if (p.str("name") in setOf("todo", "todo_list") && !p.str("tool_id").isNullOrBlank()) {
+                } else if (name in setOf("todo", "todo_list") && id.isNotEmpty()) {
                     // This completion is delivered even with tool-progress off (so its start can be absent).
-                    messages += msg(Role.Tool, p.str("summary").orEmpty()).copy(toolId = p.str("tool_id").orEmpty(),
-                        toolName = p.str("name").orEmpty(), args = p["args"].obj()?.toString().orEmpty(), result = out)
+                    messages += msg(Role.Tool, p.str("summary").orEmpty()).copy(toolId = id,
+                        toolName = name, args = p["args"].obj()?.toString().orEmpty(), result = out)
                     current = -1
                 }
                 if (e.type == "tool.complete") plan.writeReceipt(p)?.let { receipt ->
@@ -1727,6 +1748,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 }
             }
             "message.complete" -> {
+                if (!replyCursor.complete(p.str("turn_id"))) return
+                val hadGap = replyCursor.gap
                 livePlan?.accepting = false
                 if (contextBinding() != null) acceptUsage(p["usage"].obj())
                 acceptReasoning(p.str("reasoning"))
@@ -1738,11 +1761,28 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     else -> {
                         val text = p.str("text") ?: p.str("content") ?: p.str("rendered")
                         val previewed = p.bool("response_previewed") == true || p.bool("response_reused") == true
-                        if (replyCursor.gap && !previewed && !text.isNullOrBlank() && current >= 0) {
-                            messages[current] = messages[current].copy(text = text)
-                        } else if (!previewed && !text.isNullOrBlank() && (!turnHadText || current < 0 && messages.lastOrNull { it.role==Role.Assistant }?.text != text)) appendAssistant(text = text)
-                        p["persisted_turn"].obj()?.str("final_assistant_row_id")?.toLongOrNull()?.takeIf { it > 0 && current >= 0 }?.let {
-                            messages[current] = messages[current].copy(rowId = it)
+                        val finalRowId = p["persisted_turn"].obj()?.str("final_assistant_row_id")?.toLongOrNull()?.takeIf { it > 0 }
+                        val lastUnpersisted = messages.indexOfLast { it.role == Role.Assistant && it.rowId == null }
+                            .takeIf { idx -> idx >= 0 && messages.drop(idx + 1).none { m -> m.role == Role.User } }
+                        if (!previewed && !text.isNullOrBlank()) {
+                            val active = messages.getOrNull(current)?.takeIf { it.role == Role.Assistant }
+                            val lastAssistant = messages.lastOrNull { it.role == Role.Assistant }
+                            val t = text.trim()
+                            when {
+                                hadGap && active != null -> messages[current] = active.copy(text = text)
+                                hadGap && lastUnpersisted != null -> {
+                                    messages[lastUnpersisted] = messages[lastUnpersisted].copy(text = text)
+                                    current = lastUnpersisted
+                                }
+                                !turnHadText -> appendAssistant(text = text)
+                                current < 0 && lastAssistant?.text?.trim() != t &&
+                                    !(lastAssistant != null && lastAssistant.rowId == null && t.endsWith(lastAssistant.text.trim())) ->
+                                    appendAssistant(text = text)
+                            }
+                        }
+                        if (finalRowId != null) {
+                            val target = current.takeIf { it >= 0 } ?: lastUnpersisted ?: -1
+                            if (target >= 0) messages[target] = messages[target].copy(rowId = finalRowId)
                         }
                         controlStep()
                     }

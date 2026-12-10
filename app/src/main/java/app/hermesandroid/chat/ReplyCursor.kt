@@ -1,7 +1,10 @@
 package app.hermesandroid.chat
 
+import app.hermesandroid.net.num
 import app.hermesandroid.net.str
 import kotlinx.serialization.json.JsonObject
+
+internal data class DeltaSlice(val text: String, val newSegment: Boolean = false)
 
 /** View-local replay cursor. No body text is stored; unstamped legacy events keep their semantics. */
 internal class ReplyCursor {
@@ -13,14 +16,25 @@ internal class ReplyCursor {
         private set
     private val retired = ArrayDeque<String>()
 
+    private fun intField(p: JsonObject, key: String): Int? =
+        p.str(key)?.toIntOrNull() ?: p.num(key)?.takeIf { it == it.toInt().toDouble() }?.toInt()
+
     fun reset() { finish(); retired.clear() }
     fun finish() {
-        turn?.let { retired.addLast(it); if (retired.size > 32) retired.removeFirst() }
+        turn?.let {
+            if (it !in retired) retired.addLast(it)
+            if (retired.size > 32) retired.removeFirst()
+        }
         turn = null; segment = -1; end = 0; sealed = -1; gap = false
     }
     fun start(id: String?): Boolean {
         if (id != null && (id == turn || id in retired)) return false
         finish(); turn = id; return true
+    }
+    fun complete(id: String?): Boolean {
+        if (id != null && id in retired) return false
+        if (id != null && turn == null) turn = id
+        return true
     }
     private fun owns(id: String): Boolean {
         if (id in retired) return false
@@ -29,21 +43,25 @@ internal class ReplyCursor {
     }
     fun seal(p: JsonObject): Boolean {
         val id = p.str("turn_id") ?: return true
-        val n = p.str("segment")?.toIntOrNull() ?: return true
-        if (!owns(id) || n <= sealed || gap) return false
-        sealed = n; return true
+        val n = intField(p, "segment") ?: return true
+        if (!owns(id) || n <= sealed) return false
+        sealed = n
+        if (n >= segment) { segment = n + 1; end = 0 }
+        gap = false
+        return true
     }
-    fun delta(p: JsonObject): String? {
+    fun delta(p: JsonObject): DeltaSlice? {
         val text = p.str("text")?.takeIf(String::isNotEmpty) ?: return null
-        val id = p.str("turn_id") ?: return text
+        val id = p.str("turn_id") ?: return DeltaSlice(text)
         if (!owns(id) || gap) return null
-        val n = p.str("segment")?.toIntOrNull()?.takeIf { it >= 0 } ?: return text
-        val from = p.str("offset")?.toIntOrNull()?.takeIf { it >= 0 } ?: return text
+        val n = intField(p, "segment")?.takeIf { it >= 0 } ?: return DeltaSlice(text)
+        val from = intField(p, "offset")?.takeIf { it >= 0 } ?: return DeltaSlice(text)
         if (n <= sealed || n < segment) return null
+        val jumped = segment >= 0 && n > segment
         if (n != segment) { segment = n; end = 0 }
         if (from > end) { gap = true; return null }
         val skip = end - from
         if (skip >= text.length) return null
-        return text.substring(skip).also { end += it.length }
+        return DeltaSlice(text.substring(skip).also { end += it.length }, newSegment = jumped)
     }
 }
