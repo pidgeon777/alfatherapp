@@ -589,22 +589,35 @@ class DraftModelPickerUiTest {
         assertFalse(s.plan.expanded)
         val childOnly = filtered.copy(statuses = setOf(TaskPlanStatus.Pending))
         graph.changeTaskPlanView(childOnly)
-        await("matching child restores the card and partial note without opening") {
-            measureRows(); hasText("0/1") && hasText("Partial history")
+        val context = host.get()
+        val partialNote = context.getString(R.string.task_plan_partial)
+        val expand = context.getString(R.string.task_plan_expand)
+        val collapse = context.getString(R.string.task_plan_collapse)
+        await("matching child restores the collapsed card at the top") {
+            measureRows(); hasText("0/1") && button(expand) != null
         }
         assertFalse(s.plan.expanded)
-        tap("Expand task plan")
-        await("parent is context but is not counted") {
-            measureRows(); hasText("child step") && hasPlanStatus("Parent for context · In progress") && hasText("0/1")
+        assertFalse("partial-history note must be absent while the plan is collapsed at the top", hasText(partialNote))
+        tap(expand)
+        await("opening shows the partial note and the parent as uncounted context") {
+            measureRows(); hasText(partialNote) && hasText("child step") &&
+                hasPlanStatus("Parent for context · In progress") && hasText("0/1")
         }
         graph.changeTaskPlanView(childOnly.copy(scope = TaskPlanScope.Turn))
         assertNoTaskPlan("switching to an empty turn removes the previous visible plan")
         graph.changeTaskPlanView(childOnly)
         graph.changeTaskPlanPosition(TaskPlanPosition.AboveComposer)
         await("loaded plan appears again at the other position, still open") {
-            measureRows(); hasText("child step") && hasText("Partial history")
+            measureRows(); hasText("child step") && hasText(partialNote)
         }
-        assertTrue(s.plan.expanded); assertEquals("untouched draft", s.draft); assertTrue(hasComposerDraft("untouched draft"))
+        assertTrue(s.plan.expanded)
+        tap(collapse)
+        await("closing above the composer keeps the count") {
+            measureRows(); hasText("0/1") && button(expand) != null
+        }
+        assertFalse(s.plan.expanded)
+        assertFalse("partial-history note must disappear on collapse above the composer", hasText(partialNote))
+        assertEquals("untouched draft", s.draft); assertTrue(hasComposerDraft("untouched draft"))
         assertTrue(s.hasOlder)
         assertEquals(reads, urls.count { it.endsWith("/messages") })
     }

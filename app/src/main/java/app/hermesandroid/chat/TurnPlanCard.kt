@@ -66,7 +66,7 @@ internal fun TurnPlanCard(plan: SessionPlan, loaded: LoadedPlan, view: TaskPlanV
                 }
                 Text(if (expanded) "▴" else "▾", color = c.secondary, modifier = Modifier.clearAndSetSemantics {})
             }
-            if (historical && loaded.partial) Text(stringResource(R.string.task_plan_partial), style = CType.caption, color = c.secondary,
+            if (expanded && historical && loaded.partial) Text(stringResource(R.string.task_plan_partial), style = CType.caption, color = c.secondary,
                 modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp))
             if (expanded && projected.rows.isNotEmpty()) {
                 val list = rememberLazyListState()
