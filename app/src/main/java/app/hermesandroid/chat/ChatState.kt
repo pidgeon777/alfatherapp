@@ -430,8 +430,20 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         memory.save(a.owner, a.slot, next)
         return true
     }
-    internal fun optionsMatch(o: DictationOrigin, a: DictationAddress) = !app.hermesandroid.control.PhoneAgent.available &&
-        (!showing(a) || (!workerChat && council == o.council))
+    internal fun optionsMatch(
+        o: DictationOrigin, a: DictationAddress, captured: CouncilChoice?, inFlight: CouncilChoice? = null,
+    ): Boolean {
+        if (app.hermesandroid.control.PhoneAgent.available) return false
+        if (!showing(a)) return true
+        if (workerChat) return false
+        return when {
+            captured == null -> !o.council && !council
+            // Only a successful predecessor can strip a captured choice. Its plain followers
+            // neither depend on nor consume a selection made for a later message.
+            !o.council -> true
+            else -> captured === councilChoice || (council && captured === inFlight)
+        }
+    }
     internal fun promoteDictation(from: DictationAddress, to: DictationAddress, runtime: String): Boolean {
         if (showing(to) || memory.load(to.owner, to.slot) != null) return false
         val current = currentDictation(from)

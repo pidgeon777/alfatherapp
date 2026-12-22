@@ -66,8 +66,12 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         lanes[a]?.queue?.forEach { if (it.origin.busy != choice) it.invalidOptions = true }
     }
     internal fun leaving(a: DictationAddress) {
-        lanes[a]?.queue?.forEach { job ->
-            if (!chat.optionsMatch(job.origin, a)) job.invalidOptions = true
+        val queue = lanes[a]?.queue ?: return
+        // A shared choice may already be on the wire when we leave. Its followers can only
+        // advance after the ACK strips that choice; a failed head still blocks the lane.
+        val inFlight = queue.firstOrNull()?.takeIf { it.issued && it.origin.council }?.councilChoice
+        queue.forEach { job ->
+            if (!chat.optionsMatch(job.origin, a, job.councilChoice, inFlight)) job.invalidOptions = true
         }
     }
     private val saved = mutableStateListOf<DictationRecovery>().apply { addAll(memory.recoveries()) }
@@ -259,7 +263,9 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         fun binding() = check(chat.validDictationRun(origin) && job.activeProfile == chat.graph.profile &&
             job.canonical == chat.graph.client.sessionAuthority)
         fun ready() {
-            binding(); check(!job.invalidOptions && chat.matchesDictation(job.address, job.expected) && chat.optionsMatch(origin, job.address))
+            binding()
+            check(!job.invalidOptions && chat.matchesDictation(job.address, job.expected) &&
+                chat.optionsMatch(origin, job.address, job.councilChoice))
             lane.runtime?.let { check(chat.validDictationRuntime(job.address, it)) }
         }
         suspend fun call(method: String, params: JsonObject, timeout: Long = 30_000): JsonElement {

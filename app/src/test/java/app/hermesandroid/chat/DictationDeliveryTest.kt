@@ -634,6 +634,74 @@ class DictationDeliveryTest {
         assertEquals(3, finalCalls().size); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
     }
 
+    @Test fun mixedCouncilChoicesSendOnceInCaptureOrder() = checkMixedCouncilQueue(leaveDuringResume = false)
+
+    @Test fun mixedCouncilChoicesSurviveLeavingDuringPlainResume() = checkMixedCouncilQueue(leaveDuringResume = true)
+
+    private fun checkMixedCouncilQueue(leaveDuringResume: Boolean) {
+        val first = pendingCouncilSubmit()
+        val second = sendDictation("two")
+        chat.council = false; chat.council = true
+        val reselected = requireNotNull(chat.councilChoice)
+        val third = sendDictation("three")
+        assertEquals(listOf(first), finalCalls()); assertTrue(calls("session.resume").isEmpty())
+        reply(first, """{"status":"streaming"}""")
+        val d = chat.dictationDelivery
+        assertSame(reselected, chat.councilChoice)
+        assertEquals(emptyList<RecoveryReason>(), d.recoveries.map { it.reason })
+        val resume = calls("session.resume").single()
+        if (leaveDuringResume) {
+            chat.openNew(); chat.draft = "other"; chat.council = true
+        }
+        val visibleChoice = requireNotNull(chat.councilChoice)
+        reply(resume, busyDashboard)
+        assertEquals(emptyList<RecoveryReason>(), d.recoveries.map { it.reason })
+        val plain = calls("prompt.submit")[1]
+        assertEquals("two", plain.getValue("params").jsonObject.str("text"))
+        assertEquals(listOf(first, plain), finalCalls()); assertEquals(1, calls("session.resume").size)
+        reply(plain, """{"status":"queued"}""")
+        assertSame(visibleChoice, chat.councilChoice)
+        reply(calls("session.resume")[1], busyDashboard)
+        val last = calls("prompt.submit")[2]
+        assertSame(visibleChoice, chat.councilChoice)
+        reply(last, """{"status":"queued"}""")
+        d.finish(second, "duplicate"); d.finish(third, "duplicate"); looper.idle()
+        val prefix = "<system-reminder>\n${ChatState.COUNCIL_RULES}\n</system-reminder>\n"
+        assertEquals(listOf(first, plain, last), finalCalls())
+        val params = finalCalls().map { it.getValue("params").jsonObject }
+        assertEquals(listOf("${prefix}first: one", "two", "${prefix}three"), params.map { it.str("text") })
+        assertEquals(List(3) { "ra" }, params.map { it.str("session_id") })
+        assertEquals(List(2) { "aa" }, calls("session.resume").map { it.getValue("params").jsonObject.str("session_id") })
+        assertTrue(d.recoveries.isEmpty())
+        if (leaveDuringResume) {
+            assertSame(visibleChoice, chat.councilChoice); assertEquals("other", chat.draft)
+            assertTrue(chat.messages.none { it.role == Role.User })
+        } else {
+            assertFalse(chat.council); assertFalse(d.isPendingHere())
+            assertEquals(listOf("first: one", "two", "three"), chat.messages.filter { it.role == Role.User }.map { it.text })
+        }
+    }
+
+    @Test fun mixedCouncilReselectionCannotReviveARevokedUnsentChoice() {
+        val first = pendingCouncilSubmit()
+        sendDictation("two")
+        chat.council = false; chat.council = true
+        val third = sendDictation("three")
+        reply(first, """{"status":"streaming"}""")
+        assertTrue(chat.dictationDelivery.recoveries.isEmpty())
+        reply(calls("session.resume").single(), busyDashboard)
+        val plain = calls("prompt.submit")[1]
+        reply(plain, """{"status":"queued"}""")
+        val resume = calls("session.resume")[1]
+        chat.council = false; chat.council = true
+        val unused = requireNotNull(chat.councilChoice)
+        reply(resume, busyDashboard)
+        assertEquals(listOf(first, plain), finalCalls()); assertSame(unused, chat.councilChoice)
+        val recovery = chat.dictationDelivery.recoveries.single()
+        assertEquals(third, recovery.jobId); assertEquals(RecoveryReason.CheckChat, recovery.reason)
+        assertEquals("three", recovery.result.text)
+    }
+
     @Test fun councilAckLeavesAnotherChatsSelectionAndDraftAlone() {
         val submit = pendingCouncilSubmit()
         chat.open("bb", "B"); looper.idle()
