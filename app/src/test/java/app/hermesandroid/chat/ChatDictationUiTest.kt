@@ -421,5 +421,135 @@ class ChatDictationUiTest {
         assertTrue(calls("prompt.submit").isEmpty()); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
     }
 
+    @Test fun sameChatRestartsOnlyAfterPhysicalReleaseAndCommitsReverseFinalsInOrder() {
+        mount(); chat.draftField = TextFieldValue("🐈 old!", TextRange(6, 3)); settle()
+        tap("Dictate"); val first = speech
+        first.triggerOnPartialResults(words("temporary")); settle()
+        tap("Stop dictation")
+        val processing = app.getString(R.string.dictation_processing)
+        assertTrue(SemanticsProperties.Disabled in named(processing).config)
+        first.triggerOnEndOfSpeech(); settle()
+        assertFalse("Released mic must be reusable during STT", SemanticsProperties.Disabled in named(processing).config)
+        assertTrue(SemanticsProperties.Disabled in named("Send").config)
+        tap(processing); val second = speech; assertNotSame(first, second)
+        second.triggerOnPartialResults(words("later")); settle()
+        tap("Stop dictation"); second.triggerOnResults(words("two")); settle()
+        assertEquals("🐈 temporary!", chat.draft)
+        first.triggerOnResults(words("one")); second.triggerOnResults(words("duplicate")); settle()
+        assertEquals(TextFieldValue("🐈 one two!", TextRange(10)), chat.draftField)
+        assertTrue(calls("session.create").isEmpty()); assertTrue(calls("prompt.submit").isEmpty())
+        action("Dictate")
+    }
+
+    @Test fun savedEmptyOriginSurvivesNavigationAndRealResumeMetadata() = lateBusyRead("steer", false)
+    @Test fun lateInterruptDefaultCannotUpgradeQueuedDictation() = lateBusyRead("interrupt", true)
+
+    private fun lateBusyRead(mode: String, busy: Boolean) {
+        mount(); chat.open("aa", "A"); settle()
+        // The socket batches one JSON object per line. A literal newline would drop the reply.
+        val resumed = """{"session_id":"runtime-a","session_key":"aa","resumed":"aa","running":false,"info":{"stored_session_id":"aa","profile_name":"default","model":"fixture","running":false}}"""
+        reply(calls("session.resume").single(), resumed)
+        assertEquals("runtime-a", chat.runtimeId)
+        val config = calls("config.get").single { it.getValue("params").jsonObject.str("key") == "busy" }
+        assertEquals(BusyAction.Queue, chat.busyAction); assertEquals(TextFieldValue(), chat.draftField)
+        tap("Dictate"); val first = speech; tap("Stop and send after transcription")
+        first.triggerOnEndOfSpeech(); settle()
+        reply(config, """{"key":"busy","value":"$mode","scope":"session"}""")
+        assertEquals(if (busy) BusyAction.Interrupt else BusyAction.Steer, chat.busyAction)
+        chat.close(); chat.open("bb", "B"); chat.draft = "B only"; settle()
+        reply(calls("session.resume").last(), """{"session_id":"runtime-b","resumed":"bb","running":false}""")
+        chat.open("cc", "C"); chat.draft = "C only"; settle(); val opened = chat.opened
+        reply(calls("session.resume").last(), """{"session_id":"runtime-c","resumed":"cc","running":false}""")
+        first.triggerOnResults(words("from A")); settle()
+        val request = calls("session.resume").last()
+        assertEquals("aa", request["params"]!!.jsonObject.str("session_id")); reply(request, resumed.replace("false", busy.toString()))
+        val prompt = calls("prompt.submit").single(); val body = prompt["params"]!!.jsonObject
+        assertEquals("runtime-a", body.str("session_id")); assertEquals("default", body.str("profile"))
+        assertEquals(busy, "queued" in body); if (busy) assertTrue(body.getValue("queued").jsonPrimitive.boolean)
+        assertTrue(calls("session.steer").isEmpty()); assertTrue(calls("session.redirect").isEmpty())
+        assertEquals("from A", body.str("text")); reply(prompt, if (busy) """{"status":"queued"}""" else """{"status":"streaming"}""")
+        assertEquals(opened, chat.opened); assertEquals("C only", chat.draft); assertEquals("runtime-c", chat.runtimeId)
+        chat.open("bb", "B"); assertEquals("B only", chat.draft); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
+    }
+
+    @Test fun cancellingReleasedPhoneJobDoesNotTrapNextRecordingOrPublishStaleWords() {
+        mount(); tap("Dictate"); val old = speech; val id = requireNotNull(graph.dictation.composerRecordingId)
+        tap("Stop and send after transcription"); old.triggerOnEndOfSpeech(); settle()
+        graph.dictation.cancelComposer(id); settle()
+        assertFalse(chat.dictationDelivery.isPendingHere())
+        tap("Dictate"); val next = speech; old.triggerOnResults(words("stale")); settle()
+        assertTrue(graph.dictation.listening); tap("Stop dictation"); next.triggerOnResults(words("kept")); settle()
+        assertEquals("kept", chat.draft); assertTrue(calls("session.create").isEmpty()); assertTrue(calls("prompt.submit").isEmpty())
+    }
+
+    @Test fun hermesUploadsOverlapAcrossSavedChatsAndDeliverToTheirOwnProfiles() {
+        mockwebserver3.MockWebServer().use { server ->
+            val gates = List(3) { java.util.concurrent.CountDownLatch(1) }
+            val requests = java.util.concurrent.CopyOnWriteArrayList<String?>()
+            server.dispatcher = object : mockwebserver3.Dispatcher() {
+                override fun dispatch(request: mockwebserver3.RecordedRequest): mockwebserver3.MockResponse {
+                    val i = requests.size
+                    requests += request.url.queryParameter("profile")
+                    check(gates[i].await(20, java.util.concurrent.TimeUnit.SECONDS))
+                    return mockwebserver3.MockResponse.Builder().body("""{"transcript":"words$i"}""").build()
+                }
+            }
+            server.start(); val store = graph.store; graph.scope.cancel()
+            store.commitConnection(null, VerifiedConnection(server.url("/").toString(), "fixture", "pass", "", "", "sid=fixture; Path=/", ""), true)
+            graph = AppGraph(app, store); store.dictation = "hermes"
+            val captured = java.util.concurrent.atomic.AtomicInteger()
+            org.robolectric.shadows.ShadowAudioRecord.setSource(object : org.robolectric.shadows.ShadowAudioRecord.AudioRecordSource {
+                override fun readInByteArray(bytes: ByteArray, offset: Int, size: Int, blocking: Boolean): Int {
+                    if (captured.get() >= 16384) return 0
+                    bytes.fill(48, offset, offset + size); captured.addAndGet(size); return size
+                }
+            })
+            fun resumed(id: String, profile: String) = """{"session_id":"r$id","session_key":"$id","resumed":"$id","running":false,"info":{"stored_session_id":"$id","profile_name":"$profile"}}"""
+            try {
+                mount()
+                for ((i, id) in listOf("a", "b", "c").withIndex()) {
+                    val profile = if (i == 0) "alpha" else "default"
+                    chat.close(); chat.open(id, id, profile); settle()
+                    reply(calls("session.resume").last(), resumed(id, profile)); assertEquals("r$id", chat.runtimeId)
+                    if (i != 0) chat.draft = "$id: "
+                    captured.set(0); tap("Dictate"); awaitUi("PCM for $id") { captured.get() >= 16384 }
+                    tap(if (i == 1) "Stop dictation" else "Stop and send after transcription")
+                    awaitUi("Released mic and started independent request for $id") { !graph.dictation.micReserved && requests.size == i + 1 }
+                }
+                assertEquals(listOf("alpha", null, null), requests.toList()); val opened = chat.opened
+                gates[1].countDown()
+                val owner = requireNotNull(chat.composerAddress()).owner
+                val memory = DeviceChatMemory(app)
+                awaitUi("B completed independently") { memory.load(owner, ComposerSlot.Stored("b"))?.text == "b: words1" }
+                assertTrue(calls("prompt.submit").isEmpty()); assertEquals("c: ", chat.draft)
+                for ((index, id) in listOf("a", "c").withIndex()) {
+                    val profile = if (id == "a") "alpha" else "default"
+                    gates[if (id == "a") 0 else 2].countDown()
+                    awaitUi("Dispatch for $id after navigation") { calls("session.resume").size == 4 + index }
+                    val resume = calls("session.resume").last(); val args = resume.getValue("params").jsonObject
+                    assertEquals(id, args.str("session_id")); assertEquals(profile, args.str("profile"))
+                    reply(resume, resumed(id, profile))
+                    val submit = calls("prompt.submit")[index]; val params = submit.getValue("params").jsonObject
+                    assertEquals(profile, params.str("profile")); assertEquals("r$id", params.str("session_id"))
+                    assertEquals(if (id == "a") "words0" else "c: words2", params.str("text"))
+                    reply(submit, """{"status":"streaming"}""")
+                    assertEquals(opened, chat.opened); assertEquals("rc", chat.runtimeId)
+                    assertEquals(if (id == "a") "c: " else "", chat.draft)
+                }
+                assertEquals(2, calls("prompt.submit").size); assertEquals(3, server.requestCount)
+                assertTrue(calls("session.create").isEmpty()); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
+                assertNull(memory.load(owner.copy(profile = "alpha"), ComposerSlot.Stored("a")))
+                chat.open("b", "B"); assertEquals("b: words1", chat.draft)
+                val active = HermesAudioUpload(graph, liveCapture = true)
+                val shelf = HermesAudioUpload(graph)
+                chat.open("a", "A", "alpha")
+                active.verifyTarget()
+                assertTrue(runCatching { shelf.verifyTarget() }.isFailure)
+                graph.switchProfile("beta")
+                assertTrue(runCatching { active.verifyTarget() }.isFailure)
+            } finally { gates.forEach { it.countDown() }; org.robolectric.shadows.ShadowAudioRecord.clearSource() }
+        }
+    }
+
     @After fun close() { recomposer.cancel(); scope.cancel(); graph.client.stop(); graph.scope.cancel(); host.pause().stop().destroy() }
 }

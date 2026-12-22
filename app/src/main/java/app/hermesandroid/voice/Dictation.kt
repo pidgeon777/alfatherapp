@@ -43,7 +43,7 @@ internal fun hasOnDeviceRecognizer(context: Context): Boolean =
 /** All admissions, transitions and callbacks are serialized on the main looper. */
 class Dictation(private val graph: AppGraph, private val context: Context) {
     private enum class Kind { Composer, Assistant }
-    private class Session(val id: String, val kind: Kind, val failure: (String) -> Unit) {
+    private class Session(val id: String, val kind: Kind, val failure: (String) -> Unit, val onCancelled: () -> Unit) {
         var capture: Capture? = null
         var focus: AudioFocusRequest? = null
         var stopping by mutableStateOf(false)
@@ -66,10 +66,15 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
                       onFailure: (String) -> Unit): Boolean =
         admit(jobId, Kind.Composer, onPartial, onFinal, onFailure)
     internal fun startComposerAt(jobId: String, chatOrigin: String, onPartial: (String) -> Unit,
-                                 onFinal: (String) -> Unit, onFailure: (String) -> Unit): Boolean =
-        admit(jobId, Kind.Composer, onPartial, onFinal, onFailure, chatOrigin)
+                                 onFinal: (String) -> Unit, onFailure: (String) -> Unit, onCancelled: () -> Unit): Boolean =
+        admit(jobId, Kind.Composer, onPartial, onFinal, onFailure, chatOrigin, onCancelled)
     fun stopComposer(jobId: String) { pending[jobId]?.takeIf { it.kind == Kind.Composer }?.let(::stop) }
-    fun cancelComposer(jobId: String) { pending[jobId]?.takeIf { it.kind == Kind.Composer }?.let(::cancel) }
+    fun cancelComposer(jobId: String) {
+        val s = pending[jobId]?.takeIf { it.kind == Kind.Composer && !it.cancelled } ?: return
+        cancel(s)
+        // Cancellation suppresses provider finals; also retire the composer's FIFO entry.
+        s.onCancelled()
+    }
 
     /** Observation performs no upload. Call retry/discard only after an explicit user choice.
      * Retry delivers text to the caller for review; it never sends a chat message. */
@@ -107,9 +112,9 @@ class Dictation(private val graph: AppGraph, private val context: Context) {
     }
 
     private fun admit(id: String, kind: Kind, partial: (String) -> Unit, final: (String) -> Unit,
-                      failure: (String) -> Unit, chatOrigin: String? = null): Boolean {
+                      failure: (String) -> Unit, chatOrigin: String? = null, onCancelled: () -> Unit = {}): Boolean {
         if (id.isBlank() || owner != null || id in pending || graph.liveCall.phoneMicReserved) return false
-        val s = Session(id, kind, failure); pending[id] = s; owner = s; error = null
+        val s = Session(id, kind, failure, onCancelled); pending[id] = s; owner = s; error = null
         fun current() = pending[id] === s && !s.cancelled
         val events = CaptureEvents(
             partial = { if (current()) partial(it) }, level = { if (owner === s && !s.stopping) level = it },

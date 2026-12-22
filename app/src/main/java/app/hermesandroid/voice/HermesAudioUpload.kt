@@ -70,18 +70,23 @@ internal class SpoolBody(private val file: File) : RequestBody() {
 }
 
 /** Never let the active-dashboard HTTP interceptor or a redirect retarget an audio body. */
-internal class HermesAudioUpload(private val graph: AppGraph, private val calls: Call.Factory = http) {
+internal class HermesAudioUpload(private val graph: AppGraph, private val calls: Call.Factory = http,
+                                private val liveCapture: Boolean = false) {
     private val store = graph.store
     private val dashboard = store.activeId
     private val base = store.baseUrl
-    private val profile = graph.chat.chatProfile ?: graph.profile
+    private val activeProfile = graph.profile
+    private val profile = graph.chat.chatProfile ?: activeProfile
     private val path = graph.client.withProfile("/api/audio/transcribe", profile)
     private val account = store.recordingPrincipal(dashboard)
     val origin: String = org.json.JSONArray(listOf(dashboard, base, account, profile)).toString()
     internal fun verifyTarget() {
         check(dashboard.isNotBlank() && base.isNotBlank() && store.activeId == dashboard && store.baseUrl == base &&
             account != null && store.recordingPrincipal(dashboard) == account &&
-            (graph.chat.chatProfile ?: graph.profile) == profile && store.hasCredentials(dashboard)) { tr(R.string.manual_target_changed) }
+            // Navigation can change the visible chat override, not the captured upload URL. An
+            // explicit profile switch still revokes it; shelf actions also require the visible scope.
+            graph.profile == activeProfile && (liveCapture || (graph.chat.chatProfile ?: graph.profile) == profile) &&
+            store.hasCredentials(dashboard)) { tr(R.string.manual_target_changed) }
     }
     init { verifyTarget() }
 

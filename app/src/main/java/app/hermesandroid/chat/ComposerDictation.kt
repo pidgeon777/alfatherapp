@@ -18,7 +18,7 @@ internal class ComposerDictation(
         val here = capture?.takeIf { origin != null && origin.address == address }
         val elsewhere = origin != null && origin.address != address
         val pending = here == null && delivery.isPendingHere()
-        val canStart = address != null && address.slot != ComposerSlot.PendingBot && !mic.micReserved && !chat.graph.liveCall.phoneMicReserved && !pending
+        val canStart = address != null && address.slot != ComposerSlot.PendingBot && !mic.micReserved && !chat.graph.liveCall.phoneMicReserved
         fun stop(id: String, send: Boolean) {
             if (current() && id == here && mic.composerRecordingId == id && mic.listening && delivery.seal(id, send)) mic.stopComposer(id)
         }
@@ -35,7 +35,7 @@ internal class ComposerDictation(
         val origin = checkNotNull(delivery.origin(id)).copy(draft = LocalComposer(), epoch = null, council = false)
         val admitted = mic.startComposerAt(id, kotlinx.serialization.json.Json.encodeToString(origin), { delivery.partial(id, it) }, { delivery.finish(id, it) }, { reason ->
             delivery.fail(id); chat.graph.notify(reason)
-        })
+        }, onCancelled = { delivery.fail(id) })
         if (!admitted) { delivery.fail(id); chat.graph.notify(tr(R.string.manual_mic_busy)) }
     }
 }

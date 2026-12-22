@@ -350,6 +350,189 @@ class DictationDeliveryTest {
     @Test fun lostSubjectBeforeSubmitCannotSendOrClaimRecovery() = interruptOAuthDelivery { changeTokenField("user_id", null) }
     @Test fun signOutBeforeSubmitCannotSendOrClaimRecovery() = interruptOAuthDelivery { store.signOutActive() }
 
+    @Test fun directSendsShareOnePromotionButNotTextFilesOrAcknowledgements() {
+        connect(); chat.openNew(); chat.draft = "first: "
+        val file = java.io.File(app.cacheDir, "only-first.txt").apply { writeText("fixture") }
+        chat.attachments += Attachment(android.net.Uri.fromFile(file), file.name, "text/plain", file.length())
+        val d = chat.dictationDelivery
+        fun arrow(): String {
+            val id = requireNotNull(d.start()) { "A released capture must not reserve its composer" }
+            assertTrue(d.seal(id, true)); return id
+        }
+        val first = arrow(); val origin = requireNotNull(d.origin(first)); val second = arrow()
+        d.finish(second, "two"); looper.idle(); assertTrue(calls("session.create").isEmpty())
+        chat.openNew(); chat.draft = "B"; assertTrue(chat.openDictationOrigin(origin))
+        d.finish(first, "one"); looper.idle()
+        reply(calls("session.create").single(), """{"session_id":"ra","stored_session_id":"aa"}""")
+        reply(awaitFileAttach(), """{"ref_text":"@file:first"}""")
+        val submit = calls("prompt.submit").single()
+        assertEquals("first: one\n@file:first", submit["params"]!!.jsonObject.str("text"))
+        val third = arrow(); d.finish(third, "three"); chat.openNew(); chat.draft = "C"
+        reply(submit, """{"status":"streaming"}""")
+        for ((i, expected) in listOf("two", "three").withIndex()) {
+            val request = calls("session.resume")[i]; assertEquals("aa", request["params"]!!.jsonObject.str("session_id"))
+            reply(request, """{"session_id":"ra","resumed":"aa","running":true}""")
+            val frame = calls("prompt.submit")[i + 1]; val params = frame["params"]!!.jsonObject
+            assertEquals(expected, params.str("text")); assertEquals("ra", params.str("session_id"))
+            assertTrue(params.getValue("queued").jsonPrimitive.boolean); reply(frame, """{"status":"queued"}""")
+        }
+        assertEquals("C", chat.draft); assertEquals(1, calls("file.attach").size)
+        assertEquals(3, finalCalls().size); assertEquals(1, calls("session.create").size); assertTrue(d.recoveries.isEmpty())
+    }
+
+    @Test fun contradictoryResumeProfileCannotAuthorizeOffscreenSubmit() {
+        connect(); chat.open("aa", "A"); val d = chat.dictationDelivery
+        val id = requireNotNull(d.start()); d.seal(id, true); chat.openNew(); d.finish(id, "A"); looper.idle()
+        reply(calls("session.resume").single(), """{"session_id":"ra","resumed":"aa","running":false,"info":{"profile_name":"other"}}""")
+        assertTrue(finalCalls().isEmpty()); assertEquals("A", d.recoveries.single().result.text)
+    }
+
+    @Test fun mixedStopsComposeAtTheOriginalCaretThenLeaveANewDraftAfterAck() {
+        connect(); chat.openNew(); val d = chat.dictationDelivery
+        chat.draftField = TextFieldValue("pre old!", TextRange(7, 4))
+        fun stop(send: Boolean) = requireNotNull(d.start()).also { assertTrue(d.seal(it, send)) }
+        val first = stop(false); val next = stop(true); val last = stop(false)
+        d.finish(last, "three"); d.finish(next, "two"); d.finish(next, "duplicate"); looper.idle()
+        assertTrue(calls("session.create").isEmpty()); d.finish(first, "one"); looper.idle()
+        assertEquals("pre one!", chat.draft)
+        reply(calls("session.create").single(), """{"session_id":"ra","stored_session_id":"aa"}""")
+        val submit = finalCalls().single(); assertEquals("pre one two!", submit.getValue("params").jsonObject.str("text"))
+        reply(submit, """{"status":"streaming"}""")
+        assertEquals(TextFieldValue("three", TextRange(5)), chat.draftField); assertFalse(d.isPendingHere())
+        assertTrue(d.recoveries.isEmpty()); assertEquals(1, finalCalls().size)
+    }
+
+    @Test fun failedOrBlankHeadRestoresItsPreviewAndReleasesCompletedSuccessors() {
+        connect(); chat.openNew(); chat.draft = "note: "; val d = chat.dictationDelivery
+        val a = requireNotNull(d.start()); d.partial(a, "maybe"); d.seal(a, true)
+        val b = requireNotNull(d.start()); d.seal(b, false)
+        val c = requireNotNull(d.start()); d.seal(c, false)
+        d.finish(c, "correct"); d.fail(b); d.finish(a, " "); d.finish(a, "late"); looper.idle()
+        assertEquals("note: correct", chat.draft); assertEquals("note: maybe", d.recoveries.single().result.text)
+        assertFalse(d.isPendingHere()); assertTrue(calls("session.create").isEmpty()); assertTrue(finalCalls().isEmpty())
+    }
+
+    @Test fun lostAckNeverLetsAFollowerResendTheFirstPayload() {
+        connect(); chat.openNew(); chat.draft = "prefix: "; val d = chat.dictationDelivery
+        val a = requireNotNull(d.start()); d.seal(a, true); d.finish(a, "one"); looper.idle()
+        reply(calls("session.create").single(), """{"session_id":"ra","stored_session_id":"aa"}""")
+        val b = requireNotNull(d.start()); d.seal(b, true); d.finish(b, "two")
+        chat.draft = "edit"; reply(finalCalls().single(), """{"code":503,"message":"lost"}""", "error")
+        connect(2); d.finish(b, "late"); looper.idle()
+        assertEquals("edit", chat.draft); assertEquals(1, finalCalls().size); assertFalse(d.isPendingHere())
+        assertEquals(RecoveryReason.UnknownOutcome, d.recoveries.single { it.jobId == a }.reason)
+        assertEquals("two", d.recoveries.single { it.jobId == b }.result.text)
+    }
+
+    @Test fun contradictorySessionKeyNeverAuthorizesDelivery() {
+        connect(); chat.open("aa", "A"); val d = chat.dictationDelivery
+        val id = requireNotNull(d.start()); d.seal(id, true); chat.openNew(); d.finish(id, "first"); looper.idle()
+        reply(calls("session.resume").single(), """{"session_id":"ra","session_key":"bb","resumed":"aa","running":false}""")
+        assertTrue(finalCalls().isEmpty()); assertEquals("first", d.recoveries.single().result.text)
+    }
+
+    @Test fun unattestedTicketAtCaptureCannotBeUpgradedByLaterCredentials() {
+        connect(); chat.openNew(); val d = chat.dictationDelivery
+        graph.client.javaClass.getDeclaredField("authenticatedOrigin").apply { isAccessible = true }.set(graph.client, null)
+        val id = requireNotNull(d.start()); d.seal(id, true); graph.client.bindFixtureTicket(store)
+        d.finish(id, "local"); looper.idle()
+        assertTrue(calls("session.create").isEmpty()); assertEquals("local", d.recoveries.single().result.text)
+    }
+
+    @Test fun missingBusyStateIsNotIdleAndDoesNotAuthorizeAnOffscreenSend() {
+        connect(); chat.open("aa", "A"); val d = chat.dictationDelivery
+        val id = requireNotNull(d.start()); d.seal(id, true); chat.openNew(); d.finish(id, "local"); looper.idle()
+        reply(calls("session.resume").single(), """{"session_id":"ra","session_key":"aa","resumed":"aa","info":{"profile_name":"default"}}""")
+        assertTrue(finalCalls().isEmpty()); assertEquals("local", d.recoveries.single().result.text)
+    }
+
+    @Test fun offscreenResumeCannotBorrowAnotherPendingRuntime() {
+        connect(); val d = chat.dictationDelivery
+        fun record(id: String): String {
+            chat.open(id, id); looper.idle()
+            reply(calls("session.resume").last(), """{"session_id":"r$id","resumed":"$id","running":false}""")
+            return requireNotNull(d.start()).also { d.seal(it, true) }
+        }
+        val a = record("aa"); val b = record("bb"); chat.openNew(); chat.draft = "C"
+        d.finish(a, "A"); looper.idle()
+        reply(calls("session.resume").last(), """{"session_id":"rbb","resumed":"aa","running":false}""")
+        assertTrue(finalCalls().isEmpty()); assertEquals("A", d.recoveries.single().result.text)
+        d.finish(b, "B"); looper.idle()
+        reply(calls("session.resume").last(), """{"session_id":"rbb","resumed":"bb","running":false}""")
+        val submit = finalCalls().single(); assertEquals("B", submit.getValue("params").jsonObject.str("text"))
+        reply(submit, """{"status":"streaming"}"""); assertEquals("C", chat.draft)
+    }
+
+    @Test fun explicitBusyChangeStillRevokesASealedSend() {
+        connect(); chat.open("aa", "A"); val d = chat.dictationDelivery
+        val id = requireNotNull(d.start()); d.seal(id, true); chat.busyAction = BusyAction.Steer
+        chat.openNew(); d.finish(id, "review"); looper.idle()
+        assertTrue(calls("session.resume").isEmpty()); assertEquals("review", d.recoveries.single().result.text)
+    }
+
+    private fun canonical() {
+        connect(); graph.client.javaClass.getDeclaredField("sessionAuthority").apply { isAccessible = true }.setBoolean(graph.client, true)
+    }
+    private fun snapshot(id: String, busy: Boolean, generation: Int = 7) =
+        """{"session_id":"$id","stored_session_id":"$id","running":$busy,"execution_generation":$generation,"authority_epoch":4,"revision":1,"info":{"profile_name":"default","profile_id":"/fixture","desktop_protocol":"hermes-gateway-v1"}}"""
+
+    @Test fun canonicalReceiptsMatchRuntimeAndSubmissionWithoutConsumingNewEdits() {
+        canonical(); chat.openNew(); val d = chat.dictationDelivery; val submissions = mutableSetOf<String>()
+        for ((i, status) in listOf("started", "terminal", "queued", "queued", "queued", "queued").withIndex()) {
+            chat.draft = "$i: "
+            val id = requireNotNull(d.start()); d.seal(id, true); d.finish(id, "words"); looper.idle()
+            reply(calls(if (i == 0) "session.create" else "session.resume").last(), snapshot("aa", i > 1))
+            val send = finalCalls().last(); val params = send.getValue("params").jsonObject
+            assertEquals(id, params.str("submission_id")); assertTrue(submissions.add(id))
+            if (i == 1) chat.draft = "new draft"
+            val sid = if (i == 2) "bb" else "aa"; val submission = if (i == 3) "other" else id
+            val profile = if (i == 4) "/other" else "/fixture"
+            reply(send, """{"admission_id":"turn$i","submission_id":"$submission","ref":{"profile_id":"$profile","session_id":"$sid"},"status":"$status","outcome":"completed"}""")
+            d.finish(id, "duplicate"); looper.idle()
+            val rejected = i in 2..4
+            assertEquals(when { rejected -> "$i: "; i == 1 -> "new draft"; else -> "" }, chat.draft)
+            assertEquals(rejected, d.recoveries.any { it.jobId == id && it.reason == RecoveryReason.UnknownOutcome })
+            assertEquals(i + 1, finalCalls().size)
+        }
+    }
+
+    @Test fun canonicalBusyControlsRequireTheSameGenerationAndMatchingAck() {
+        canonical(); val d = chat.dictationDelivery
+        val actions = listOf(BusyAction.Steer, BusyAction.Interrupt, BusyAction.Steer, BusyAction.Interrupt, BusyAction.Steer)
+        for ((i, action) in actions.withIndex()) {
+            val sid = "chat$i"; chat.open(sid, sid); looper.idle(); reply(calls("session.resume").last(), snapshot(sid, true))
+            chat.busyAction = action; chat.draft = "x"; val id = requireNotNull(d.start()); d.seal(id, true)
+            chat.openNew(); chat.draft = "other"; d.finish(id, "y"); looper.idle()
+            // Both a replaced generation and an ended turn must fail without a fallback submit.
+            reply(calls("session.resume").last(), snapshot(sid, i != 4, if (i == 3) 8 else 7))
+            if (i < 3) {
+                val control = finalCalls().last(); val steer = action == BusyAction.Steer
+                assertEquals(if (steer) "session.steer" else "session.redirect", control.str("method"))
+                val p = control.getValue("params").jsonObject
+                assertEquals(sid, p.str("session_id")); assertEquals(7, p.getValue("execution_generation").jsonPrimitive.int)
+                val status = if (steer) "queued" else "redirected"
+                reply(control, """{"status":"$status","text":"xy","execution_generation":${if (i == 2) 8 else 7},"authority_epoch":4}""")
+            }
+            assertEquals(i >= 2, d.recoveries.any { it.jobId == id }); assertEquals("other", chat.draft)
+        }
+        assertEquals(3, finalCalls().size); assertTrue(calls("prompt.submit").isEmpty())
+    }
+
+    @Test fun oneShotCouncilIsNotReusedByAnyWaitingDictation() {
+        connect(); chat.openNew(); chat.council = true; val d = chat.dictationDelivery
+        val ids = List(3) { requireNotNull(d.start()).also { d.seal(it, true) } }
+        for (i in ids.indices.reversed()) d.finish(ids[i], "words$i")
+        looper.idle()
+        reply(calls("session.create").single(), """{"session_id":"ra","stored_session_id":"aa"}""")
+        for (i in ids.indices) {
+            if (i != 0) reply(calls("session.resume")[i - 1], """{"session_id":"ra","resumed":"aa","running":true}""")
+            val submit = finalCalls()[i]; val text = submit.getValue("params").jsonObject.str("text")!!
+            assertEquals(i == 0, text.contains("[Helper council")); assertEquals("words$i", ChatState.userWords(text))
+            reply(submit, """{"status":"queued"}""")
+        }
+        assertTrue(d.recoveries.isEmpty()); assertFalse(chat.council)
+    }
+
     @After fun close() { graph.client.stop(); graph.scope.cancel() }
 
     @Test fun explicitNewChatDoesNotReuseAnotherUnsentComposer() {

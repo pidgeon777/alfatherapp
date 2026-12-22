@@ -21,7 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal class HermesCapture(private val graph: AppGraph, private val context: Context,
-    private val events: CaptureEvents, private val target: HermesAudioUpload = HermesAudioUpload(graph),
+    private val events: CaptureEvents, private val target: HermesAudioUpload = HermesAudioUpload(graph, liveCapture = true),
     private val jobId: String = "legacy",
     private val chatOrigin: String? = null,
     private val openSpool: (File) -> CaptureSpool = { CaptureSpool(it) }) : Capture {

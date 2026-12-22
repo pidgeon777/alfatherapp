@@ -326,7 +326,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     val attachments = mutableStateListOf<Attachment>()
     var pendingSend by mutableStateOf<String?>(null)
         private set
-    var busyAction by mutableStateOf(BusyAction.Queue)
+    private var busyMode by mutableStateOf(BusyAction.Queue)
+    var busyAction: BusyAction
+        get() = busyMode
+        set(value) {
+            // An explicit choice can revoke a pending gesture. A late config read cannot.
+            composerAddress()?.let { dictationDelivery.busyChanged(it, value) }
+            busyMode = value
+        }
     val slashCommands = mutableStateListOf<SlashCommand>()
     var takeoverOffered by mutableStateOf(false)
         private set
@@ -381,9 +388,15 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     }
     internal fun sameDictationAccount(origin: DictationOrigin) = origin.address.owner.dashboard == graph.activeDashboard &&
         graph.activeDashboard == graph.store.activeId && dictationAccount() == origin.account
+    private fun hasDictationTicket() = client.authenticatedOrigin?.let {
+        it.device == graph.activeDashboard && client.matchesOrigin(it)
+    } == true
+    internal val dictationGeneration get() = attachedPickTarget?.takeIf {
+        running && it.canonical && it.runtime == runtimeId && it.stored == storedId && it.epoch == graph.connectedEpoch
+    }?.fence?.generation
     internal fun validDictationRun(origin: DictationOrigin) = origin.account != null && sameDictationAccount(origin) &&
         origin.account.identified && graph.store.hasCredentials && origin.epoch != null && origin.epoch == graph.connectedEpoch &&
-        client.connected.value && client.connectedDashboard.value == origin.address.owner.dashboard
+        client.connected.value && client.connectedDashboard.value == origin.address.owner.dashboard && hasDictationTicket()
 
     internal fun captureDictation(): DictationOrigin? {
         val owner = threadOwner ?: return null
@@ -395,7 +408,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             memory.save(owner, slot, snapshot()); memory.save(owner, ComposerSlot.Local, LocalComposer())
             memory.selectLocal(owner, slot); composerSlot = slot
         }
-        val epoch = graph.connectedEpoch.takeIf { it > 0 && client.connected.value && client.connectedDashboard.value == owner.dashboard }
+        val epoch = graph.connectedEpoch.takeIf {
+            it > 0 && client.connected.value && client.connectedDashboard.value == owner.dashboard && hasDictationTicket()
+        }
         return DictationOrigin(DictationAddress(owner, slot), snapshot(), title, dictationAccount(), epoch, council, busyAction,
             app.hermesandroid.control.PhoneAgent.available, workerChat)
     }
@@ -410,7 +425,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         return true
     }
     internal fun optionsMatch(o: DictationOrigin, a: DictationAddress) = !app.hermesandroid.control.PhoneAgent.available &&
-        (!showing(a) || (!workerChat && council == o.council && busyAction == o.busy))
+        (!showing(a) || (!workerChat && council == o.council))
     internal fun promoteDictation(from: DictationAddress, to: DictationAddress, runtime: String): Boolean {
         if (showing(to) || memory.load(to.owner, to.slot) != null) return false
         val current = currentDictation(from)
@@ -712,7 +727,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         fast = false
         yolo = false
         showModelPicker = false
-        busyAction = BusyAction.Queue
+        busyMode = BusyAction.Queue
         controlSteps = 0
         asked = false
         chatProfile = null
@@ -1364,7 +1379,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private suspend fun loadBusyMode() {
         runCatching {
             val v = rpc("config.get", buildJsonObject { put("key", "busy"); put("session_id",liveId()) }).obj()?.str("value")?.lowercase()
-            busyAction = when (v) { "steer" -> BusyAction.Steer; "interrupt" -> BusyAction.Interrupt; else -> BusyAction.Queue }
+            busyMode = when (v) { "steer" -> BusyAction.Steer; "interrupt" -> BusyAction.Interrupt; else -> BusyAction.Queue }
         }
     }
 

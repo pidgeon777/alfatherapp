@@ -15,7 +15,8 @@ internal data class ComposerVoiceBinding(
     val stopDraft: (String) -> Unit,
     val stopSend: (String) -> Unit,
     val returnToRecording: () -> Unit,
-    val canStart: Boolean = true,
+    // Only the mic owner can attest release while a transcript is pending.
+    val canStart: Boolean = !isTranscribingHere,
 ) {
     val isRecordingHere get() = recordingId != null
 }

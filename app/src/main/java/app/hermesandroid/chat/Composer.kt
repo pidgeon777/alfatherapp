@@ -246,14 +246,15 @@ private fun DictateButton(s: ChatState, voice: ComposerVoiceBinding, gate: Voice
             }.clip(CircleShape).background(c.accent.copy(alpha = 0.18f)))
         }
         ToolCircle(if (id != null) AF.Stop else if (elsewhere) AF.ArrowBack else AF.Mic, label,
-            enabled = (id != null || elsewhere || voice.canStart && !processing) && pending == null,
+            enabled = (id != null || elsewhere || voice.canStart) && pending == null,
+            clickLabel = if (processing && voice.canStart && !elsewhere) stringResource(R.string.composer_dictate) else label,
             status = if (elsewhere && processing) stringResource(R.string.dictation_processing) else null,
             tint = if (id != null || processing) c.accent else c.text) {
             if (!gate.current() || pending != null) return@ToolCircle
             when {
                 id != null -> gate.once { voice.stopDraft(id) }
                 elsewhere -> voice.returnToRecording()
-                processing -> Unit
+                !voice.canStart -> Unit
                 androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED -> voice.start()
                 else -> { pending = voice.start; permission.launch(android.Manifest.permission.RECORD_AUDIO) }
             }
@@ -372,12 +373,12 @@ private fun FullEditor(s: ChatState, profile: String, canSend: Boolean, onClose:
 @Composable
 internal fun ToolCircle(
     icon: ImageVector, label: String, main: Boolean = false, enabled: Boolean = true, tint: Color? = null,
-    status: String? = null, onLongClick: (() -> Unit)? = null, onClick: () -> Unit,
+    status: String? = null, onLongClick: (() -> Unit)? = null, clickLabel: String = label, onClick: () -> Unit,
 ) {
     val c = C.colors
     Box(
         Modifier.size(BarItem).clip(CircleShape).background(if (main) c.accent.copy(alpha = if (enabled) 1f else 0.3f) else c.raised)
-            .pressable(enabled = enabled, label = label, haptic = Haptic.Light, onLongClick = onLongClick, onClick = onClick)
+            .pressable(enabled = enabled, label = clickLabel, haptic = Haptic.Light, onLongClick = onLongClick, onClick = onClick)
             .semantics { if (status != null) stateDescription = status },
         contentAlignment = Alignment.Center,
     ) { Icon(icon, label, tint = tint ?: if (main) c.onAccent else c.text, modifier = Modifier.size(17.dp)) }
