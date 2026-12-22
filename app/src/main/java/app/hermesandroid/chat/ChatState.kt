@@ -321,8 +321,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     var draft: String
         get() = draftField.text
         set(value) { draftField = androidx.compose.ui.text.input.TextFieldValue(value, androidx.compose.ui.text.TextRange(value.length)) }
+    // Each explicit selection has its own identity, even if a previous send is awaiting its ACK.
+    internal class CouncilChoice
+    internal var councilChoice by mutableStateOf<CouncilChoice?>(null)
+        private set
     /** The next message goes with [COUNCIL_RULES]: the agent asks its helper bots before answering (that one message). */
-    var council by mutableStateOf(false)
+    var council: Boolean
+        get() = councilChoice != null
+        set(value) { councilChoice = if (value) CouncilChoice() else null }
     val attachments = mutableStateListOf<Attachment>()
     var pendingSend by mutableStateOf<String?>(null)
         private set
@@ -439,10 +445,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     internal fun attachDictationRuntime(a: DictationAddress, runtime: String) {
         if (showing(a)) { check(runtimeId == null || runtimeId == runtime); runtimeId = runtime; attachedEpoch = graph.connectedEpoch }
     }
-    internal fun acceptedDictation(a: DictationAddress, runtime: String, text: String, usedCouncil: Boolean, steer: Boolean) {
+    internal fun acceptedDictation(
+        a: DictationAddress, runtime: String, text: String, usedCouncil: CouncilChoice?, steer: Boolean, queuedRedirect: Boolean,
+    ) {
         if (!showing(a) || runtimeId != runtime) return
-        if (usedCouncil) council = false
-        current = -1
+        if (usedCouncil != null && usedCouncil === councilChoice) council = false
+        if (!queuedRedirect) current = -1
         asked = true
         messages += msg(Role.User, text).copy(time = System.currentTimeMillis(), toolName = if (steer) STEER_MARK else "")
     }

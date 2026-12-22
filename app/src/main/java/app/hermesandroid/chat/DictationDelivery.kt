@@ -46,6 +46,7 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         val address get() = lane.address
         val activeProfile = chat.graph.profile
         val canonical = chat.graph.client.sessionAuthority
+        val councilChoice = chat.councilChoice
         val targetsTurn = chat.running && origin.busy != BusyAction.Queue
         val generation = chat.dictationGeneration
         var send: Boolean? = null
@@ -173,8 +174,10 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         if (next == null) lanes.remove(lane.address)
         else if (committed == null) next.conflicted = true
         else {
-            // All captures already waiting saw the same one-shot choice before its ACK.
-            if (job.issued && job.origin.council) lane.queue.forEach { it.origin = it.origin.copy(council = false) }
+            // Only followers that captured the consumed selection lose their one-shot option.
+            if (job.issued && job.origin.council) lane.queue.forEach {
+                if (it.councilChoice === job.councilChoice) it.origin = it.origin.copy(council = false)
+            }
             next.origin = next.origin.copy(draft = committed)
             next.expected = committed
             next.continuesDraft = continuation
@@ -340,6 +343,8 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         if (job.canonical && "authority_epoch" in result) {
             check("authority_epoch" !in ack || ack["authority_epoch"] == result["authority_epoch"])
         }
+        // Dashboard queues redirects during setup or compression without interrupting the live turn.
+        val queuedRedirect = !job.canonical && redirect && ack.str("status") == "queued"
         when {
             !control -> check(acceptedFirstPrompt(ack, sid, job.canonical))
             job.canonical -> {
@@ -347,12 +352,13 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
                 check(ack.str("status") == if (steer) "queued" else "redirected")
             }
             steer -> check(ack.str("status") in setOf("queued", "steered", "ok", "accepted"))
+            queuedRedirect -> check("text" !in ack || ack["text"] == JsonPrimitive(wire.trim()))
             else -> check(ack.str("status") in setOf("redirected", "ok", "accepted"))
         }
         // Someone may already be typing their next message. Never clear it on receipt.
         val empty = LocalComposer(cwd = job.expected.cwd)
         val cleared = chat.replaceDictation(job.address, job.expected, empty)
-        chat.acceptedDictation(job.address, sid, text, cleared && origin.council, steer)
+        chat.acceptedDictation(job.address, sid, text, job.councilChoice.takeIf { origin.council }, steer, queuedRedirect)
         return empty.takeIf { cleared }
     }
 }

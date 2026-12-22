@@ -518,6 +518,146 @@ class DictationDeliveryTest {
         assertEquals(3, finalCalls().size); assertTrue(calls("prompt.submit").isEmpty())
     }
 
+    private fun sendDictation(words: String): String {
+        val d = chat.dictationDelivery
+        val id = requireNotNull(d.start())
+        assertTrue(d.seal(id, true)); d.finish(id, words); looper.idle()
+        return id
+    }
+
+    private val busyDashboard = """{"session_id":"ra","resumed":"aa","running":true}"""
+
+    @Test fun dashboardQueuedRedirectKeepsTheTurnAndReleasesTheFollowerOnce() {
+        connect(); chat.open("aa", "A"); looper.idle()
+        reply(calls("session.resume").single(), busyDashboard)
+        chat.busyAction = BusyAction.Interrupt; chat.draft = "first: "
+        val first = sendDictation("one")
+        reply(calls("session.resume")[1], busyDashboard)
+        val redirect = calls("session.redirect").single()
+        val params = redirect.getValue("params").jsonObject
+        assertEquals("ra", params.str("session_id")); assertEquals("first: one", params.str("text"))
+        sendDictation("two")
+        assertEquals(listOf(redirect), finalCalls()); assertEquals(2, calls("session.resume").size)
+        fun delta(text: String) {
+            graph.client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
+                .invoke(graph.client, """{"method":"event","params":{"type":"message.delta","session_id":"ra","payload":{"text":"$text"}}}""")
+            looper.idle()
+        }
+        delta("still ")
+        reply(redirect, """{"status":"queued","text":"first: one"}""")
+        val d = chat.dictationDelivery
+        assertTrue("Queue admission is not an uncertain delivery", d.recoveries.isEmpty())
+        delta("running")
+        assertTrue(chat.running)
+        assertEquals(listOf("still running"), chat.messages.filter { it.role == Role.Assistant }.map { it.text })
+        assertEquals("", chat.draft); assertEquals(3, calls("session.resume").size)
+        reply(calls("session.resume")[2], """{"session_id":"ra","resumed":"aa","running":false}""")
+        val submit = calls("prompt.submit").single()
+        assertEquals("ra", submit.getValue("params").jsonObject.str("session_id"))
+        assertEquals("two", submit.getValue("params").jsonObject.str("text"))
+        reply(submit, """{"status":"streaming"}""")
+        d.finish(first, "late"); looper.idle()
+        assertEquals(listOf(redirect, submit), finalCalls())
+        assertEquals(listOf("first: one", "two"), chat.messages.filter { it.role == Role.User }.map { it.text })
+        assertTrue(d.recoveries.isEmpty()); assertFalse(d.isPendingHere())
+    }
+
+    @Test fun dashboardRejectedOrMisdirectedRedirectNeverReplays() {
+        connect(); chat.open("aa", "A"); looper.idle()
+        reply(calls("session.resume").single(), busyDashboard)
+        chat.busyAction = BusyAction.Interrupt; chat.draft = "keep: "
+        val replies = listOf("""{"status":"rejected"}""", """{"status":"queued","session_id":"rb","text":"keep: one"}""")
+        for ((i, ack) in replies.withIndex()) {
+            val id = sendDictation("one")
+            reply(calls("session.resume")[i + 1], busyDashboard)
+            reply(calls("session.redirect")[i], ack)
+            assertEquals(RecoveryReason.UnknownOutcome, chat.dictationDelivery.recoveries.single { it.jobId == id }.reason)
+            assertEquals("keep: ", chat.draft); assertEquals(i + 1, finalCalls().size)
+        }
+        assertTrue(chat.messages.none { it.role == Role.User })
+    }
+
+    @Test fun canonicalQueuedIsNotARedirectReceiptEvenWithMatchingGeneration() {
+        canonical(); chat.open("aa", "A"); looper.idle()
+        reply(calls("session.resume").single(), snapshot("aa", true))
+        chat.busyAction = BusyAction.Interrupt; chat.draft = "keep: "
+        val id = sendDictation("one")
+        reply(calls("session.resume")[1], snapshot("aa", true))
+        val redirect = calls("session.redirect").single()
+        assertEquals(7, redirect.getValue("params").jsonObject.getValue("execution_generation").jsonPrimitive.int)
+        reply(redirect, """{"status":"queued","text":"keep: one","execution_generation":7,"authority_epoch":4}""")
+        val recovery = chat.dictationDelivery.recoveries.single()
+        assertEquals(id, recovery.jobId); assertEquals(RecoveryReason.UnknownOutcome, recovery.reason)
+        assertEquals("keep: ", chat.draft); assertEquals(listOf(redirect), finalCalls())
+        assertTrue(chat.messages.none { it.role == Role.User })
+    }
+
+    private fun pendingCouncilSubmit(): JsonObject {
+        connect(); chat.openNew(); chat.council = true; chat.draft = "first: "
+        sendDictation("one")
+        reply(calls("session.create").single(), """{"session_id":"ra","stored_session_id":"aa"}""")
+        val submit = calls("prompt.submit").single()
+        val wire = submit.getValue("params").jsonObject.str("text")!!
+        assertTrue(wire.contains(ChatState.COUNCIL_RULES)); assertEquals("first: one", ChatState.userWords(wire))
+        assertTrue(chat.council)
+        return submit
+    }
+
+    @Test fun councilAckConsumesOnlyTheUsedChoiceDespiteAnEditedDraft() {
+        val submit = pendingCouncilSubmit()
+        val edited = TextFieldValue("next old!", TextRange(8, 5)); chat.draftField = edited
+        reply(submit, """{"status":"streaming"}""")
+        assertEquals(edited, chat.draftField); assertFalse("Council was already used", chat.council)
+        sendDictation("two")
+        reply(calls("session.resume").single(), busyDashboard)
+        val next = calls("prompt.submit")[1]
+        assertEquals("next two!", next.getValue("params").jsonObject.str("text"))
+        reply(next, """{"status":"queued"}""")
+        assertEquals(listOf(submit, next), finalCalls()); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
+    }
+
+    @Test fun councilAckPreservesAReselectedChoiceForExactlyOneWaitingFollower() {
+        val submit = pendingCouncilSubmit()
+        chat.council = false; chat.council = true
+        sendDictation("two"); sendDictation("three")
+        assertEquals(listOf(submit), finalCalls())
+        reply(submit, """{"status":"streaming"}""")
+        assertTrue("The new selection belongs to the follower", chat.council)
+        for ((i, words) in listOf("two", "three").withIndex()) {
+            reply(calls("session.resume")[i], busyDashboard)
+            val next = calls("prompt.submit")[i + 1]
+            val wire = next.getValue("params").jsonObject.str("text")!!
+            assertEquals(i == 0, wire.contains(ChatState.COUNCIL_RULES)); assertEquals(words, ChatState.userWords(wire))
+            reply(next, """{"status":"queued"}""")
+            assertFalse(chat.council)
+        }
+        assertEquals(3, finalCalls().size); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
+    }
+
+    @Test fun councilAckLeavesAnotherChatsSelectionAndDraftAlone() {
+        val submit = pendingCouncilSubmit()
+        chat.open("bb", "B"); looper.idle()
+        reply(calls("session.resume").single(), """{"session_id":"rb","resumed":"bb","running":false}""")
+        chat.council = true; chat.draft = "other"
+        reply(submit, """{"status":"streaming"}""")
+        assertEquals("rb", chat.runtimeId); assertEquals("other", chat.draft); assertTrue(chat.council)
+        assertTrue(chat.messages.none { it.role == Role.User }); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
+    }
+
+    @Test fun councilRejectedOrLostAckDoesNotConsumeOrReplay() {
+        val first = pendingCouncilSubmit()
+        reply(first, """{"status":"rejected"}""")
+        assertTrue(chat.council); assertEquals("first: ", chat.draft); assertEquals(listOf(first), finalCalls())
+        val id = sendDictation("two")
+        reply(calls("session.resume").single(), busyDashboard)
+        val second = calls("prompt.submit")[1]
+        assertTrue(second.getValue("params").jsonObject.str("text")!!.contains(ChatState.COUNCIL_RULES))
+        reply(second, """{"code":503,"message":"lost"}""", "error")
+        chat.dictationDelivery.finish(id, "late"); looper.idle()
+        assertTrue(chat.council); assertEquals("first: ", chat.draft); assertEquals(listOf(first, second), finalCalls())
+        assertEquals(List(2) { RecoveryReason.UnknownOutcome }, chat.dictationDelivery.recoveries.map { it.reason })
+    }
+
     @Test fun oneShotCouncilIsNotReusedByAnyWaitingDictation() {
         connect(); chat.openNew(); chat.council = true; val d = chat.dictationDelivery
         val ids = List(3) { requireNotNull(d.start()).also { d.seal(it, true) } }
