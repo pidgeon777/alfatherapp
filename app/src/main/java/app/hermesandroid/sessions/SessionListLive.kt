@@ -78,12 +78,13 @@ internal class SessionListLive(
         }
         mapped.forEach { (runtime, id) -> runtimes[runtime]?.let { rebind(runtime, it, id) } }
         for ((id, turn) in turns.toMap()) {
-            if (mapped[turn.runtime] != id || !next[id].isWorking()) {
+            // Idle stops the animation, but a terminal may still be in the socket queue.
+            if (mapped[turn.runtime] != id || (!next[id].isWorking() && next[id] != "idle")) {
                 turns.remove(id); streaming.remove(id)
             }
         }
         // Missing from a successful complete snapshot after known work is evidence; malformed/failed is not.
-        for ((id, was) in phases.toMap()) if (was.isWorking() && (id !in next || next[id] == "idle")) {
+        for ((id, was) in phases.toMap()) if (was.isWorking() && id !in turns && (id !in next || next[id] == "idle")) {
             finished(id, "finished", null)
         }
         next.filterValues { it.isWorking() }.forEach { (id, _) -> if (!phases[id].isWorking()) started(id) }
@@ -126,8 +127,7 @@ internal class SessionListLive(
         if (p.wireText("stored_session_id")?.let { it != id } == true) return
         fun phase(value: String) {
             if (phases[id] != value) { version++; phases[id] = value }
-            if (value.isWorking()) started(id) else turns.remove(id)
-            if (!value.isWorking()) streaming.remove(id)
+            if (value.isWorking()) started(id) else streaming.remove(id)
         }
         when (e.type) {
             "session.info" -> {
@@ -135,7 +135,7 @@ internal class SessionListLive(
                 p.wireText("model")?.let { models[id] = it }
                 when (p.bool("running")) {
                     true -> phase("working")
-                    false -> { if (phases[id].isWorking()) finished(id, "finished", null); phase("idle") }
+                    false -> { if (phases[id].isWorking() && id !in turns) finished(id, "finished", null); phase("idle") }
                     null -> Unit
                 }
             }
@@ -161,11 +161,13 @@ internal class SessionListLive(
                         (submission != null && "s:$submission" in history) ||
                         (completion != null && "c:$completion" in history))) return
                 val previous = turns[id]
-                if (terminal && previous?.id != null && turnId == null && submission == null && completion == null) return
+                // Legacy message.complete may omit every ID even after a stamped start.
+                // A bare message.done is also sent as an uncorrelated trailing marker.
+                if (e.type == "message.done" && previous?.id != null && turnId == null && submission == null && completion == null) return
                 val outcome = if (!terminal) null else when (p.wireText("status")) {
                     "error", "failed" -> "failed"
                     "interrupted", "cancelled", "canceled", "stopped" -> "stopped"
-                    null, "ok", "success", "completed", "finished", "done" -> "finished"
+                    null, "ok", "success", "complete", "completed", "finished", "done" -> "finished"
                     else -> return
                 }
                 if (previous != null) {
@@ -179,7 +181,7 @@ internal class SessionListLive(
                         turns.remove(id)
                     }
                 }
-                if (terminal && !phases[id].isWorking() && (completion == null || e.type == "message.done")) return
+                if (terminal && previous == null && !phases[id].isWorking() && (completion == null || e.type == "message.done")) return
                 if (output && !phases[id].isWorking() && turnId == null && submission == null) return
                 val turn = turns[id] ?: Turn(runtime, turnId, submission).also {
                     turns[id] = it; version++

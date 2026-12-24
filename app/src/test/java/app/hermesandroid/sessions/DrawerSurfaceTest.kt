@@ -494,6 +494,62 @@ class DrawerSurfaceTest {
         push("session.info", """{"stored_session_id":"S"}""")
     }
 
+    @Test fun v3TerminalLegacyAfterInfoIdleResolvesLost() = idleBeforeCompletion(false, Stage.Lost)
+    @Test fun v3TerminalLegacyAfterSnapshotIdleResolvesAck() = idleBeforeCompletion(true, Stage.Ack)
+
+    private fun idleBeforeCompletion(snapshot: Boolean, send: Stage) {
+        bind()
+        val chats = graph.chats
+        val answer = chats.indicators.pending(destination(), "R")
+        startTurn("A"); delta("A"); answer(send)
+        if (snapshot) {
+            val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+            live.active(kotlinx.serialization.json.Json.parseToJsonElement(
+                """{"sessions":[{"id":"R","session_key":"S","status":"idle"}]}"""), live.version)
+        } else push("session.info", """{"running":false}""")
+        assertFalse(chats.isStreaming(stored)); assertNull(chats.reception(stored))
+        assertEquals(send, phase())
+        push("message.complete", """{"text":"actual reply"}""")
+        assertEquals(Stage.Done, phase()); assertNull(chats.indicators.get(graph.profile, "S").send)
+        val receipt = chats.reception(stored); assertNotNull(receipt)
+        chats.markSeen(stored.id)
+        push("message.complete", """{"text":"actual reply"}""")
+        assertEquals(receipt, chats.reception(stored)); assertFalse(chats.isUnread(stored))
+    }
+
+    @Test fun v3TerminalCompleteAndLegacyFailureBeforeLateAck() {
+        bind()
+        val chats = graph.chats
+        val ack = chats.indicators.pending(destination(), "R", "send-A")
+        push("message.start", """{"turn_id":"A","submission_id":"send-A"}""")
+        delta("A")
+        push("message.complete", """{"turn_id":"A","status":"complete"}""")
+        ack(Stage.Ack)
+        assertEquals(Stage.Done, phase())
+        val received = chats.reception(stored); assertNotNull(received)
+        for ((status, expected) in listOf("error" to Stage.Failed, "interrupted" to Stage.Stopped)) {
+            val late = chats.indicators.pending(destination(), "R")
+            startTurn(status); delta(status)
+            push("session.info", """{"running":false}""")
+            push("message.complete", """{"status":"$status"}""")
+            late(Stage.Ack)
+            assertEquals(expected, phase()); assertEquals(received, chats.reception(stored))
+        }
+    }
+
+    @Test fun v3TerminalOldAfterIdleCannotClearNewSend() {
+        bind()
+        val index = graph.chats.indicators
+        index.pending(destination(), "R")(Stage.Ack)
+        startTurn("A"); push("session.info", """{"running":false}""")
+        index.pending(destination(), "R")(Stage.Lost)
+        push("message.complete", """{"status":"complete"}""")
+        assertEquals(Stage.Lost, phase())
+        startTurn("B"); delta("B"); finish("A")
+        assertEquals(Stage.Stream, phase())
+        finish("B"); assertEquals(Stage.Done, phase())
+    }
+
     @Test fun v3ReplayMustNotFinishNewTurnOrConsumeItsReceipt() {
         bind()
         val chats = graph.chats
