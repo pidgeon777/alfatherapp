@@ -528,14 +528,34 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
 
     private fun onEvent(e: HermesEvent) {
         when (e.type) {
-            "request.cancel", "approval.cancelled" -> requests.removeAll { r ->
+            "request.cancel" -> requests.removeAll { r ->
                 val b = r.binding ?: return@removeAll false
                 if (!matchesRequest(e.payload, b) || e.sessionId.isNotBlank() && e.sessionId != b.runtime) return@removeAll false
-                if (e.type == "request.cancel") r.id == e.payload.wireText("id")
-                else r.method == "approval" && b.runtime == e.sessionId
+                r.id == e.payload.wireText("id") && ("method" !in e.payload || e.payload.wireText("method") == r.method)
             }
+            "approval.cancelled" -> cancelApprovals(e)
         }
         listeners.forEach { it(e) }
+    }
+
+    private fun cancelApprovals(e: HermesEvent) {
+        if (e.sessionId.isBlank()) return
+        val candidates = requests.filter { r ->
+            val b = r.binding ?: return@filter false
+            r.method == "approval" && b.epoch == connectedEpoch && b.runtime == e.sessionId && matchesRequest(e.payload, b)
+        }
+        // Legacy notifications have no queue IDs. Never guess between pending cards.
+        if ("request_ids" !in e.payload) {
+            candidates.singleOrNull()?.let { requests.remove(it) }
+            return
+        }
+        val ids = e.payload["request_ids"] as? JsonArray ?: return
+        val queues = ids.map { id ->
+            (id as? JsonPrimitive)?.takeIf { it.isString && it.content.isNotBlank() }?.content ?: return
+        }.toSet()
+        // request_id is not the JSON-RPC frame id, even if the two namespaces overlap.
+        val byQueue = candidates.groupBy { it.params.wireText("request_id") }
+        queues.forEach { id -> byQueue[id]?.singleOrNull()?.let { requests.remove(it) } }
     }
 
     private var requestOwner: DrawerOwner? = null

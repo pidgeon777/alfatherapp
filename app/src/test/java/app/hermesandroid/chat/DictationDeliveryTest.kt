@@ -81,6 +81,45 @@ class DictationDeliveryTest {
         assertEquals(profile, chat.pickerProfile)
     }
 
+    private fun approval(frame: String, queue: String, extra: String = "") =
+        """[{"id":"$frame","method":"approval","params":{"session_id":"R","request_id":"$queue"$extra}}]"""
+
+    @Test fun cancelQueueIdOnlyWithdrawsItsOwnResumedApproval() {
+        connect()
+        attachShared("helper", approval("Y", "X"))
+        val foreign = chat.requests.single()
+        attachShared("default", approval("srq-local", "Y"))
+        val local = chat.requests.single()
+        assertEquals(listOf(foreign, local), graph.requests.toList())
+        emit("approval.cancelled", """{"request_ids":["Y"]}""")
+        assertEquals(listOf(foreign), graph.requests.toList())
+        chat.answerApproval(local, "once")
+        assertFalse(frames.any { it.str("id") == local.id })
+        emit("request.cancel", """{"id":"X"}""")
+        assertSame(foreign, graph.requests.single())
+        emit("request.cancel", """{"id":"Y"}""")
+        assertTrue(graph.requests.isEmpty())
+    }
+
+    @Test fun cancellationRequiresAnUnambiguousScopeAndWellFormedIds() {
+        connect()
+        attachShared("helper", approval("f", "shared"))
+        attachShared("default", approval("g", "shared"))
+        val both = graph.requests.toList()
+        assertEquals(2, both.size)
+        for (payload in listOf("{}", """{"request_ids":["shared"]}""",
+            """{"profile":"default","profile_name":"helper","request_ids":["shared"]}""",
+            """{"profile":"default","request_ids":["shared",false]}""",
+            """{"request_ids":[]}""", """{"request_ids":"shared"}""", """{"request_ids":["g"]}""")) {
+            emit("approval.cancelled", payload)
+            assertEquals(payload, both, graph.requests.toList())
+        }
+        emit("approval.cancelled", """{"profile_name":"default","request_ids":["shared"]}""")
+        assertSame(both.first(), graph.requests.single())
+        emit("approval.cancelled", "{}")
+        assertTrue(graph.requests.isEmpty())
+    }
+
     @Test fun mergedRequestsFollowAttestedProfileThroughAnswerAndCancellation() {
         connect()
         val chats = graph.chats
