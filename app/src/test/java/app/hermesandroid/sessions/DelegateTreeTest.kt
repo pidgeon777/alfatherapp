@@ -26,6 +26,27 @@ class DelegateTreeTest {
         assertTrue(snap.unplaced.isNotEmpty())
     }
 
+    @Test fun storedLiveChildSurvivesProjectionBeforeItsPageArrives() {
+        val root = DelegateKey.stored(host, "worker", "root")
+        val child = root.copy(id = "live")
+        val event = delegateRecord(obj("""{"subagent_id":"sa","depth":0,"goal":"review","child_session_id":"live"}"""))!!
+        val rows = listOf(row("root"), row("sibling", "root"))
+        fun drawer(catalog: List<SessionRow>): DelegateDrawer {
+            val tree = buildDelegateTree(host, catalog, root, listOf(event, event))
+            return DelegateDrawer(tree, catalog, host, setOf(root), {}, { _, _ -> }, DelegateBinding(root,"R",1,1),
+                true, false, false, false, false, false, {})
+        }
+        val early = drawer(rows).project(rows)
+        assertEquals(listOf(rows.first()), early.roots)
+        assertEquals(listOf("root", "sibling", "live"), early.tree!!.flatten(root, early.expanded).map { it.first.id })
+        assertEquals(root, early.tree!!.snapshotParent(child))
+        assertTrue(drawer(rows).project(rows.take(1), includeLive = false).tree!!.children.isEmpty())
+        val page = rows + row("live", "root")
+        val later = drawer(page).project(page)
+        assertEquals(1, later.tree!!.children.getValue(root).count { it == child })
+        assertEquals(listOf(child), drawer(page).project(listOf(page.first(), page.last())).tree!!.children[root])
+    }
+
     @Test fun cyclesAndDisputedParentsNeverHideTheCatalogRows() {
         val t = buildDelegateTree(host,listOf(row("a","b"),row("b","a"), row("c","a"),row("c","b")))
         assertEquals(setOf("a","b","c"),t.roots.map { it.sid }.toSet())

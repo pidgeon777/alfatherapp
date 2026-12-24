@@ -93,12 +93,13 @@ internal fun DelegateDrawer.key(row: SessionRow) = host?.let { h -> row.profile?
 /** Filter display edges only. Keep the original parent proof and quarantine for history.
  * Promote a matching child whose immediate parent is hidden; never resurrect a filtered
  * sibling on expansion or manufacture a composer for a read-only result. */
-internal fun DelegateDrawer.project(rows: List<SessionRow>): DelegateDrawer {
+internal fun DelegateDrawer.project(rows: List<SessionRow>, includeLive: Boolean = true): DelegateDrawer {
     val source = tree ?: return copy(roots = rows)
     val keys = rows.mapNotNullTo(hashSetOf()) { key(it) }
     val displayed = rows.filter { row -> source.parent[key(row)] !in keys }
     val children = source.children.mapValues { (_, children) ->
-        children.filter { it.runtimeOwner != null || it in keys }
+        // An admitted live delegate may already have a durable SID but no page yet.
+        children.filter { it in keys || (includeLive && it !in source.catalog) }
     }.filterValues { it.isNotEmpty() }
     return copy(roots = displayed, tree = source.copy(children = children))
 }

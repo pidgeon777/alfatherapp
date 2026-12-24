@@ -156,7 +156,9 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
                 val q = s.query.trim()
                 eligible.filter { pins.admits(it) && s.matchesLocal(it, profile, q) }
             } }
-            remember(hierarchy, filtered) { hierarchy.project(filtered) }
+            val includeLive = s.query.isBlank() && s.filter == Filter.All &&
+                (presentation.controls.pins == PinMode.First || presentation.controls.pins == PinMode.Mixed)
+            remember(hierarchy, filtered, includeLive) { hierarchy.project(filtered, includeLive) }
         }
         Box(Modifier.onGloballyPositioned { position -> open = position.boundsInWindow().width > 0f }) {
             SidebarContent(graph, presentation, eligible, delegate, open && resumed, onClose)

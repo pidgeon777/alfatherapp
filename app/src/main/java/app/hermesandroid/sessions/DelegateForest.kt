@@ -18,6 +18,7 @@ internal data class DelegateTree(
     val roots: Set<DelegateKey>, val parent: Map<DelegateKey,DelegateKey>,
     val children: Map<DelegateKey,List<DelegateKey>>, val labels: Map<DelegateKey,String>,
     val unplaced: Set<DelegateKey>,
+    val catalog: Set<DelegateKey> = emptySet(),
 ) {
     fun snapshotParent(child: DelegateKey): DelegateKey? = parent[child]?.takeIf { child.sid != null && it.sid != null }
 
@@ -84,5 +85,5 @@ internal fun buildDelegateTree(host: DelegateHost, rows: List<SessionRow>, owner
         done.addAll(chain)
     }
     proposed.keys.removeAll(unplaced)
-    return DelegateTree(catalog - proposed.keys, proposed, proposed.keys.groupBy { proposed.getValue(it) }, labels, unplaced)
+    return DelegateTree(catalog - proposed.keys, proposed, proposed.keys.groupBy { proposed.getValue(it) }, labels, unplaced, catalog)
 }
