@@ -12,6 +12,7 @@ import androidx.compose.runtime.setValue
 /** UI only; ChatsState remains the sole owner of query, filter, section collapse and catalog. */
 class DrawerPresentation {
     val list = LazyListState()
+    internal val controls = ConversationControls()
     var searching by mutableStateOf(false)
     var sortKey by mutableStateOf<String?>(null)
     val expandedParents = mutableStateMapOf<String, Boolean>()
@@ -48,6 +49,10 @@ class DrawerPresentation {
             }
         }
         recording.content(); spans = built; size = next
+    }
+
+    internal fun jump(key: String) {
+        restore(Anchor(0, 0, listOf(key to 0)))
     }
 
     internal fun restore(anchor: Anchor) {

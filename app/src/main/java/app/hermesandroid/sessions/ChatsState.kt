@@ -50,6 +50,7 @@ data class SessionRow(
     val treeEndReason: String? = null,
     val treeCandidateParent: String? = null,
     val hasStoredTitle: Boolean = true,
+    val lastReceived: Double? = null,
 ) {
     fun matchesDrawerTitle(query: String) = hasStoredTitle && title.contains(query, ignoreCase = true)
 }
@@ -115,6 +116,11 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         if (attention.remove(key) != null) saveAttention()
     }
     val running get() = live.phases
+    internal var indicators by mutableStateOf(ConversationIndex())
+        private set
+    internal fun reception(row: SessionRow): Double? = listOfNotNull(row.lastReceived,
+        live.receipts[row.id].takeIf { row.address().first == owner.profile }).maxOrNull()
+    internal fun isStreaming(row: SessionRow) = row.address().first == owner.profile && live.streaming[row.id] == true
     internal fun phase(row: SessionRow): String? {
         val runtime = running[row.id].takeIf { row.address().first == owner.profile }
         if (runtime.isWorking() || runtime == "starting") return runtime
@@ -215,6 +221,8 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     private fun resetLive() {
         liveFetch?.cancel(); liveFetch = null; livePending = false; rosterUnsupported = false
         live.disconnect()
+        indicators.retire()
+        indicators = ConversationIndex()
     }
 
     /** Invalidation, not a row delta: wait for a burst to settle; keep all pages already loaded. */
@@ -435,6 +443,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         if (completion != null && previous?.completion == completion) return
         if (completion == null && previous != null) return
         attention[key] = Attention(outcome, completion, !onScreen(owner.profile, id)); saveAttention()
+        indicators.terminal(owner.profile, id)
     }
 
     /** Read host revisions, never the phone clock. Older pages first encountered by pagination are a baseline. */
@@ -542,6 +551,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
 
     /** Leaves (or changes in) the list at once; archiving offers Undo, which puts the row back where it was. */
     fun setArchived(row: SessionRow, archived: Boolean) {
+        if (row.source == "cron") return
         val binding = revision
         val at = sessions.indexOfFirst { it.id == row.id }
         // Leaves the list only if it no longer belongs to what's shown.
@@ -791,6 +801,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 (s.num("last_active") ?: s.num("updated_at"))?.takeIf { it > 0 && it.isFinite() }?.let { if (it > 4e10) it / 1000 else it },
                 delegateParent(s), s.wireText("end_reason"), treeCandidateParent(s),
                 !s.str("title").isNullOrBlank(),
+                s.num("last_received_at")?.takeIf { it.isFinite() && it > 0 }?.let { if (it > 4e10) it / 1000 else it },
             )
         }
 

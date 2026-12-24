@@ -18,6 +18,9 @@ internal class SessionListLive(
     val events = mutableStateMapOf<String, String>()
     val models = mutableStateMapOf<String, String>()
     val delegates = mutableStateMapOf<String, Int>()
+    val streaming = mutableStateMapOf<String, Boolean>()
+    val receipts = mutableStateMapOf<String, Double>()
+    private val lastCompletion = mutableMapOf<String, String>()
     fun stored(runtime: String) = runtimes[runtime]
     private val runtimes = mutableMapOf<String, String>()
     var generation = 0L; private set
@@ -27,9 +30,10 @@ internal class SessionListLive(
     fun disconnect() {
         generation++; version++
         phases.clear(); runtimes.clear(); delegates.clear(); events.clear(); models.clear()
+        streaming.clear(); receipts.clear(); lastCompletion.clear()
     }
 
-    private fun unavailable() { phases.clear(); runtimes.clear() }
+    private fun unavailable() { phases.clear(); runtimes.clear(); streaming.clear() }
 
     fun active(reply: JsonElement?, at: Long) {
         if (at != version) return
@@ -51,6 +55,7 @@ internal class SessionListLive(
         }
         next.filterValues { it.isWorking() }.forEach { (id, _) -> if (!phases[id].isWorking()) started(id) }
         phases.keys.retainAll(next.keys); phases.putAll(next)
+        streaming.keys.retainAll(next.filterValues { it.isWorking() }.keys)
         runtimes.clear(); runtimes.putAll(mapped)
     }
 
@@ -76,13 +81,17 @@ internal class SessionListLive(
             val previous = runtimes.put(runtime, stored)
             if (previous != stored) {
                 version++
-                if (previous != null && previous !in runtimes.values) phases.remove(previous)
+                if (previous != null && previous !in runtimes.values) {
+                    phases.remove(previous)
+                    streaming.remove(previous)
+                }
             }
         }
         val id = runtimes[runtime] ?: return
         fun phase(value: String) {
             if (phases[id] != value) { version++; phases[id] = value }
             if (value.isWorking()) started(id)
+            if (!value.isWorking()) streaming.remove(id)
         }
         when (e.type) {
             "session.info" -> {
@@ -95,17 +104,31 @@ internal class SessionListLive(
             }
             "session.reclaimed" -> {
                 runtimes.remove(runtime); version++
-                if (id !in runtimes.values) phases.remove(id) // lost runtime, not proof of turn success
+                if (id !in runtimes.values) {
+                    phases.remove(id) // lost runtime, not proof of turn success
+                    streaming.remove(id)
+                }
             }
             "model.update" -> p.wireText("model")?.let { models[id] = it }
-            "message.start" -> { phase("working"); events[id] = e.type }
-            "message.delta", "thinking.delta", "reasoning.delta" -> if (phases[id] == "waiting") phase("working")
+            "message.start" -> { phase("working"); streaming[id] = true; events[id] = e.type }
+            "message.delta" -> {
+                if (phases[id] == "waiting") phase("working")
+                // The first actual output is a transition. Subsequent tokens are not state writes.
+                if (phases[id].isWorking() && streaming[id] != true) streaming[id] = true
+            }
+            "thinking.delta", "reasoning.delta" -> if (phases[id] == "waiting") phase("working")
             "tool.start" -> { phase("working"); events[id] = e.type }
             "tool.complete", "subagent.start", "subagent.complete" -> events[id] = e.type
             "message.complete", "message.done" -> {
                 if (e.type == "message.done" && !phases[id].isWorking()) return
                 val outcome = when (p.wireText("status")) {
                     "error" -> "failed"; "interrupted" -> "stopped"; else -> "finished"
+                }
+                val completion = p.wireText("completion_id")
+                if (outcome == "finished" && (completion != null || phases[id].isWorking()) &&
+                    (completion == null || completion != lastCompletion[id])) {
+                    receipts[id] = System.currentTimeMillis() / 1000.0
+                    if (completion != null) lastCompletion[id] = completion
                 }
                 finished(id, outcome, p.wireText("completion_id")); phase("idle"); events[id] = e.type
             }

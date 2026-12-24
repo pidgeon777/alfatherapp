@@ -1,5 +1,7 @@
 package app.hermesandroid.chat
 
+import app.hermesandroid.sessions.Stage
+
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -45,6 +47,8 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         val id = UUID.randomUUID().toString()
         val address get() = lane.address
         val activeProfile = chat.graph.profile
+        val index = chat.graph.chats.indicators.takeIf { chat.currentSearchOwner() && origin.account?.identified == true }
+        var receipt: ((Stage) -> Unit)? = null
         val canonical = chat.graph.client.sessionAuthority
         val councilChoice = chat.councilChoice
         val targetsTurn = chat.running && origin.busy != BusyAction.Queue
@@ -141,12 +145,14 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         }
         lane.queue.addLast(job)
         jobs[job.id] = job
+        job.index?.voice(job.address, true, 0)
         return job.id
     }
     fun seal(jobId: String, send: Boolean): Boolean {
         val job = jobs[jobId] ?: return false
         if (job.send != null || job.finalText != null) return false
         job.send = send
+        job.index?.voice(job.address, false, 1)
         return true
     }
     fun partial(jobId: String, text: String) {
@@ -165,6 +171,7 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
     fun finish(jobId: String, text: String) {
         val job = jobs[jobId] ?: return
         if (job.finalText != null) return
+        if (job.send == null) job.index?.voice(job.address, false, 0) else job.index?.voice(job.address, null, -1)
         job.finalText = text
         drain(job.lane)
     }
@@ -218,6 +225,7 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
                         committed = deliver(job, payload)
                     } catch (_: Exception) {
                         // A lost ACK cannot prove non-delivery. Do not retry or lend the draft to a follower.
+                        job.receipt?.invoke(Stage.Lost)
                         keep(job, payload, if (job.issued) RecoveryReason.UnknownOutcome else RecoveryReason.CheckChat)
                     } finally {
                         retire(job, committed)
@@ -238,7 +246,10 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         return origin.copy(text = field.text, start = field.selection.start, end = field.selection.end)
     }
     private fun replace(job: Job, next: LocalComposer) {
-        if (!job.conflicted && chat.sameDictationAccount(job.origin) && chat.replaceDictation(job.address, job.expected, next)) job.expected = next
+        if (!job.conflicted && chat.sameDictationAccount(job.origin) && chat.replaceDictation(job.address, job.expected, next)) {
+            job.expected = next
+            if (job.finalText != null) job.index?.composer(job.address, next)
+        }
         else job.conflicted = true
     }
 
@@ -332,6 +343,7 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         val wire = if (origin.council) "<system-reminder>\n${ChatState.COUNCIL_RULES}\n</system-reminder>\n$text" else text
         val method = when { steer -> "session.steer"; redirect -> "session.redirect"; else -> "prompt.submit" }
         job.issued = true
+        job.receipt = job.index?.pending(job.address)
         val ack = call(method, buildJsonObject {
             put("session_id", sid); put("text", wire)
             if (job.canonical && !control) put("submission_id", job.id)
@@ -361,9 +373,11 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
             queuedRedirect -> check("text" !in ack || ack["text"] == JsonPrimitive(wire.trim()))
             else -> check(ack.str("status") in setOf("redirected", "ok", "accepted"))
         }
+        job.receipt?.invoke(Stage.Ack)
         // Someone may already be typing their next message. Never clear it on receipt.
         val empty = LocalComposer(cwd = job.expected.cwd)
         val cleared = chat.replaceDictation(job.address, job.expected, empty)
+        if (cleared) job.index?.composer(job.address, empty)
         chat.acceptedDictation(job.address, sid, text, job.councilChoice.takeIf { origin.council }, steer, queuedRedirect)
         return empty.takeIf { cleared }
     }

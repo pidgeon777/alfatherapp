@@ -4,6 +4,7 @@ import android.os.Looper
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import app.hermesandroid.AppGraph
+import app.hermesandroid.sessions.Stage
 import app.hermesandroid.HermesApp
 import app.hermesandroid.login.ConnectionAttempt
 import app.hermesandroid.login.ConnectionForm
@@ -59,6 +60,38 @@ class DictationDeliveryTest {
         graph.client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
             .invoke(graph.client, """{"id":${frame["id"]},"$key":$result}""")
         looper.idle()
+    }
+
+    @Test fun drawerTracksCaptureSttAndReceiptOnlyAtTheOriginalAddress() {
+        connect()
+        chat.open("stored-a", "A")
+        looper.idle()
+        val resumed = """{"session_id":"runtime-a","resumed":"stored-a","running":false}"""
+        reply(calls("session.resume").single(), resumed)
+        val delivery = chat.dictationDelivery
+        val index = graph.chats.indicators
+        fun state() = index.get(graph.profile, "stored-a")
+        val job = requireNotNull(delivery.start())
+        assertTrue(state().recording)
+        assertTrue(delivery.seal(job, send = true))
+        assertFalse(state().recording)
+        assertEquals(1, state().transcribing)
+        delivery.finish(job, "synthetic sample")
+        looper.idle()
+        assertEquals(0, state().transcribing)
+        reply(calls("session.resume")[1], resumed)
+        val submit = calls("prompt.submit").single()
+        assertEquals(Stage.Waiting, state().send)
+        chat.open("stored-b", "B")
+        looper.idle()
+        reply(submit, """{"status":"streaming"}""")
+        assertEquals(Stage.Ack, state().send)
+        assertNull(index.get(graph.profile, "stored-b").send)
+        assertEquals("runtime-a", submit["params"]!!.jsonObject.str("session_id"))
+        assertEquals(1, calls("prompt.submit").size)
+        graph.client.connected.value = false
+        looper.idle()
+        assertNull(state().send)
     }
 
     @Test fun directSendLeavesPhonePreviewUntouchedUntilAckInExistingChat() {

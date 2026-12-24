@@ -1,5 +1,9 @@
 package app.hermesandroid.net
 
+import app.hermesandroid.sessions.ConversationOptions
+import app.hermesandroid.sessions.ConversationView
+import app.hermesandroid.sessions.ReceiptFormat
+
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -251,6 +255,23 @@ class Store(context: Context, private val encrypted: Boolean = true) {
         set(v) = settings.edit().putString("taskPlan.scope", v.scope.name)
             .putString("taskPlan.order", v.order?.name)
             .putStringSet("taskPlan.excluded", (TaskPlanStatus.all - v.statuses).mapTo(hashSetOf()) { it.wire }).apply()
+    private val conversationState = androidx.compose.runtime.mutableStateOf(ConversationOptions(
+        ConversationView.entries.find { it.id == settings.getString("drawer.view", null) } ?: ConversationView.Classic,
+        settings.getBoolean("drawer.v3.model", true), settings.getBoolean("drawer.v3.messages", true),
+        settings.getBoolean("drawer.v3.time", true),
+        ReceiptFormat.entries.find { it.name == settings.getString("drawer.v3.format", null) } ?: ReceiptFormat.Relative,
+        settings.getBoolean("drawer.v3.hideDraft", false),
+    ))
+    var conversations: ConversationOptions
+        get() = conversationState.value
+        set(value) {
+            conversationState.value = value
+            settings.edit().putString("drawer.view", value.view.id)
+                .putBoolean("drawer.v3.model", value.model).putBoolean("drawer.v3.messages", value.messages)
+                .putBoolean("drawer.v3.time", value.time).putString("drawer.v3.format", value.format.name)
+                .putBoolean("drawer.v3.hideDraft", value.hideDraft).apply()
+        }
+
     private val observedDrawer = androidx.compose.runtime.mutableStateOf(app.hermesandroid.sessions.DrawerAppearance(
             app.hermesandroid.sessions.DrawerLayout.fromId(settings.getString("drawer.layout", null)),
             settings.getBoolean("drawer.modelPhase", false), settings.getBoolean("drawer.activityCount", false),

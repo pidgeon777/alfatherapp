@@ -147,15 +147,24 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
     val presentation = remember(identityRevision,graph.profile,s.drawer) { s.boundDrawer() }
     androidx.compose.runtime.key(presentation) {
         val eligible by remember(s) { derivedStateOf { s.eligible() } }
-        val delegate = rememberDelegateDrawer(graph,eligible)
+        val candidates = if (graph.store.conversations.view == ConversationView.Classic) eligible else {
+            val profile = graph.profile
+            val filtered by remember(eligible, profile) { derivedStateOf {
+                val pins = presentation.controls.pins
+                val q = s.query.trim()
+                eligible.filter { pins.admits(it) && s.matchesLocal(it, profile, q) }
+            } }
+            filtered
+        }
+        val delegate = rememberDelegateDrawer(graph, candidates)
         Box(Modifier.onGloballyPositioned { position -> open = position.boundsInWindow().width > 0f }) {
-            SidebarContent(graph,presentation,eligible,delegate,onClose)
+            SidebarContent(graph, presentation, eligible, delegate, open && resumed, onClose)
         }
     }
 }
 
 @Composable private fun SidebarContent(graph: AppGraph, presentation: DrawerPresentation,
-    eligible: List<SessionRow>, delegate: DelegateDrawer, onClose: () -> Unit) {
+    eligible: List<SessionRow>, delegate: DelegateDrawer, active: Boolean, onClose: () -> Unit) {
     val list = presentation.list
     val s = graph.chats
     val c = C.colors
@@ -189,6 +198,39 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
     LaunchedEffect(list,s) {
         snapshotFlow { list.isScrollInProgress && list.layoutInfo.visibleItemsInfo.lastOrNull()?.index?.let { it >= list.layoutInfo.totalItemsCount - 5 } == true }
             .collect { if (it && s.query.isBlank()) s.loadMore() }
+    }
+    if (graph.store.conversations.view != ConversationView.Classic) {
+        fun toggleSearch() {
+            if (searching || s.query.isNotEmpty()) {
+                presentation.searching = false
+                leaveSearch()
+                s.onQueryChange("")
+            } else {
+                presentation.searching = true
+                focusSearch = true
+            }
+        }
+        val controls = presentation.controls
+        ConversationList(graph, delegate, eligible, waiting, active, connected, lastError, ::go,
+            { leaveSearch(); graph.chat.openNew(); onClose() }, { profilesSheet = true }, ::toggleSearch,
+            { SearchField(s, profileTitle(profile), searchFocus(focusSearch) { focusSearch = false }) },
+            { leaveSearch(); onClose() }, ::open) { item ->
+            val chat = item.row
+            val key = chat.drawerKey(scopeId, profile)
+            if (chat.treeHistoryOnly) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    delegate.Branch(chat)
+                    InlineDelegateRow(chat.title, 0, false, false, {}, delegate.historyAction(chat))
+                }
+            } else SidebarRow(s, chat, item.approval, { dialog = it }, DrawerEntry(chat, 0), appearance,
+                controls.details[key] == true, { if (controls.details.remove(key) == null) controls.details[key] = true },
+                graph.chat.storedId == chat.id && (graph.chat.chatProfile ?: profile) == (chat.profile ?: profile),
+                (chat.profile ?: profile) == profile && connected, { delegate.Branch(chat) }, item, graph.store.conversations) {
+                open(chat.id, chat.title, chat.profile)
+            }
+        }
+        Dialogs(s, dialog) { dialog = null }
+        return
     }
     Column(Modifier.fillMaxSize().then(if(original) Modifier else Modifier.background(c.canvas).imePadding()).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 10.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -338,7 +380,8 @@ private fun NavRow(icon: ImageVector, label: String, count: Int = 0, onClick: ()
 @Composable
 private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, onDialog: (Dialog) -> Unit,
                        entry: DrawerEntry, appearance: DrawerAppearance, expanded: Boolean, toggleDetail: ()->Unit,
-                       selected: Boolean, activeOwner: Boolean, branch: @Composable ()->Unit, onClick: () -> Unit) {
+                       selected: Boolean, activeOwner: Boolean, branch: @Composable ()->Unit,
+                       item: ConversationItem? = null, options: ConversationOptions? = null, onClick: () -> Unit) {
     val c = C.colors
     val view = LocalView.current
     val runState = s.phase(row)
@@ -355,6 +398,7 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
     SwipeToDismissBox(
         swipe,
         backgroundContent = { SwipeBack(swipe.dismissDirection, row) },
+        enableDismissFromEndToStart = row.source != "cron",
         onDismiss = { dir ->
             scope.launch { swipe.snapTo(SwipeToDismissBoxValue.Settled) }
             if (dir == SwipeToDismissBoxValue.StartToEnd) s.setPinned(current, !current.pinned) else s.setArchived(current, !current.archived)
@@ -363,15 +407,16 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
         val gestures = Modifier.fillMaxWidth()
                 // What the swipe does, offered to TalkBack (which can't swipe a row) as the row's own actions.
                 .semantics {
-                    customActions = listOf(
+                    customActions = listOfNotNull(
                         CustomAccessibilityAction(pinLabel(row)) { s.setPinned(row, !row.pinned); true },
-                        CustomAccessibilityAction(archiveLabel(row)) { s.setArchived(row, !row.archived); true },
+                        if (row.source == "cron") null else CustomAccessibilityAction(archiveLabel(row)) { s.setArchived(row, !row.archived); true },
                     )
                 }
                 .combinedClickable(onClick = { Haptic.Light.perform(view); onClick() }, onLongClick = { Haptic.Medium.perform(view); menu = true })
         val signals = DrawerSignals(needsApproval,unread,runState.takeIf { activeOwner || !it.isWorking() },row.id in s.starred,s.botOf(row),selected,
             s.liveCount(row).takeIf { activeOwner },s.lastEvent(row),s.liveModel(row))
-        if(appearance.layout != DrawerLayout.Original) DrawerRowBody(entry,appearance,
+        if (item != null && options != null) ConversationBody(item, options, signals, expanded, toggleDetail, gestures, branch)
+        else if(appearance.layout != DrawerLayout.Original) DrawerRowBody(entry,appearance,
             signals,
             expanded,toggleDetail,gestures,branch)
         else Column(if (swipe.dismissDirection != SwipeToDismissBoxValue.Settled) Modifier.background(c.surface) else Modifier) { Row(
@@ -426,7 +471,7 @@ private fun SessionMenu(open: Boolean, onDismiss: () -> Unit, s: ChatsState, row
             leadingIcon = { Icon(if (unread) AF.MarkEmailRead else AF.MarkEmailUnread, null) })
         DropdownMenuItem({ Text(stringResource(R.string.chatsscreen_rename_menu)) }, { onDismiss(); onDialog(Dialog.Rename(row)) }, leadingIcon = { Icon(AF.Edit, null) })
         DropdownMenuItem({ Text(stringResource(R.string.chatsscreen_move_menu)) }, { onDismiss(); onDialog(Dialog.Move(row)) }, leadingIcon = { Icon(AF.DriveFileMove, null) })
-        DropdownMenuItem({ Text(archiveLabel(row)) }, { onDismiss(); s.setArchived(row, !row.archived) },
+        if (row.source != "cron") DropdownMenuItem({ Text(archiveLabel(row)) }, { onDismiss(); s.setArchived(row, !row.archived) },
             leadingIcon = { Icon(if (row.archived) AF.Unarchive else AF.Archive, null) })
         DropdownMenuItem({ Text(stringResource(R.string.chatsscreen_delete_menu), color = c.red) }, { onDismiss(); onDialog(Dialog.Delete(row)) }, leadingIcon = { Icon(AF.Delete, null, tint = c.red) })
     }

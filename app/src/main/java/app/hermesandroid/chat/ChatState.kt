@@ -1,5 +1,7 @@
 package app.hermesandroid.chat
 
+import app.hermesandroid.sessions.Stage
+
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -495,9 +497,18 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (composerSlot == ComposerSlot.PendingBot || composerSlot == null) return
         memory.remember(owner, ChatDestination(storedId, title, chatProfile ?: owner.profile))
     }
+    private fun publishComposer(address: DictationAddress, current: LocalComposer) {
+        if (historyOwner == null || !currentSearchOwner() || address.owner.dashboard != graph.activeDashboard) return
+        graph.chats.indicators.composer(address, current)
+    }
+
     private fun saveComposer() {
         val slot = composerSlot ?: return
-        threadOwner?.let { memory.save(it, slot, snapshot()) }
+        threadOwner?.let {
+            memory.save(it, slot, snapshot())
+            // The outgoing packet held for retry is not the next draft.
+            publishComposer(DictationAddress(it, slot), LocalComposer.capture(draftField, attachments, draftCwd))
+        }
     }
     private fun snapshot(): LocalComposer {
         val current = LocalComposer.capture(draftField, attachments, draftCwd).copy(pick = draftPick)
@@ -556,7 +567,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 if (change == null) return@collectLatest
                 delay(300)
                 if (isOpen && change.first == opened && change.second == composerSlot && change.third == snapshot()) {
-                    threadOwner?.let { memory.save(it, change.second, change.third) }
+                    threadOwner?.let {
+                        memory.save(it, change.second, change.third)
+                        publishComposer(DictationAddress(it, change.second), LocalComposer.capture(draftField, attachments, draftCwd))
+                    }
                 }
             }
         }
@@ -1093,6 +1107,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
         val view=opened
         viewScope.launch {
+            var receipt: ((Stage) -> Unit)? = null
             var accepted = false
             try {
                 val pick=original.pick
@@ -1101,10 +1116,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 if(pick!=null && target!=null) { guard(); require(!text.startsWith("/")) { "Use profile defaults for a slash command" }; applyPick(pick,target,{ isOpen && sending===original },::guard) }
                 val withRefs = uploadAttachments(text, files) ?: return@launch
                 guard()
+                if (currentSearchOwner() && historyOwner != null) {
+                    receipt = composerAddress()?.let { graph.chats.indicators.pending(it) }
+                }
                 accepted = if (running) busySend(withRefs, action ?: busyAction) else submit(withRefs)
             } catch (e: kotlinx.coroutines.CancellationException) { if (!isActive) throw e; addSystem(tr(R.string.chatstate_not_sent,"Connection changed"),error=true) }
             catch (e: Exception) { if (isActive) addSystem(tr(R.string.chatstate_not_sent,e.message.orEmpty()),error=true) }
             finally {
+                receipt?.invoke(if (accepted) Stage.Ack else Stage.Lost)
                 if (isActive) {
                     if (!accepted) restoreUnsent() else { sending = null; draftPick=null; admission=null }
                     saveComposer()
@@ -1462,12 +1481,16 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val sid = runtimeId ?: return
         statusText = tr(R.string.chatstate_compressing)
         viewScope.launch {
+            val index = graph.chats.indicators
+            val address = composerAddress()?.takeIf { currentSearchOwner() && historyOwner != null }
+            address?.let { index.compress(it, 1) }
             try {
                 rpc("session.compress", buildJsonObject { put("session_id", sid); if (focus.isNotBlank()) put("focus_topic", focus) }, timeoutMs = 600_000)
                 addSystem(tr(R.string.chatstate_compressed), label = NOTE_COMMAND)
             } catch (e: Exception) {
                 if (isActive) addSystem(tr(R.string.chatstate_compress_failed, e.message.toString()), error = true)
             } finally {
+                address?.let { index.compress(it, -1) }
                 if (isActive) statusText = null
             }
         }

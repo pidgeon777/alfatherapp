@@ -100,6 +100,195 @@ class DrawerSurfaceTest {
     private fun text(value: String) = nodes().filter { n -> n.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == value } }
     private fun click(n: SemanticsNode) { assertTrue(n.config[SemanticsActions.OnClick].action!!.invoke()); settle() }
 
+    @Test fun v3PickerRestoresEachIndependentChoiceAndDoesNotMigrateClassicIds() {
+        show { app.hermesandroid.settings.SettingsScreen(graph,0.dp) {} }
+        graph.store.drawerAppearance = DrawerAppearance(DrawerLayout.Radar,true,false)
+        click(text("Appearance").single())
+        val prefs = host.get().getSharedPreferences("settings", 0)
+        for (n in 1..10) {
+            val id = "v3_" + n.toString().padStart(2,'0')
+            val choice = nodes().singleOrNull { it.config.getOrNull(SemanticsProperties.TestTag) == id }
+            assertTrue("Missing primary choice $id", choice != null)
+            click(choice!!)
+            assertEquals(id, prefs.getString("drawer.view",null))
+            assertEquals(DrawerLayout.Radar,Store(host.get(),false).drawerAppearance.layout)
+        }
+        click(nodes().single { it.config.getOrNull(SemanticsProperties.TestTag) == "classic" })
+        assertEquals("classic",prefs.getString("drawer.view",null))
+    }
+
+    private fun choose(view: ConversationView) {
+        graph.store.conversations = graph.store.conversations.copy(view=view)
+        settle(12)
+    }
+
+    @Test fun v3LatestReceiptPinModesAndLiveCountsStayIndependent() {
+        show { Sidebar(graph) {} }
+        val chats = graph.chats
+        val a = SessionRow("a", "First", null, 700.0, "chat", true, messageCount = 0)
+        val b = a.copy(id = "b", title = "Newest", pinned = false, messageCount = 7, lastActivity = 500.0)
+        chats.sessions.addAll(listOf(a, b, b.copy(id = "c", title = "Middle", lastActivity = 400.0)))
+        choose(ConversationView.Compact)
+        assertTrue(text("First").single().boundsInRoot.top < text("Newest").single().boundsInRoot.top)
+        assertEquals(1, text("Never received").size)
+        click(text("Pinned first").single())
+        click(text("All by date").single())
+        assertTrue(text("Middle").single().boundsInRoot.top < text("First").single().boundsInRoot.top)
+        click(text("All by date").single())
+        click(text("Pinned only").single())
+        assertTrue(text("Newest").isEmpty())
+        assertEquals(1, text("First").size)
+        click(text("Pinned only").single())
+        click(text("Unpinned only").single())
+        assertTrue(text("First").isEmpty())
+        chats.sessions[2] = chats.sessions[2].copy(messageCount = 321, lastActivity = 600.0)
+        settle()
+        assertEquals(1, text("321").size)
+        assertTrue(text("Middle").single().boundsInRoot.top < text("Newest").single().boundsInRoot.top)
+        graph.store.conversations = graph.store.conversations.copy(messages = false, time = false)
+        settle()
+        assertTrue(text("321").isEmpty())
+    }
+
+    @Test fun v3CompactLandscapeRemainsLazyAndReachesLastChat() {
+        show { Box(Modifier.width(320.dp).height(288.dp)) { Sidebar(graph) {} } }
+        graph.chats.sessions.addAll(List(2500) { i ->
+            SessionRow("s$i", "Synthetic $i", null, 1.0, "chat", false, lastActivity = 3000.0 - i)
+        })
+        for (v in ConversationView.entries.drop(1)) {
+            choose(v)
+            val list = graph.chats.drawer.list
+            list.requestScrollToItem(0)
+            settle(6)
+            assertTrue("first $v", text("Synthetic 0").isNotEmpty())
+            assertTrue("bounded $v", list.layoutInfo.visibleItemsInfo.size in 1..16)
+            list.requestScrollToItem(list.layoutInfo.totalItemsCount - 1)
+            settle(8)
+            assertTrue("last $v", text("Synthetic 2499").single().boundsInRoot.height > 0)
+        }
+    }
+
+    @Test fun v3DraftSearchAndVisibilityRespectProfileAndKeepTheFilter() {
+        show { Sidebar(graph) {} }
+        val chats = graph.chats
+        val row = SessionRow("id", "Owner", null, 2.0, "voice_job", false, profile = graph.profile)
+        chats.sessions.addAll(listOf(row, row.copy(title = "Other profile", profile = "foreign")))
+        val destination = app.hermesandroid.chat.DictationAddress(
+            app.hermesandroid.chat.ChatOwner(graph.activeDashboard, graph.profile), app.hermesandroid.chat.ComposerSlot.Stored("id"))
+        chats.indicators.composer(destination, app.hermesandroid.chat.LocalComposer("search phrase"))
+        chats.applyFilter(Filter.Voice)
+        choose(ConversationView.Draft)
+        assertEquals(1, text("search phrase").size)
+        chats.query = "phrase"
+        settle()
+        assertTrue(text("Other profile").isEmpty())
+        click(text("Hide drafts").single())
+        assertTrue(text("search phrase").isEmpty())
+        assertEquals("search phrase", chats.indicators.get(graph.profile, "id").draft)
+        click(label("Search").single())
+        assertEquals("", chats.query)
+        assertSame(Filter.Voice, chats.filter)
+        assertEquals(1, text("Other profile").size)
+        val previous = chats.indicators
+        chats.clear()
+        assertEquals(LocalSignals(), previous.get(graph.profile, "id"))
+        assertNotSame(previous, chats.indicators)
+    }
+
+    @Test fun v3ColumnToggleAndLaneJumpUseTheRealListIncludingCollapsedSections() {
+        show { Sidebar(graph) {} }
+        val chats = graph.chats
+        chats.sessions.addAll(List(80) { n -> SessionRow("chat$n", "Entry $n", null, 10.0, "chat", false,
+            model = if (n == 79) "Alpha" else "Zulu", lastActivity = 800.0 - n) })
+        choose(ConversationView.Register)
+        click(text("Model").single())
+        assertTrue(text("Entry 79").single().boundsInRoot.top < text("Entry 0").single().boundsInRoot.top)
+        click(text("Model").single())
+        assertTrue(text("Entry 79").isEmpty())
+        choose(ConversationView.Lane)
+        chats.running["chat79"] = "running"
+        settle()
+        click(text("Other chats").single())
+        assertTrue(text("Entry 0").isEmpty())
+        click(text("Entry 79").single())
+        assertTrue(chats.drawer.list.firstVisibleItemIndex > 60)
+        assertTrue(text("Entry 79").any { it.boundsInRoot.height > 0 })
+    }
+
+    @Test fun v3UnknownIdsNeverReinterpretLegacyNumbersOrLoseClassicOptions() {
+        show { Sidebar(graph) {} }
+        val prior = DrawerAppearance(DrawerLayout.Essential, modelPhase = true, activityCount = true)
+        graph.store.drawerAppearance = prior
+        val prefs = host.get().getSharedPreferences("settings", 0)
+        for (id in listOf("01", "10", "v3_11", "removed")) {
+            prefs.edit().putString("drawer.view", id).putString("drawer.v3.format", "future").apply()
+            val next = Store(host.get(), false)
+            assertEquals(ConversationOptions(), next.conversations)
+            assertEquals(prior, next.drawerAppearance)
+        }
+        val options = ConversationOptions(ConversationView.Path, false, false, false, ReceiptFormat.Iso, true)
+        graph.store.conversations = options
+        assertEquals(options, Store(host.get(), false).conversations)
+    }
+
+    @Test fun v3FieldsAndActionsFitOnNarrowTallType() {
+        show {
+            androidx.compose.runtime.CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides
+                androidx.compose.ui.unit.Density(1f, 1.35f)) {
+                Box(Modifier.width(320.dp).height(568.dp)) { Sidebar(graph) {} }
+            }
+        }
+        val row = SessionRow("long", "An extended title with several words", null, 2.0, "chat", true,
+            model = "Model variant with a long name", messageCount = 999999, lastActivity = 500.0)
+        graph.chats.sessions += row
+        graph.store.conversations = graph.store.conversations.copy(format = ReceiptFormat.Iso)
+        for (v in ConversationView.entries.drop(1)) {
+            choose(v)
+            // The merged clickable row reports the same bounds for every label it contains.
+            val leaves = decor.roots().first().semanticsOwner.unmergedRootSemanticsNode.walk().toList()
+            fun bounds(value: String) = leaves.single { node ->
+                node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == value }
+            }.boundsInRoot
+            val title = bounds(row.title)
+            assertTrue("title $v $title", title.width > 0 && title.height > 0)
+            val count = bounds("999999")
+            assertTrue("count $v $count vs $title", count.width > 0 && count.height > 0 && !count.overlaps(title))
+            val create = label("New chat").single().boundsInRoot
+            assertTrue("new chat $v", create.height >= 44 && create.width >= 44 && !create.overlaps(title))
+        }
+    }
+
+    @Test fun v3AllSurfacesHaveLiveRowsAndNativeActions() {
+        show { Sidebar(graph) {} }
+        graph.chats.sessions += SessionRow("qa","Fixture",null,4.0,"voice",true,model="Orion",messageCount=12)
+        graph.chats.applyFilter(Filter.Voice)
+        val shapes=mutableSetOf<String>()
+        for (v in ConversationView.entries.drop(1)) {
+            choose(v)
+            assertTrue("Missing V3 chrome: $v", text("Pinned first").isNotEmpty())
+            assertTrue("No model: $v",text("Orion").isNotEmpty())
+            assertTrue("No total: $v",text("12").isNotEmpty())
+            assertTrue("No chat: $v",text("Fixture").isNotEmpty())
+            assertSame(Filter.Voice,graph.chats.filter)
+            shapes += nodes().joinToString { "${it.config.getOrNull(SemanticsProperties.Text)}:${it.boundsInRoot}" }
+            when(v) {
+                ConversationView.Quick -> { click(text("Unread").single()); assertSame(Filter.Unread,graph.chats.filter)
+                    click(text("Unread").first()); assertSame(Filter.All,graph.chats.filter); graph.chats.applyFilter(Filter.Voice) }
+                ConversationView.Detail -> { click(label("Details").single()); assertTrue(text("No draft").isNotEmpty()); assertEquals(null,graph.chat.storedId) }
+                ConversationView.Groups -> { click(text("By status").single()); assertTrue(text("Other").isNotEmpty()) }
+                ConversationView.Path -> { click(label("Tools").single()); assertTrue(text("Bots").isNotEmpty()) }
+                ConversationView.Avatar -> { assertTrue(text("Bots").isNotEmpty()); click(label("Tools").single()); assertTrue(text("Bots").isEmpty()) }
+                ConversationView.Draft -> { click(text("Hide drafts").single()); assertTrue(Store(host.get(),false).conversations.hideDraft) }
+                ConversationView.Register -> click(text("Model").single())
+                ConversationView.Lane -> { graph.chats.running["qa"]="working"; settle(); assertTrue(text("Fixture").size==2)
+                    click(text("Lane").single()); assertEquals(1,text("Fixture").size) }
+                else -> Unit
+            }
+        }
+        assertEquals(10,shapes.size)
+        choose(ConversationView.Classic); assertTrue(text("Pinned first").isEmpty())
+    }
+
     @Test fun everyPickerChoiceHasItsOwnMiniatureAndReadableDescription() {
         show { app.hermesandroid.settings.SettingsScreen(graph,0.dp) {} }
         val appearance = text("Appearance"); assertTrue("Appearance settings entry",appearance.isNotEmpty()); click(appearance.single())

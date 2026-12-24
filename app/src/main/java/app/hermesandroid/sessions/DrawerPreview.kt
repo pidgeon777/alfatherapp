@@ -15,6 +15,42 @@ import app.hermesandroid.R
 import app.hermesandroid.ui.theme.C
 import java.util.Locale
 
+@Composable internal fun ConversationMiniature(view: ConversationView, modifier: Modifier) {
+    val label = stringResource(R.string.drawer_preview,stringResource(view.title))
+    Canvas(modifier.semantics { contentDescription=label }) {
+        val mint = Color(0xff8be3c8); val ink = Color(0xffe9eaec); val muted = Color(0xff727680)
+        fun bar(x:Int,y:Int,w:Int,h:Int,c:Color) = drawRect(c,Offset(x*size.width/66,y*size.height/62),Size(w*size.width/66,h*size.height/62))
+        drawRect(Color(0xff0f0f10)); bar(4,3,18,3,ink); bar(55,3,6,3,mint)
+        val x = if (view==ConversationView.Register) 14 else 4
+        if (x==14) repeat(4) { bar(3,10+it*10,6,6,muted) }
+        val start = when (view) {
+            ConversationView.Compact,ConversationView.Quick -> { repeat(4) { bar(4+15*it,9,12,6,muted) }; 19 }
+            ConversationView.Avatar -> { repeat(4) { bar(4+30*(it%2),9+7*(it/2),27,5,muted) }; 25 }
+            ConversationView.Lane -> { bar(4,10,57,9,Color(0xff24443f)); bar(8,13,25,2,mint); 22 }
+            else -> 11
+        }
+        val step = if (view==ConversationView.Compact || view==ConversationView.Detail) 9 else 13
+        for (y in start..46 step step) {
+            val left = when(view) {
+                ConversationView.Avatar, ConversationView.Groups -> { bar(4,y,5,5,mint); 12 }
+                ConversationView.Lane -> { bar(4,y,13,2,muted); 20 }
+                else -> x
+            }
+            bar(left,y,21,2,ink); bar(left,y+4,15,1,muted); bar(48,y,10,2,mint)
+            when(view) {
+                ConversationView.Register -> repeat(5) { bar(14+it*10,y+7,5,2,mint) }
+                ConversationView.Path -> repeat(4) { bar(5+it*11,y+7,8,2,mint) }
+                ConversationView.DoubleRow,ConversationView.Quick -> bar(4,y+7,17,2,Color(0xffffcc86))
+                ConversationView.Draft -> bar(4,y+7,44,2,Color(0xffffcc86))
+                ConversationView.Detail -> bar(60,y+2,2,2,ink)
+                else -> Unit
+            }
+        }
+        if (view==ConversationView.DoubleRow || view==ConversationView.Quick) repeat(5) { bar(4+it*13,55,6,4,if(it==2) mint else muted) }
+        else if (view!=ConversationView.Register) { bar(4,55,20,4,muted); bar(30,55,31,4,mint) }
+    }
+}
+
 /** Illustrations only: synthetic input, never a peek at the current user's sessions or history. */
 private val samples = listOf(
     SessionRow("atlas","Atlas", "Lunar atlas",200.0,"chat",true,messageCount=12,model="Orion",lastActivity=200.0),
