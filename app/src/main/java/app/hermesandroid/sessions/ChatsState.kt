@@ -525,7 +525,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     }
 
     fun markSeen(row: SessionRow) {
-        if (accepts(row)) markSeen(row.id, row.address().first)
+        if (acceptsLocal(row)) markSeen(row.id, row.address().first)
     }
 
     fun markSeen(id: String, profile: String = graph.chat.chatProfile ?: owner.profile) {
@@ -536,7 +536,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     }
 
     fun markUnread(row: SessionRow) {
-        if (!accepts(row)) return
+        if (!acceptsLocal(row)) return
         seen[readKey(row.address().first, row.id)] = row.watermark(unread = true)
         saveSeen()
     }
@@ -552,13 +552,21 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     }
 
     private fun bound() = owner == activeOwner() && drawerOwner == graph.drawerOwner()
-    private fun accepts(row: SessionRow) = !row.treeHistoryOnly && acceptsLocal(row)
+    private fun canMutate() = drawerOwner != null && bound() && graph.store.hasCredentials &&
+        (!client.connected.value || client.authenticatedOrigin?.let { client.matchesOrigin(it) } == true)
+
+    private fun accepts(row: SessionRow) = !row.treeHistoryOnly && canMutate() && acceptsLocal(row)
 
     private fun acceptsLocal(row: SessionRow): Boolean {
         if (!bound() || row.id.isBlank()) return false
         val profile = row.address().first
         if (profile.isBlank() || profile == "all") return false
-        return drawerOwner == null || sessions.any { it === row } || lanes.any { lane -> lane.sessions.any { it === row } }
+        // An offline, unconfigured device can keep its own local markers before loading a catalog.
+        if (drawerOwner == null) {
+            if (graph.store.hasCredentials) return false
+            if (graph.store.baseUrl.isBlank() && sessions.isEmpty() && lanes.isEmpty()) return profile == owner.profile
+        }
+        return sessions.any { it === row } || lanes.any { lane -> lane.sessions.any { it === row } }
     }
 
     fun toggleStar(row: SessionRow) {
@@ -644,7 +652,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         val shown = { r: SessionRow -> if (leaves) null else r.copy(archived = archived) }
         replace(row.address(), shown)
         val restore = { if (leaves && at >= 0 && sessions.none { it.address() == row.address() }) sessions.add(at.coerceAtMost(sessions.size), row) else replace(row.address()) { row } }
-        if (archived) graph.notify(tr(R.string.chatsstate_archived), undo = { if (revision == binding && bound()) { restore(); setArchived(row, false) } })
+        if (archived) graph.notify(tr(R.string.chatsstate_archived), undo = { if (revision == binding && canMutate()) { restore(); setArchived(row, false) } })
         act(R.string.chatsstate_archive_failed, revert = restore) {
             held(row.address(), shown) { mutate(row, buildJsonObject { put("archived", archived) }) }
             if (valid() && !archived && filter != Filter.Archived && sessions.none { it.address() == row.address() }) refresh()
@@ -672,6 +680,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         act(R.string.chatsstate_rename_failed) {
             try {
                 do {
+                    if (!valid() || !mayContinue(key)) return@act
                     val desired = edit.requested
                     val runtime = graph.chat.runtimeId?.takeIf { graph.chat.storedId == row.id &&
                         (graph.chat.chatProfile ?: owner.profile) == key.first }
@@ -682,7 +691,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                     edit.confirmed = desired
                 } while (edit.confirmed != edit.requested)
             } finally {
-                if (renames[key] === edit) {
+                if (renames[key] === edit && canMutate()) {
                     renames.remove(key)
                     showName(key, edit.confirmed)
                     if (refreshing) pageTitles[key] = edit.confirmed
@@ -694,7 +703,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     fun delete(row: SessionRow) = act(R.string.chatsstate_delete_failed) {
         if (!accepts(row)) return@act
         mutate(row, null)
-        if (!valid()) return@act
+        if (!valid() || !accepts(row)) return@act
         sessions.removeAll { it.address() == row.address() }
         if (graph.chat.storedId == row.id && (graph.chat.chatProfile ?: owner.profile) == row.address().first) graph.chat.close()
     }
@@ -707,17 +716,18 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         if (!canMove(row) || !accepts(row)) return@act
         val cwd = project.path ?: throw IllegalStateException(tr(R.string.chatsstate_no_folder))
         client.call("session.workspace.move", buildJsonObject { put("session_key", row.id); put("cwd", cwd); put("profile", owner.profile) })
-        if (valid() && openProject != null) openProject?.let(::openProjectPage)
+        if (valid() && accepts(row) && openProject != null) openProject?.let(::openProjectPage)
     }
 
     /** A change on one chat: a refusal undoes what was shown ([revert]) and says why in the notice.
      *  [failure]: a "Couldn't …: %1$s" text, given the error's message. */
     private fun act(@StringRes failure: Int, revert: () -> Unit = {}, block: suspend () -> Unit) {
         viewScope.launch {
+            if (!canMutate()) return@launch
             try {
                 block()
             } catch (e: Exception) {
-                if (!valid()) return@launch
+                if (!valid() || !canMutate()) return@launch
                 revert()
                 graph.notify(tr(failure, e.message.toString()))
             }
@@ -739,20 +749,31 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     private suspend fun mutate(row: SessionRow, body: JsonObject?) {
         val id = row.id
         val owner = row.address().first
+        val key = owner to id
+        val removal = pending[key]?.takeIf { body?.bool("archived") != null && it(row) == null }
+        fun permitted() = mayContinue(key) || (removal != null && pending[key] === removal && canMutate() &&
+            sessions.none { it.address() == key } && lanes.none { lane -> lane.sessions.any { it.address() == key } })
         try {
-            mutateOnce(id, body, owner)
+            mutateOnce(id, body, owner, ::permitted)
         } catch (e: HttpError) {
             // A concurrent edit bumped the revision: read a fresh snapshot once and retry.
-            if (e.code == 409 && RETRYABLE.any { e.message?.contains(it, true) == true }) mutateOnce(id, body, owner) else throw e
+            if (e.code == 409 && RETRYABLE.any { e.message?.contains(it, true) == true }) mutateOnce(id, body, owner, ::permitted) else throw e
         }
     }
 
-    private suspend fun mutateOnce(id: String, body: JsonObject?, owner: String) {
-        check(valid())
+    private fun mayContinue(key: Pair<String, String>): Boolean {
+        if (!canMutate()) return false
+        val current = sessions.firstOrNull { it.address() == key }
+            ?: lanes.firstNotNullOfOrNull { lane -> lane.sessions.firstOrNull { it.address() == key } }
+        return current != null && !current.treeHistoryOnly
+    }
+
+    private suspend fun mutateOnce(id: String, body: JsonObject?, owner: String, permitted: () -> Boolean) {
+        check(valid() && permitted())
         val enc = URLEncoder.encode(id, "UTF-8")
         val snapshot = runCatching { client.rest("GET", client.withProfile("/api/sessions/$enc/mutation-snapshot", owner), dashboard = this.owner.dashboard).obj() }.getOrNull()
         currentCoroutineContext().ensureActive()
-        check(valid())
+        check(valid() && permitted())
         val identity = snapshot?.num("runtime_revision")?.takeIf { it >= 0 }?.let { rev ->
             buildMap {
                 put("request_id", UUID.randomUUID().toString())

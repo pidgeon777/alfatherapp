@@ -258,6 +258,52 @@ class DrawerSurfaceTest {
         assertTrue(chats.eligible().isEmpty())
     }
 
+    @Test fun v3UnknownPrincipalCannotUseStaleOrReinsertedRows() {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        intercept { calls += it.method; "{}" }
+        chats.sessions += stored
+        graph.store.oauthTokens = """{"access_token":"fixture"}"""
+        chats.clear()
+        assertNull(graph.drawerOwner())
+        assertTrue(graph.store.hasCredentials)
+        chats.toggleStar(stored); chats.markUnread(stored)
+        chats.sessions += stored.copy()
+        chats.delete(stored); chats.rename(stored, "Stale")
+        chats.setPinned(chats.sessions.single(), true)
+        settle()
+        assertTrue(calls.toString(), calls.isEmpty())
+        assertFalse(chats.isStarred(stored)); assertFalse(chats.isUnread(stored))
+        assertEquals(stored, chats.sessions.single())
+    }
+
+    @Test fun v3RemovedDuringSnapshotCannotBeMutated() = removedDuringSnapshot { it.delete(stored) }
+
+    @Test fun v3OptimisticPinDoesNotAuthorizeAnAbsentRow() = removedDuringSnapshot { it.setPinned(stored, true) }
+
+    private fun removedDuringSnapshot(change: (ChatsState) -> Unit) {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        intercept {
+            calls += it.method
+            if (it.method == "GET") release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            "{}"
+        }
+        chats.sessions += stored
+        try {
+            change(chats)
+            awaitUi { calls.contains("GET") }
+            chats.sessions.clear()
+        } finally { release.countDown() }
+        val http = graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.get(graph.client) as okhttp3.OkHttpClient
+        awaitUi { http.dispatcher.runningCallsCount() == 0 }
+        settle()
+        assertEquals(listOf("GET"), calls.toList())
+    }
+
     @Test fun v3ScopedPinAndArchiveSendOnlyToChosenProfile() {
         show(true) { Sidebar(graph) {} }
         val requests = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
