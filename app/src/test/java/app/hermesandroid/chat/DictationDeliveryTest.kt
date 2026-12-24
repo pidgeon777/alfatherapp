@@ -5,6 +5,8 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import app.hermesandroid.AppGraph
 import app.hermesandroid.sessions.Stage
+import app.hermesandroid.sessions.SessionRow
+import app.hermesandroid.sessions.Filter
 import app.hermesandroid.HermesApp
 import app.hermesandroid.login.ConnectionAttempt
 import app.hermesandroid.login.ConnectionForm
@@ -60,6 +62,69 @@ class DictationDeliveryTest {
         graph.client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
             .invoke(graph.client, """{"id":${frame["id"]},"$key":$result}""")
         looper.idle()
+    }
+
+    private fun incoming(text: String) {
+        graph.client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
+            .invoke(graph.client, text)
+        looper.idle()
+    }
+
+    private fun emit(type: String, data: String, runtime: String = "R") =
+        incoming("""{"method":"event","params":{"type":"$type","session_id":"$runtime","payload":$data}}""")
+
+    private fun attachShared(profile: String, requests: String = "[]") {
+        chat.open("S", profile, profile); looper.idle()
+        reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","info":{"profile_name":"$profile"},"running":false,"open_requests":$requests}""")
+        assertEquals("R", chat.runtimeId)
+        assertEquals(profile, chat.pickerProfile)
+    }
+
+    @Test fun mergedRequestsFollowAttestedProfileThroughAnswerAndCancellation() {
+        connect()
+        val chats = graph.chats
+        val row = SessionRow("S", "Global", null, 1.0, "chat", false)
+        val foreign = row.copy(profile = "helper", title = "Foreign")
+        chats.sessions.addAll(listOf(row, foreign))
+        val ask = """[{"id":"ask","method":"approval","params":{"session_id":"R"}}]"""
+        attachShared("helper", ask)
+        val first = chat.requests.single()
+        chats.applyFilter(Filter.Approval)
+        assertEquals(listOf(foreign), chats.eligible())
+        emit("approval.cancelled", """{"profile":"default"}""")
+        assertSame(first, chat.requests.single())
+        chat.answerApproval(first, "once")
+        assertEquals("once", frames.single { it.str("id") == "ask" }["result"]!!.jsonObject.str("choice"))
+        assertTrue(chats.eligible().isEmpty())
+        incoming("""{"id":"next","method":"approval","params":{"session_id":"R","profile_name":"helper"}}""")
+        assertEquals("next", chat.requests.single().id)
+        emit("request.cancel", """{"id":"next","profile_name":"helper"}""")
+        assertTrue(chat.requests.isEmpty())
+        assertEquals("default", graph.profile)
+    }
+
+    @Test fun mergedRequestsRejectRetainedCallbacksAndContradictoryScopes() {
+        connect()
+        val ask = """[{"id":"same","method":"approval","params":{"session_id":"R"}}]"""
+        attachShared("helper", ask)
+        val held = chat.requests.single()
+        attachShared("default")
+        assertTrue(chat.requests.isEmpty())
+        attachShared("default", ask)
+        val current = chat.requests.single()
+        assertNotSame(held, current)
+        chat.answerApproval(held, "once")
+        chat.answerClarify(held, mapOf("q" to "no"), true); looper.idle()
+        assertTrue(calls("clarify.lock").isEmpty())
+        assertFalse(frames.any { it.str("id") == "same" })
+        emit("request.cancel", """{"id":"same","profile":"helper"}""")
+        assertSame(current, chat.requests.single())
+        emit("approval.cancelled", """{"profile":"default"}""")
+        assertTrue(chat.requests.isEmpty())
+        attachShared("helper", """[{"id":"bad","method":"approval","params":{"session_id":"R","profile":"default"}}]""")
+        assertTrue(chat.requests.isEmpty())
+        incoming("""{"id":"bad2","method":"approval","params":{"session_id":"R","profile_name":"helper","profile":"default"}}""")
+        assertTrue(chat.requests.isEmpty())
     }
 
     @Test fun drawerTracksCaptureSttAndReceiptOnlyAtTheOriginalAddress() {

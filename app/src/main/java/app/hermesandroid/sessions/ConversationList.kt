@@ -176,7 +176,7 @@ private fun ChatsState.counts(profile: String, waiting: Set<String>, stars: Set<
         add(Filter.All)
         if (isStarred(row, stars)) add(Filter.Starred)
         if (isUnread(row)) add(Filter.Unread)
-        if ((row.profile ?: profile) == profile && (row.id in waiting || running[row.id] == "waiting")) add(Filter.Approval)
+        if (awaiting(row, waiting)) add(Filter.Approval)
         if (phase(row).isWorking()) add(Filter.Running)
         if (row.source.startsWith("voice")) add(Filter.Voice)
         if (row.source != "voice") add(Filter.Source(row.source))

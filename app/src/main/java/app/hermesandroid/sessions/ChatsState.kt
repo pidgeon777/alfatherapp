@@ -583,10 +583,23 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     }
 
     internal fun waitingIds(): Set<String> = graph.requests.mapNotNullTo(hashSetOf()) { request ->
+        request.binding?.let { b ->
+            if (b.profile != owner.profile || b.epoch != graph.connectedEpoch || !bound()) return@mapNotNullTo null
+            if (b.stored != null) return@mapNotNullTo b.stored
+        }
         val params = request.params
         if (listOf("profile_name", "profile").any { it in params && params.wireText(it) != owner.profile }) return@mapNotNullTo null
         val id = params.wireText("session_id") ?: return@mapNotNullTo null
         live.stored(id) ?: id
+    }
+
+    internal fun awaiting(row: SessionRow, waiting: Set<String>): Boolean {
+        val profile = row.address().first
+        if (profile == owner.profile) return row.id in waiting || running[row.id] == "waiting"
+        return graph.requests.any { request ->
+            val b = request.binding ?: return@any false
+            b.profile == profile && b.stored == row.id && b.epoch == graph.connectedEpoch && bound()
+        }
     }
 
     /** The chats the list shows: the Pulse chat lives behind the Pulse page instead. */
@@ -601,7 +614,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 Filter.All, Filter.Archived, Filter.Scheduled -> true
                 Filter.Starred -> isStarred(row)
                 Filter.Unread -> isUnread(row)
-                Filter.Approval -> row.address().first == owner.profile && (row.id in waiting || running[row.id] == "waiting")
+                Filter.Approval -> awaiting(row, waiting)
                 Filter.Running -> phase(row).isWorking()
                 Filter.Voice -> row.source.startsWith("voice")
                 is Filter.Source -> row.source == f.name

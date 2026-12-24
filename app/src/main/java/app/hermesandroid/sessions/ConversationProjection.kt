@@ -208,7 +208,7 @@ internal fun ChatsState.conversation(row: SessionRow, profile: String, waiting: 
         else -> Stage.Ready
     }
     return ConversationItem(row, local, stage, liveModel(row), reception(row),
-        owner == profile && (row.id in waiting || phase == "waiting"), isUnread(row), isStarred(row, stars))
+        awaiting(row, waiting), isUnread(row), isStarred(row, stars))
 }
 
 internal fun ordered(items: List<ConversationItem>, controls: ConversationControls, options: ConversationOptions): List<ConversationItem> {

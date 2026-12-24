@@ -330,7 +330,7 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
                             }
                             return
                         }
-                        SidebarRow(s,chat,chat.id in waiting && (chat.profile ?: profile) == profile,{ dialog=it },
+                        SidebarRow(s,chat,s.awaiting(chat, waiting),{ dialog=it },
                             entry,appearance,details[key] == true,{ val wasOpen = details[key] == true; details.clear(); if (!wasOpen) details[key] = true },
                             graph.chat.storedId == chat.id && (graph.chat.chatProfile ?: profile) == (chat.profile ?: profile),
                             (chat.profile ?: profile) == profile && connected, { delegate.Branch(chat) }) { open(chat.id,chat.title,chat.profile) }

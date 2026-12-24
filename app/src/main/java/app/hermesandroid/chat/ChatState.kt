@@ -561,7 +561,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private fun scoped(path: String) = client.withProfile(path, chatProfile ?: graph.profile)
 
     /** Approvals / questions that belong to this chat. */
-    val requests get() = graph.requests.filter { it.params.str("session_id").let { s -> s == null || s == runtimeId } }
+    val requests get() = graph.requests.filter(graph::chatRequest)
+
+    internal fun requestBinding(): ServerRequest.Binding? {
+        val runtime = runtimeId ?: return null
+        val stored = storedId ?: return null
+        val profile = attachedTitleProfile(runtime, stored) ?: return null
+        return ServerRequest.Binding(profile, stored, runtime, attachedEpoch, opened)
+    }
 
     init {
         graph.listen(::onEvent)
@@ -846,7 +853,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             attestDelegation(r)
             running = r.bool("running") ?: false
             applyInfo(info, acceptInfoUsage = confirmed)
-            graph.adoptOpenRequests(r["open_requests"] as? JsonArray)
+            if (confirmed && listOf(r, info).filterNotNull().all { data ->
+                    listOf("profile", "profile_name").all { it !in data || data.str(it) == pickerProfile }
+                }) requestBinding()?.let { graph.adoptOpenRequests(r["open_requests"] as? JsonArray, it) }
             afterAttach()
         } catch (e: CancellationException) {
             throw e
@@ -1704,10 +1713,11 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
         viewScope.launch {
             for ((qid, answer) in answers) {
+                if (!graph.chatRequest(r)) return@launch
                 runCatching { rpc("clarify.lock", buildJsonObject { put("request_id", r.id); put("question_id", qid); put("answer", answer) }) }
                     .onFailure { if (isActive) addSystem(tr(R.string.chatstate_answer_failed, it.message.toString()), error = true); return@launch }
             }
-            graph.requests.remove(r)
+            graph.requests.removeAll { it === r }
         }
     }
 

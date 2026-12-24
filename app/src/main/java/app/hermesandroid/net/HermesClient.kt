@@ -54,7 +54,10 @@ class HttpError(val code: Int, message: String, val word: String? = null) : IOEx
 class RpcException(val code: Int, message: String) : Exception(message)
 
 data class HermesEvent(val type: String, val sessionId: String, val payload: JsonObject)
-data class ServerRequest(val id: String, val method: String, val params: JsonObject)
+data class ServerRequest(val id: String, val method: String, val params: JsonObject, val binding: Binding? = null) {
+    // Local provenance only. Never serialize this into a response.
+    data class Binding(val profile: String, val stored: String?, val runtime: String?, val epoch: Int, val opened: Int?)
+}
 
 data class RpcReply(val id: Int, val result: JsonElement, val error: RpcException?)
 

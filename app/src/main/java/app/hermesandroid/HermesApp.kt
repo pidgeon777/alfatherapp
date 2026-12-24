@@ -1,5 +1,7 @@
 package app.hermesandroid
 
+import app.hermesandroid.sessions.wireText
+
 import android.app.Application
 import app.hermesandroid.route.*
 import android.content.Context
@@ -524,8 +526,12 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
 
     private fun onEvent(e: HermesEvent) {
         when (e.type) {
-            "request.cancel" -> requests.removeAll { it.id == e.payload.str("id") }
-            "approval.cancelled" -> requests.removeAll { it.method == "approval" && it.params.str("session_id") == e.sessionId }
+            "request.cancel", "approval.cancelled" -> requests.removeAll { r ->
+                val b = r.binding ?: return@removeAll false
+                if (!matchesRequest(e.payload, b) || e.sessionId.isNotBlank() && e.sessionId != b.runtime) return@removeAll false
+                if (e.type == "request.cancel") r.id == e.payload.wireText("id")
+                else r.method == "approval" && b.runtime == e.sessionId
+            }
         }
         listeners.forEach { it(e) }
     }
@@ -540,29 +546,74 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
         }
     }
 
-    private fun onServerRequest(r: ServerRequest) {
+    private fun matchesRequest(p: kotlinx.serialization.json.JsonObject, b: ServerRequest.Binding) =
+        listOf("profile", "profile_name").all { it !in p || p.wireText(it) == b.profile } &&
+            ("session_id" !in p || b.runtime != null && p.wireText("session_id") == b.runtime) &&
+            ("stored_session_id" !in p || b.stored != null && p.wireText("stored_session_id") == b.stored)
+
+    private fun onServerRequest(r: ServerRequest, resumed: ServerRequest.Binding? = null) {
         invalidateForeignRequests()
-        if (r.method == "approval") r.params.str("session_id")?.let { sid -> liveCall.approvalArrived(sid, r.params.str("description") ?: r.params.str("command") ?: "${app.hermesandroid.ui.shell.defaultProfileTitle} is asking for permission.") }
         when {
-            r.method in ANSWERED -> if (requests.none { it.id == r.id }) requests += r
+            r.method in ANSWERED -> {
+                if (requestOwner == null || r.id.isBlank()) return
+                val runtime = r.params.wireText("session_id")
+                val b = resumed ?: if (runtime != null && chatLoaded.isInitialized() && chat.runtimeId == runtime) {
+                    chat.requestBinding() ?: return
+                } else ServerRequest.Binding(profile, null, runtime, connectedEpoch, null)
+                if (!matchesRequest(r.params, b)) return
+                // Replies carry only the request ID. Never leave two answerable copies.
+                val old = requests.firstOrNull { it.id == r.id }
+                if (old != null) {
+                    if (old.binding == b) return
+                    requests.remove(old)
+                    if (resumed == null) return
+                }
+                requests += r.copy(binding = b)
+                if (r.method == "approval" && b.profile == profile && runtime != null) {
+                    liveCall.approvalArrived(runtime, r.params.str("description") ?: r.params.str("command") ?: "${app.hermesandroid.ui.shell.defaultProfileTitle} is asking for permission.")
+                }
+            }
             r.method in WINDOW_METHODS -> if (client.declinesNotShown) client.replyError(r.id, 4404, "not shown on this client")
             // Anything unanswered makes the agent wait out its deadline, so decline at once.
             else -> client.replyError(r.id, -32601, "no handler for server request: ${r.method}")
         }
     }
 
+    internal fun currentRequest(r: ServerRequest): Boolean = requestOwner != null && requestOwner == drawerOwner() &&
+        r.binding?.epoch == connectedEpoch && requests.any { it === r } && client.connected.value &&
+        client.authenticatedOrigin?.let { client.matchesOrigin(it) } == true
+
+    internal fun chatRequest(r: ServerRequest): Boolean {
+        val b = r.binding ?: return false
+        if (!currentRequest(r) || b.profile != chat.pickerProfile) return false
+        if (b.opened != null) return b == chat.requestBinding()
+        return b.runtime == null || b.runtime == chat.runtimeId && chat.requestBinding() != null
+    }
+
     fun answer(r: ServerRequest, result: kotlinx.serialization.json.JsonObject) {
         invalidateForeignRequests()
-        if (requests.none { it === r }) return
+        if (!chatRequest(r)) return
+        sendAnswer(r, result)
+    }
+
+    internal fun voiceRequest(r: ServerRequest) = r.method == "approval" && r.binding?.profile == profile &&
+        currentRequest(r) && (r.binding.opened == null || chatRequest(r))
+
+    internal fun answerVoice(r: ServerRequest, result: kotlinx.serialization.json.JsonObject) {
+        if (voiceRequest(r)) sendAnswer(r, result)
+    }
+
+    private fun sendAnswer(r: ServerRequest, result: kotlinx.serialization.json.JsonObject) {
         client.reply(r.id, result)
         requests.remove(r)
     }
 
     /** Re-deliver requests a resumed session reports as still open. */
-    fun adoptOpenRequests(open: JsonArray?) {
+    fun adoptOpenRequests(open: JsonArray?, resumed: ServerRequest.Binding? = null) {
         open.orEmpty().mapNotNull { it.obj() }.forEach { req ->
-            val id = req.str("id") ?: return@forEach
-            onServerRequest(ServerRequest(id, req.str("method").orEmpty(), req["params"].obj() ?: EMPTY_OBJECT))
+            val id = req.wireText("id") ?: return@forEach
+            if (resumed != null && !matchesRequest(req, resumed)) return@forEach
+            onServerRequest(ServerRequest(id, req.str("method").orEmpty(), req["params"].obj() ?: EMPTY_OBJECT), resumed)
         }
     }
 

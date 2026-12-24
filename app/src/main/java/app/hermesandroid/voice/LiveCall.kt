@@ -583,11 +583,10 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
             "answer_approval" -> {
                 val job = jobs.firstOrNull { it.n.toString() == call.args["job"] }
                 // A call about an approval names the chat by another id than the request: one waiting approval is that one.
-                val req = job?.let { j -> graph.requests.firstOrNull { it.method == "approval" && it.params.str("session_id") == j.sessionId } }
-                    ?: graph.requests.filter { it.method == "approval" }.singleOrNull()
+                val req = graph.requests.singleOrNull { graph.voiceRequest(it) && (job == null || it.binding?.runtime == job.sessionId) }
                 if (req == null) { respond(call, "error" to "That job isn't waiting for any approval."); return }
                 val choice = if (call.args["choice"] == "deny") "deny" else "once"
-                graph.answer(req, buildJsonObject { put("choice", choice) })
+                graph.answerVoice(req, buildJsonObject { put("choice", choice) })
                 respond(call, "status" to if (choice == "deny") "denied" else "approved")
             }
             "web_search" -> {
