@@ -295,10 +295,38 @@ class DictationDeliveryTest {
         assertEquals(row, graph.chats.sessions.single())
     }
 
+    @Test @Config(qualifiers = "it") fun replayAfterReopeningTextChat() = replayAfterStart(false, reopen = true)
+    @Test @Config(qualifiers = "it") fun replayAfterReopeningVoiceChat() = replayAfterStart(true, reopen = true)
+    @Test @Config(qualifiers = "it") fun replayAfterBackgroundCompletion() = replayAfterStart(false, reopen = true, background = true)
+
+    @Test fun legacyReceptionIsIndependentForAnotherStoredChatAndSocket() {
+        connect(); attachShared("default")
+        fun complete(sid: String) {
+            emit("session.info", """{"stored_session_id":"$sid"}""")
+            emit("message.start", """{"turn_id":"$sid-${graph.connectedEpoch}"}""")
+            // Reopening S can restore the first socket's reply from the history cache.
+            fun replies() = chat.messages.count { it.role == Role.Assistant && it.text == "same" }
+            val before = replies()
+            emit("message.complete", """{"text":"same","status":"complete"}""")
+            assertFalse(chat.running)
+            assertNull(graph.chats.currentTurn(SessionRow(sid, sid, null, 1.0, "chat", false)))
+            assertEquals(before + 1, replies())
+        }
+        val chats = graph.chats
+        complete("S")
+        chat.open("T", "T"); looper.idle()
+        reply(calls("session.resume").last(), """{"session_id":"R","resumed":"T","running":false}""")
+        complete("T")
+        chat.close(); graph.client.connected.value = false; looper.idle()
+        connect(epoch = 2); attachShared("default")
+        assertNull(chats.currentTurn(SessionRow("S", "S", null, 1.0, "chat", false)))
+        complete("S")
+    }
+
     @Test @Config(qualifiers = "it") fun anonymousReplayAfterTextStartNeedsCorrelatedProof() = replayAfterStart(false)
     @Test @Config(qualifiers = "it") fun anonymousReplayAfterVoiceStartNeedsCorrelatedProof() = replayAfterStart(true)
 
-    private fun replayAfterStart(voice: Boolean) {
+    private fun replayAfterStart(voice: Boolean, reopen: Boolean = false, background: Boolean = false) {
         connect(); attachShared("default")
         val chats = graph.chats
         val row = SessionRow("S", "Global", null, 1.0, "chat", false)
@@ -306,9 +334,19 @@ class DictationDeliveryTest {
         emit("session.info", """{"stored_session_id":"S"}""")
         emit("message.start", """{"turn_id":"A"}""")
         val anonymous = """{"text":"same","status":"complete"}"""
+        fun leave() {
+            chat.open("T", "Other"); looper.idle()
+            reply(calls("session.resume").last(), """{"session_id":"other","resumed":"T","running":false}""")
+            assertEquals("other", chat.runtimeId)
+        }
+        if (background) leave()
         emit("message.complete", anonymous)
         val first = requireNotNull(chats.reception(row))
         assertFalse(chat.running)
+        if (reopen) {
+            if (!background) leave()
+            attachShared("default")
+        }
         if (voice) {
             sendDictation("B")
             reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":false}""")
@@ -320,6 +358,7 @@ class DictationDeliveryTest {
         emit("message.start", """{"turn_id":"B"}""")
         val active = requireNotNull(chats.currentTurn(row))
         val before = chat.messages.toList()
+        val priorReplies = before.count { it.role == Role.Assistant && it.text == "same" }
         emit("message.complete", anonymous)
         assertSame(active, chats.currentTurn(row))
         assertTrue(chat.running)
@@ -342,7 +381,8 @@ class DictationDeliveryTest {
         assertNotEquals("Esito non confermato", chat.statusText)
         val last = requireNotNull(chats.reception(row))
         emit("message.complete", real); emit("message.complete", anonymous)
-        assertEquals(2, chat.messages.count { it.role == Role.Assistant && it.text == "same" })
+        if (!reopen) assertEquals(1, priorReplies)
+        assertEquals(priorReplies + 1, chat.messages.count { it.role == Role.Assistant && it.text == "same" })
         assertEquals(last, chats.reception(row))
         assertEquals(listOf(submit), finalCalls())
     }

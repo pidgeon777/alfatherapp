@@ -127,6 +127,10 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     internal fun reception(row: SessionRow): Double? = listOfNotNull(row.lastReceived,
         live.receipts[row.id].takeIf { row.address().first == owner.profile }).maxOrNull()
     internal fun currentTurn(row: SessionRow) = live.turn(row.id)
+    internal fun ambiguousTerminal(event: app.hermesandroid.net.HermesEvent, profile: String, stored: String?): Boolean {
+        ensureOwner()
+        return live.legacy.ambiguous(event, profile, stored, graph.connectedEpoch)
+    }
     internal fun isStreaming(row: SessionRow) = row.address().first == owner.profile && live.streaming[row.id] == true
     internal fun phase(row: SessionRow): String? {
         val runtime = running[row.id].takeIf { row.address().first == owner.profile }
@@ -240,7 +244,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 else -> {
                     if (owner.dashboard != graph.activeDashboard || owner.profile != graph.profile) return@listen
                     if (event.type !in TOKEN_EVENTS) ensureOwner()
-                    live.event(event, owner.profile, graph.foreignRuntime)
+                    live.event(event, owner.profile, graph.foreignRuntime, graph.connectedEpoch)
                     when (event.type) {
                         "subagent.start", "subagent.complete", "background.complete" -> requestLive()
                         "message.complete" -> scheduleCatalog()

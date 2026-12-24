@@ -11,9 +11,14 @@ import kotlinx.serialization.json.intOrNull
 
 /** No transcript content in replay fences. Idle is not an identity and an ACK is not a terminal. */
 internal class LegacyTerminals {
-    private val seen = mutableSetOf<Pair<String, String>>()
+    private data class Scope(val profile: String, val stored: String?, val runtime: String, val kind: String)
+    private var epoch = 0
+    private val seen = mutableMapOf<Scope, Any>()
     fun clear() = seen.clear()
-    fun ambiguous(runtime: String, payload: kotlinx.serialization.json.JsonObject): Boolean {
+    fun ambiguous(event: HermesEvent, profile: String, stored: String?, socket: Int): Boolean {
+        val delivery = event.terminalDelivery ?: return false
+        if (epoch != socket) { clear(); epoch = socket }
+        val payload = event.payload
         if (payload.wireText("turn_id") != null || payload.wireText("submission_id") != null ||
             payload.wireText("completion_id") != null) return false
         val kind = when (payload.wireText("status")) {
@@ -21,7 +26,7 @@ internal class LegacyTerminals {
             "interrupted", "cancelled", "canceled", "stopped" -> "stopped"
             else -> "finished"
         }
-        return !seen.add(runtime to kind)
+        return seen.getOrPut(Scope(profile, stored, event.sessionId, kind)) { delivery } !== delivery
     }
 }
 
@@ -41,7 +46,7 @@ internal class SessionListLive(
         val uncertain = androidx.compose.runtime.mutableStateOf(false)
         fun matches(turn: String?, send: String?) = turn != null && id == turn || send != null && submission == send
     }
-    private val legacy = LegacyTerminals()
+    val legacy = LegacyTerminals()
     private val turns = mutableStateMapOf<String, Turn>()
     fun turn(id: String) = turns[id]
     private val retired = mutableMapOf<String, LinkedHashSet<String>>()
@@ -76,7 +81,7 @@ internal class SessionListLive(
     fun disconnect() {
         generation++; version++
         phases.clear(); runtimes.clear(); delegates.clear(); events.clear(); models.clear()
-        streaming.clear(); receipts.clear(); turns.clear()
+        streaming.clear(); receipts.clear(); turns.clear(); legacy.clear()
     }
 
     private fun unavailable() { phases.clear(); runtimes.clear(); streaming.clear(); turns.clear() }
@@ -126,7 +131,7 @@ internal class SessionListLive(
         delegates.keys.retainAll(next.keys); delegates.putAll(next)
     }
 
-    fun event(e: HermesEvent, profile: String, foreignRuntime: String? = null) {
+    fun event(e: HermesEvent, profile: String, foreignRuntime: String? = null, epoch: Int = 0) {
         val p = e.payload
         if (("profile_name" in p && p.wireText("profile_name") != profile) || ("profile" in p && p.wireText("profile") != profile)) return
         val runtime = if (e.type == "session.info" || e.type == "session.reclaimed")
@@ -206,7 +211,7 @@ internal class SessionListLive(
                 if (terminal && previous == null && !phases[id].isWorking() && (completion == null || e.type == "message.done")) return
                 if (terminal) {
                     if (previous?.uncertain?.value == true && !previous.matches(turnId, submission)) return
-                    if (legacy.ambiguous(runtime, p)) {
+                    if (legacy.ambiguous(e, profile, id, epoch)) {
                         previous?.uncertain?.value = true
                         return
                     }

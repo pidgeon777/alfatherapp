@@ -53,7 +53,10 @@ import okio.ByteString
 class HttpError(val code: Int, message: String, val word: String? = null) : IOException(message)
 class RpcException(val code: Int, message: String) : Exception(message)
 
-data class HermesEvent(val type: String, val sessionId: String, val payload: JsonObject)
+data class HermesEvent(val type: String, val sessionId: String, val payload: JsonObject) {
+    // Both listeners receive the same delivery. A replay, even byte-identical, is a new delivery.
+    internal val terminalDelivery = if (type == "message.complete" || type == "message.done") Any() else null
+}
 data class ServerRequest(val id: String, val method: String, val params: JsonObject, val binding: Binding? = null) {
     // Local provenance only. Never serialize this into a response.
     data class Binding(val profile: String, val stored: String?, val runtime: String?, val epoch: Int, val opened: Int?)

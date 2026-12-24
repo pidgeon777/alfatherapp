@@ -1847,7 +1847,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 if (e.type == "message.done" && !replyCursor.uncertain) return
                 if (listOf("profile_name", "profile").any { it in p && p.str(it) != pickerProfile } ||
                     "stored_session_id" in p && p.str("stored_session_id") != storedId) return
-                if (!replyCursor.acceptTerminal(e.sessionId, p, running)) return
+                if (!replyCursor.acceptTerminal(p, running) { graph.chats.ambiguousTerminal(e, pickerProfile, storedId) }) return
                 val hadGap = replyCursor.gap
                 livePlan?.accepting = false
                 if (contextBinding() != null) acceptUsage(p["usage"].obj())
