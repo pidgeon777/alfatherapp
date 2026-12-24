@@ -51,6 +51,7 @@ data class SessionRow(
     val treeCandidateParent: String? = null,
     val hasStoredTitle: Boolean = true,
     val lastReceived: Double? = null,
+    val createdAt: Double? = null,
 ) {
     fun matchesDrawerTitle(query: String) = hasStoredTitle && title.contains(query, ignoreCase = true)
 }
@@ -348,6 +349,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 if (!valid() || request != pageRequest || host != graph.delegateHost()) return@launch
                 delegateCatalogHost = host
                 val next = rows.distinctBy { it.address() }.withPending()
+                val continuing = deletes.values.filter { ticket -> sessions.any { it === ticket.current } }
                 // A timestamp/title edit in a stable ordering touches just the affected slot.
                 if (sessions.size == next.size) next.forEachIndexed { index, row ->
                     if (sessions[index] != row) sessions[index] = row
@@ -363,6 +365,9 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                         } else if (sessions[index] != row) sessions[index] = row
                     }
                 } else if (sessions != next) { sessions.clear(); sessions.addAll(next) }
+                continuing.forEach { ticket ->
+                    ticket.advance(sessions.singleOrNull { it.address() == ticket.key })
+                }
                 if (filter == Filter.All) app.hermesandroid.sharesheet.publishChatShortcuts(context, listed, graph.profile, graph.store.activeId)
                 hasMore = more
                 seedSeen(rows, initial = !catalogInitialized)
@@ -678,8 +683,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     private val renames = mutableMapOf<Pair<String, String>, Rename>()
 
     private fun showName(address: Pair<String, String>, name: Name) {
-        val i = sessions.indexOfFirst { it.address() == address }
-        if (i >= 0) sessions[i] = sessions[i].copy(title = name.title, hasStoredTitle = name.stored)
+        replace(address) { it.copy(title = name.title, hasStoredTitle = name.stored) }
     }
 
     fun rename(row: SessionRow, title: String) {
@@ -713,12 +717,39 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         }
     }
 
+    // Transfer a pending deletion only along a continuous catalog publication or a local
+    // metadata edit. A later insertion with the same profile and SID gets no such transfer.
+    private inner class DeleteTicket(row: SessionRow) {
+        val key = row.address()
+        val binding = revision
+        var current: SessionRow? = row
+            private set
+        fun advance(next: SessionRow?) {
+            val old = current ?: return
+            current = next?.takeIf { it.address() == key && it.source == old.source &&
+                it.createdAt == old.createdAt && !it.treeHistoryOnly }
+        }
+        fun validTarget(): Boolean {
+            val target = current ?: return false
+            return revision == binding && deletes[key] === this && accepts(target) &&
+                sessions.none { it.address() == key && it !== target }
+        }
+    }
+    private val deletes = mutableMapOf<Pair<String, String>, DeleteTicket>()
+
     fun delete(row: SessionRow) = act(R.string.chatsstate_delete_failed) {
         if (!accepts(row)) return@act
-        mutate(row, null)
-        if (!valid() || !accepts(row)) return@act
-        sessions.removeAll { it.address() == row.address() }
-        if (graph.chat.storedId == row.id && (graph.chat.chatProfile ?: owner.profile) == row.address().first) graph.chat.close()
+        val ticket = DeleteTicket(row)
+        if (ticket.key in deletes) return@act
+        deletes[ticket.key] = ticket
+        try {
+            mutate(row, null, ticket)
+            if (!valid() || !ticket.validTarget()) return@act
+            sessions.removeAll { it === ticket.current }
+            if (graph.chat.storedId == row.id && (graph.chat.chatProfile ?: owner.profile) == ticket.key.first) graph.chat.close()
+        } finally {
+            if (deletes[ticket.key] === ticket) deletes.remove(ticket.key)
+        }
     }
 
     // workspace.move is scoped to the current project/profile, never a merged foreign row.
@@ -751,20 +782,22 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     private fun replace(id: Pair<String, String>, f: (SessionRow) -> SessionRow?) {
         val i = sessions.indexOfFirst { it.address() == id }
         if (i < 0) return
-        val r = f(sessions[i])
+        val before = sessions[i]
+        val r = f(before)
         if (r == null) sessions.removeAt(i) else sessions[i] = r
+        deletes[id]?.takeIf { it.current === before }?.advance(if (r == null) null else sessions[i])
     }
 
     /** The helper bot a chat belongs to, when it isn't the active profile (its row says so). */
     fun botOf(row: SessionRow): String? = row.profile?.takeIf { it != graph.profile }?.let { app.hermesandroid.ui.shell.profileTitle(it) }
 
     /** In the chat's own profile: a bot's chat lives in that bot's state.db. */
-    private suspend fun mutate(row: SessionRow, body: JsonObject?) {
+    private suspend fun mutate(row: SessionRow, body: JsonObject?, deletion: DeleteTicket? = null) {
         val id = row.id
         val owner = row.address().first
         val key = owner to id
         val removal = pending[key]?.takeIf { body?.bool("archived") != null && it(row) == null }
-        fun permitted() = mayContinue(key) || (removal != null && pending[key] === removal && canMutate() &&
+        fun permitted() = if (body == null) deletion?.validTarget() == true else mayContinue(key) || (removal != null && pending[key] === removal && canMutate() &&
             sessions.none { it.address() == key } && lanes.none { lane -> lane.sessions.any { it.address() == key } })
         try {
             mutateOnce(id, body, owner, ::permitted)
@@ -931,6 +964,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 delegateParent(s), s.wireText("end_reason"), treeCandidateParent(s),
                 !s.str("title").isNullOrBlank(),
                 s.num("last_received_at")?.takeIf { it.isFinite() && it > 0 }?.let { if (it > 4e10) it / 1000 else it },
+                (s.num("created_at") ?: s.num("started_at"))?.takeIf { it.isFinite() && it > 0 }?.let { if (it > 4e10) it / 1000 else it },
             )
         }
 

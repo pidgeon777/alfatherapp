@@ -330,6 +330,55 @@ class DrawerSurfaceTest {
         assertEquals(2, requests.count { it.method == "PATCH" })
     }
 
+    @Test fun v3DeleteTitleDuringSnapshot() = heldDelete("GET", "title")
+    @Test fun v3DeleteTitleDuringResponse() = heldDelete("DELETE", "title")
+    @Test fun v3DeleteReplacementDuringSnapshot() = heldDelete("GET", "replace")
+    @Test fun v3DeleteReplacementDuringResponse() = heldDelete("DELETE", "replace")
+    @Test fun v3DeleteOwnerChangesDuringSnapshot() = heldDelete("GET", "owner")
+    @Test fun v3DeleteReadOnlyDuringResponse() = heldDelete("DELETE", "delegate")
+
+    private fun heldDelete(hold: String, change: String) {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        intercept { req ->
+            if (req.url.encodedPath.endsWith("mutation-snapshot") || req.method == "DELETE") {
+                calls += req.method
+                if (req.method == hold) release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            "{}"
+        }
+        chats.sessions.addAll(listOf(stored, other))
+        graph.chat.open("S", stored.title)
+        try {
+            chats.delete(stored)
+            awaitUi { hold in calls }
+            when (change) {
+                "title" -> {
+                    push("session.title", """{"session_id":"S","profile":"default","title":"Changed"}""")
+                    assertEquals("Changed", chats.sessions.first().title)
+                }
+                "replace" -> { chats.sessions.removeAt(0); chats.sessions.add(0, stored.copy(title = "New lifetime")) }
+                "delegate" -> chats.sessions[0] = stored.copy(source = "subagent", delegateParentId = "P")
+                "owner" -> graph.store.username = "different"
+            }
+        } finally { release.countDown() }
+        val http = graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.get(graph.client) as okhttp3.OkHttpClient
+        awaitUi { http.dispatcher.runningCallsCount() == 0 }
+        settle()
+        assertEquals(if (hold == "DELETE" || change == "title") listOf("GET", "DELETE") else listOf("GET"), calls.toList())
+        if (change == "owner") return
+        assertTrue(other in chats.sessions)
+        if (change == "title") {
+            assertEquals(listOf(other), chats.sessions.toList())
+            assertFalse(graph.chat.isOpen)
+        } else {
+            assertEquals(2, chats.sessions.size)
+            assertEquals("S", graph.chat.storedId)
+        }
+    }
+
     @Test fun v3ScopedDeleteDoesNotCloseOrRemoveSibling() {
         show(true) { Sidebar(graph) {} }
         val deletes = java.util.concurrent.CopyOnWriteArrayList<String>()
