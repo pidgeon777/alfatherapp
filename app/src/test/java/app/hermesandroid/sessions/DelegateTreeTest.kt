@@ -47,6 +47,34 @@ class DelegateTreeTest {
         assertEquals(listOf(child), drawer(page).project(listOf(page.first(), page.last())).tree!!.children[root])
     }
 
+    @Test fun liveBridgeAndPagedParentRenderGrandchildExactlyOnce() {
+        val p = DelegateKey.stored(host, "worker", "P")
+        val c = p.copy(id = "C")
+        val n = p.copy(id = "N")
+        val event = DelegateRecord("handle", null, 0, "C", "child")
+        val parent = row("P")
+        val child = row("C", "P")
+        val grand = row("N", "C")
+        val other = row("C", profile = "other")
+        val catalog = listOf(parent, grand, other)
+        for (page in listOf(catalog, catalog + child)) {
+            val tree = buildDelegateTree(host, page, p, listOf(event, event))
+            var history: Pair<DelegateKey, DelegateKey>? = null
+            val drawer = DelegateDrawer(tree, page, host, setOf(p, c), {}, { k, owner -> history = k to owner },
+                DelegateBinding(p, "R", 1, 1), true, false, false, false, false, false, {})
+            fun visible(d: DelegateDrawer) = d.roots.flatMap { d.tree!!.flatten(d.key(it)!!, d.expanded) }.map { it.first }
+            val all = drawer.project(page)
+            assertEquals(listOf(parent, other), all.roots)
+            assertEquals(listOf(p, c, n, c.copy(profile = "other")), visible(all))
+            assertEquals(listOf(p, c, c.copy(profile = "other")), visible(all.copy(expanded = setOf(p))))
+            val hit = drawer.project(page.filter { it.matchesDrawerTitle("N") }, includeLive = false)
+            assertEquals(listOf(n), visible(hit)); hit.historyAction(grand)!!.invoke()
+            assertEquals(n to c, history)
+            assertEquals(listOf(n), visible(drawer.project(listOf(grand))))
+            assertEquals(listOf(p, n), visible(drawer.project(listOf(parent, grand), includeLive = false)))
+        }
+    }
+
     @Test fun cyclesAndDisputedParentsNeverHideTheCatalogRows() {
         val t = buildDelegateTree(host,listOf(row("a","b"),row("b","a"), row("c","a"),row("c","b")))
         assertEquals(setOf("a","b","c"),t.roots.map { it.sid }.toSet())

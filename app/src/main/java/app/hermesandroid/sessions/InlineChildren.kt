@@ -95,13 +95,24 @@ internal fun DelegateDrawer.key(row: SessionRow) = host?.let { h -> row.profile?
  * sibling on expansion or manufacture a composer for a read-only result. */
 internal fun DelegateDrawer.project(rows: List<SessionRow>, includeLive: Boolean = true): DelegateDrawer {
     val source = tree ?: return copy(roots = rows)
-    val keys = rows.mapNotNullTo(hashSetOf()) { key(it) }
-    val displayed = rows.filter { row -> source.parent[key(row)] !in keys }
-    val children = source.children.mapValues { (_, children) ->
-        // An admitted live delegate may already have a durable SID but no page yet.
-        children.filter { it in keys || (includeLive && it !in source.catalog) }
+    val selected = rows.distinctBy { it.profile to it.id }
+    val admitted = selected.mapNotNullTo(linkedSetOf()) { key(it) }
+    // Include a live bridge only if it is reachable from a displayed row. A hidden
+    // catalog parent is a hard boundary even when the roster knows its handle.
+    if (includeLive) {
+        val queue = ArrayDeque(admitted)
+        while (queue.isNotEmpty()) {
+            for (child in source.children[queue.removeFirst()].orEmpty()) {
+                if (child !in source.catalog && admitted.add(child)) queue.addLast(child)
+            }
+        }
+    }
+    val displayed = selected.filter { source.parent[key(it)] !in admitted }
+    val children = source.children.filterKeys { it in admitted }.mapValues { (_, children) ->
+        children.filter { it in admitted }
     }.filterValues { it.isNotEmpty() }
-    return copy(roots = displayed, tree = source.copy(children = children))
+    val roots = displayed.mapNotNullTo(linkedSetOf()) { key(it) }
+    return copy(roots = displayed, tree = source.copy(roots = roots, children = children))
 }
 
 /** A title hit may be a child even when its parent is outside the title matches. No composer fallback. */
