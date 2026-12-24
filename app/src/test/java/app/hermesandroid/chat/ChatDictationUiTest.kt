@@ -111,6 +111,45 @@ class ChatDictationUiTest {
             .invoke(graph.client, """{"id":${frame["id"]},"$key":$result}"""); settle()
     }
 
+    private fun hasText(value: String) = tree().any { node ->
+        node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == value }
+    }
+
+    @Test @Config(qualifiers = "it-w390dp-h844dp-mdpi")
+    fun ambiguousOutcomeIsActuallyVisibleUntilTheRightTerminal() {
+        mount(); chat.open("S", "Shared"); settle()
+        reply(calls("session.resume").single(), """{"session_id":"R","resumed":"S","running":false}""")
+        fun event(type: String, payload: String) {
+            graph.client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
+                .invoke(graph.client, """{"method":"event","params":{"type":"message.$type","session_id":"R","payload":$payload}}""")
+            settle()
+        }
+        event("start", """{"turn_id":"A"}""")
+        event("complete", """{"status":"complete"}""")
+        event("start", """{"turn_id":"B"}""")
+        event("complete", """{"status":"complete"}""")
+        assertEquals("Esito non confermato", chat.statusText)
+        assertTrue(hasText("Esito non confermato"))
+        event("complete", """{"turn_id":"B","status":"complete"}""")
+        assertFalse(hasText("Esito non confermato"))
+        assertTrue(calls("prompt.submit").isEmpty())
+    }
+
+    @Test fun mergedClarificationCardsDoNotReuseAnotherProfilesQuestion() {
+        mount()
+        fun show(profile: String, question: String) {
+            chat.open("S", "Shared", profile)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","info":{"profile_name":"$profile"},"open_requests":[{"id":"q","method":"clarify","params":{"session_id":"R","question":"$question"}}]}""")
+            assertEquals(question, chat.requests.single().params.str("question"))
+        }
+        show("helper", "Only helper?")
+        assertTrue(hasText("Only helper?"))
+        show("default", "Only default?")
+        assertFalse(hasText("Only helper?"))
+        assertTrue(hasText("Only default?"))
+    }
+
     @Test fun squareKeepsSelectionReplacementInOriginalChatAfterReturn() {
         mount(); chat.draftField = TextFieldValue("🐈 left right", TextRange(7, 3)); settle()
         val ring = named("Context usage unknown").boundsInRoot

@@ -318,7 +318,9 @@ fun ChatScreen(graph: AppGraph, onMenu: () -> Unit, onComposer: (Dp) -> Unit = {
                     // Animate the existing bottom controls, not the card's relocation: either slot
                     // consumes the same height from the transcript in the same layout pass.
                     Column(Modifier.animateContentSize(Motion.enter())) {
-                        s.requests.forEach { RequestCard(s, it) }
+                        s.requests.forEach { request ->
+                            androidx.compose.runtime.key(request.binding, request.id) { RequestCard(s, request) }
+                        }
                         graph.phone.changes.open.forEach { PhoneChangeCard(graph, it) }
                         DictationRecoveries(s.dictationDelivery)
                     }
@@ -584,7 +586,7 @@ private fun WorkingLine(profile: String, since: Long, last: ChatMsg?, status: St
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             Avatar(profile, 22.dp, image = LocalAvatars.current[profile])
-            Text(phrase.lowercase(), style = CType.data.copy(fontSize = CType.footnote.fontSize), color = c.secondary, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(status ?: phrase.lowercase(), style = CType.data.copy(fontSize = CType.footnote.fontSize), color = c.secondary, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (since > 0) {
                 val secs = ((now - since) / 1000).coerceAtLeast(0)
                 Text("%d:%02d".format(secs / 60, secs % 60), style = CType.data, color = c.secondary)
@@ -893,7 +895,7 @@ private fun ClarifyBody(s: ChatState, r: ServerRequest, tint: Color) {
 @Composable
 private fun SecretBody(s: ChatState, r: ServerRequest, tint: Color) {
     val c = C.colors
-    var value by rememberSaveable(r.id) { mutableStateOf("") }
+    var value by remember(r) { mutableStateOf("") }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Icon(AF.Lock, null, tint = tint, modifier = Modifier.size(18.dp))
         Text(r.params.str("prompt") ?: r.params.str("message") ?: r.params.str("question") ?: stringResource(R.string.chatscreen_needs_info, s.agentName), style = CType.subheadline.bold(), color = c.text)
