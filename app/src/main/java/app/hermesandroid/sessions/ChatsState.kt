@@ -543,15 +543,17 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     }
 
     private fun bound() = owner == activeOwner() && drawerOwner == graph.drawerOwner()
-    private fun accepts(row: SessionRow): Boolean {
-        if (!bound() || row.id.isBlank() || row.treeHistoryOnly) return false
+    private fun accepts(row: SessionRow) = !row.treeHistoryOnly && acceptsLocal(row)
+
+    private fun acceptsLocal(row: SessionRow): Boolean {
+        if (!bound() || row.id.isBlank()) return false
         val profile = row.address().first
         if (profile.isBlank() || profile == "all") return false
         return drawerOwner == null || sessions.any { it === row } || lanes.any { lane -> lane.sessions.any { it === row } }
     }
 
     fun toggleStar(row: SessionRow) {
-        if (!accepts(row)) return
+        if (!acceptsLocal(row)) return
         val key = row.address()
         if (key.first == owner.profile) {
             if (!starred.remove(row.id)) starred.add(row.id)
