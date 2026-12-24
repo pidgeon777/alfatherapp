@@ -47,6 +47,7 @@ class DraftModelPickerUiTest {
     @Volatile private var socket: WebSocket? = null
     private val historyGate = java.util.concurrent.CountDownLatch(1)
     @Volatile private var httpCatalog: String? = null
+    @Volatile private var optionsGate: java.util.concurrent.CountDownLatch? = null
     @Volatile private var httpModelInfo: String? = null
     @Volatile private var transcriptRows = ""
     private var pageCanonicalFixture = false
@@ -107,7 +108,10 @@ class DraftModelPickerUiTest {
                     } else raw
                     MockResponse.Builder().body("""{"session_id":"existing","profile":"default","messages":$rows}""").build()
                 }
-                "/api/model/options" -> httpCatalog?.let { MockResponse.Builder().body(it).build() } ?: MockResponse.Builder().code(404).build()
+                "/api/model/options" -> {
+                    optionsGate?.await()
+                    httpCatalog?.let { MockResponse.Builder().body(it).build() } ?: MockResponse.Builder().code(404).build()
+                }
                 "/api/model/info" -> httpModelInfo?.let { MockResponse.Builder().body(it).build() } ?: MockResponse.Builder().code(404).build()
                 "/api/auth/ws-ticket" -> MockResponse.Builder().body("""{"ticket":"fixture"}""").build()
                 "/api/ws" -> MockResponse.Builder().webSocketUpgrade(listener).build()
@@ -119,7 +123,7 @@ class DraftModelPickerUiTest {
         view.setContent { AfTheme { if (drawer) Sidebar(graph) { drawer=false } else ChatScreen(graph,{drawer=true}) } }; host.get().setContentView(view)
         graph.client.start(); await("authenticated ready") { graph.connectedEpoch > 0 }
     }
-    @After fun close() { historyGate.countDown(); if (::graph.isInitialized) { graph.client.stop(); graph.scope.cancel() }; scope.cancel(); recomposer.cancel(); host.pause().stop().destroy(); server.close() }
+    @After fun close() { optionsGate?.countDown(); historyGate.countDown(); if (::graph.isInitialized) { graph.client.stop(); graph.scope.cancel() }; scope.cancel(); recomposer.cancel(); host.pause().stop().destroy(); server.close() }
     private fun fresh() { tap(host.get().getString(R.string.chatsscreen_new_chat)); await("fresh local draft") { !drawer && graph.chat.isOpen && graph.chat.runtimeId == null } }
     @Test fun connectionPreloadsBeforeDrawerOrPicker() {
         mount(); await("one catalog request before opening a chat") { calls["model.options"]?.size == 1 }
@@ -241,6 +245,7 @@ class DraftModelPickerUiTest {
     @Test fun effectiveModelSwitchRefreshesTheIdleMeterAndRejectsLateOldCapacity() {
         contextFixture=true; httpCatalog=catalog; mount(); graph.chat.open("existing","Existing"); drawer=false
         val old=pending("session.context_breakdown")
+        await("current session route available") { graph.chat.inventory?.option("proxy-fixture", "example(ext)") != null }
         scope.launch { graph.chat.setModel("example(ext)","proxy-fixture") }
         val mutation=pending("session.mutate")
         assertEquals("model",mutation["params"].obj()?.str("operation"))
@@ -875,8 +880,28 @@ class DraftModelPickerUiTest {
         event("tool.start","old-runtime","""{"tool_id":"A","name":"scan"}""");await("tool instead of dots") { !dots() };event("tool.complete","old-runtime","""{"tool_id":"A","output":"done"}""");await("waiting again") { dots() }
         event("message.delta","old-runtime","""{"text":"visible"}""");await("prose instead of dots") { !dots() }; assertTrue(graph.chat.running)
     }
-    @Test fun legacyOpenModelChangeRequiresScopedReturnNotJustCommandAck() {
+    @Test fun openPickerCannotChooseBeforeTheOwnerInventoryArrives() {
+        optionsGate = java.util.concurrent.CountDownLatch(1)
         authority=false;contextFixture=true;httpCatalog=catalog;mount(); graph.chat.open("existing","Thread");drawer=false;pending("subagent.list")
+        await("HTTP options in flight") { "/api/model/options" in urls }; assertNull(graph.chat.inventory)
+        tap("Model")
+        repeat(3) { tick() }
+        assertNull(button("example(ext)"))
+        assertNull(calls["config.set"])
+        optionsGate!!.countDown()
+        tap("example(ext)")
+        pending("config.set")
+        assertEquals(1, urls.count { it == "/api/model/options" })
+        assertNull(calls["model.options"])
+        assertEquals(1, calls.getValue("config.set").size)
+    }
+
+    @Test fun legacyOpenModelChangeRequiresScopedReturnNotJustCommandAck() {
+        optionsGate = java.util.concurrent.CountDownLatch(1)
+        authority=false;contextFixture=true;httpCatalog=catalog;mount(); graph.chat.open("existing","Thread");drawer=false;pending("subagent.list")
+        await("HTTP options in flight") { "/api/model/options" in urls }; assertNull(graph.chat.inventory)
+        optionsGate!!.countDown()
+        await("current session route available") { graph.chat.inventory?.option("proxy-fixture", "example(ext)") != null }
         val s=graph.chat; assertEquals("plain",s.model);assertEquals("low",s.reasoning)
         scope.launch { s.setModel("example(ext)","proxy-fixture") }
         val set=pending("config.set");reply(set,"""{"key":"model","value":"example(ext)","scope":"session"}""");repeat(8){tick()};assertEquals("plain",s.model)
