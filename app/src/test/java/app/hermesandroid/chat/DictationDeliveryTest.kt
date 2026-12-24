@@ -16,6 +16,7 @@ import app.hermesandroid.login.VerifiedConnection
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import okhttp3.ResponseBody.Companion.toResponseBody
 import app.hermesandroid.net.Store
 import app.hermesandroid.net.bindFixtureTicket
 import app.hermesandroid.net.str
@@ -326,7 +327,20 @@ class DictationDeliveryTest {
     @Test @Config(qualifiers = "it") fun anonymousReplayAfterTextStartNeedsCorrelatedProof() = replayAfterStart(false)
     @Test @Config(qualifiers = "it") fun anonymousReplayAfterVoiceStartNeedsCorrelatedProof() = replayAfterStart(true)
 
-    private fun replayAfterStart(voice: Boolean, reopen: Boolean = false, background: Boolean = false) {
+    @Test @Config(qualifiers = "it") fun replayDuringFailedRefresh() = replayAfterStart(false, refresh = "error")
+    @Test @Config(qualifiers = "it") fun replayDuringMalformedRefresh() = replayAfterStart(true, refresh = "malformed")
+    @Test @Config(qualifiers = "it") fun replayDuringEmptyRefresh() = replayAfterStart(true, reopen = true, refresh = "empty")
+    @Test @Config(qualifiers = "it") fun replayDuringIdleRefresh() = replayAfterStart(false, refresh = "idle")
+
+    private fun replayAfterStart(voice: Boolean, reopen: Boolean = false, background: Boolean = false, refresh: String? = null) {
+        if (refresh != null) {
+            val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+                val body = """{"sessions":[{"id":"S","title":"Global","last_active":1,"source":"chat"}]}"""
+                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(body.toResponseBody()).build()
+            }.build()
+            graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.set(graph.client, http)
+        }
         connect(); attachShared("default")
         val chats = graph.chats
         val row = SessionRow("S", "Global", null, 1.0, "chat", false)
@@ -365,6 +379,25 @@ class DictationDeliveryTest {
         assertEquals(before, chat.messages.toList())
         assertEquals(first, chats.reception(row))
         assertEquals(Stage.Waiting, chats.indicators.get(graph.profile, "S").send)
+        if (refresh != null) {
+            assertTrue(calls("session.active_list").isEmpty())
+            looper.idleFor(java.time.Duration.ofMillis(200))
+            val snapshot = calls("session.active_list").single()
+            when (refresh) {
+                "error" -> reply(snapshot, """{"code":-32000,"message":"offline"}""", "error")
+                "malformed" -> reply(snapshot, """{"sessions":[{"id":"R"}]}""")
+                "empty" -> reply(snapshot, """{"sessions":[]}""")
+                "idle" -> reply(snapshot, """{"sessions":[{"id":"R","session_key":"S","status":"idle"}]}""")
+                else -> error("unexpected fixture")
+            }
+            reply(calls("subagent.roster").single(), """{"sessions":[]}""")
+            assertSame(active, chats.currentTurn(row))
+            assertEquals(Stage.Waiting, chats.indicators.get(graph.profile, "S").send)
+            assertEquals(Stage.Lost, chats.conversation(row, graph.profile, emptySet(), emptySet()).stage)
+            assertNotEquals("finished", chats.phase(row))
+            assertEquals(first, chats.reception(row))
+            assertEquals(before, chat.messages.toList())
+        }
         reply(submit, """{"status":"streaming"}""")
         emit("message.complete", """{"turn_id":"A","status":"complete"}""")
         emit("message.done", "{}")

@@ -84,7 +84,12 @@ internal class SessionListLive(
         streaming.clear(); receipts.clear(); turns.clear(); legacy.clear()
     }
 
-    private fun unavailable() { phases.clear(); runtimes.clear(); streaming.clear(); turns.clear() }
+    private fun unavailable() {
+        phases.clear(); streaming.clear()
+        // Lose the snapshot's activity, not the turn object referenced by the pending send.
+        turns.keys.retainAll(turns.filterValues { it.uncertain.value }.keys)
+        runtimes.keys.retainAll(turns.values.map { it.runtime }.toSet())
+    }
 
     fun active(reply: JsonElement?, at: Long, profile: String = "default", foreignRuntime: String? = null) {
         if (at != version) return
@@ -104,6 +109,12 @@ internal class SessionListLive(
         }
         mapped.forEach { (runtime, id) -> runtimes[runtime]?.let { rebind(runtime, it, id) } }
         for ((id, turn) in turns.toMap()) {
+            // Absence is not a correlated terminal. Keep routing a late reply on the original
+            // socket only; explicit rebinds above and disconnects still invalidate it.
+            if (turn.uncertain.value && turn.runtime != foreignRuntime && runtimes[turn.runtime] == id) {
+                mapped[turn.runtime] = id
+                continue
+            }
             // Idle stops the animation, but a terminal may still be in the socket queue.
             if (mapped[turn.runtime] != id || (!next[id].isWorking() && next[id] != "idle")) {
                 turns.remove(id); streaming.remove(id)
