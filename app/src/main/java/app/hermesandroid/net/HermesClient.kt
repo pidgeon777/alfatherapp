@@ -566,9 +566,8 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     }
 
     /** Answer a server-to-client request (`srq-…` id). */
-    fun reply(id: String, result: JsonObject) {
-        ws?.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", id); put("result", result) }.toString())
-    }
+    fun reply(id: String, result: JsonObject): Boolean =
+        ws?.send(buildJsonObject { put("jsonrpc", "2.0"); put("id", id); put("result", result) }.toString()) == true
 
     fun replyError(id: String, code: Int, message: String) {
         ws?.send(

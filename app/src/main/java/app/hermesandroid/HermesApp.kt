@@ -590,9 +590,10 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
                     requests.remove(old)
                     if (resumed == null) return
                 }
-                requests += r.copy(binding = b)
+                val bound = r.copy(binding = b)
+                requests += bound
                 if (r.method == "approval" && b.profile == profile && runtime != null) {
-                    liveCall.approvalArrived(runtime, r.params.str("description") ?: r.params.str("command") ?: "${app.hermesandroid.ui.shell.defaultProfileTitle} is asking for permission.")
+                    liveCall.approvalArrived(bound, r.params.str("description") ?: r.params.str("command") ?: "${app.hermesandroid.ui.shell.defaultProfileTitle} is asking for permission.")
                 }
             }
             r.method in WINDOW_METHODS -> if (client.declinesNotShown) client.replyError(r.id, 4404, "not shown on this client")
@@ -621,14 +622,17 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
     internal fun voiceRequest(r: ServerRequest) = r.method == "approval" && r.binding?.profile == profile &&
         currentRequest(r) && (r.binding.opened == null || chatRequest(r))
 
-    internal fun answerVoice(r: ServerRequest, result: kotlinx.serialization.json.JsonObject) {
-        if (voiceRequest(r)) sendAnswer(r, result)
+    internal fun answerVoice(r: ServerRequest, choice: String): Boolean {
+        if (!voiceRequest(r) || choice != "once" && choice != "deny") return false
+        if ("choices" in r.params) {
+            val options = r.params["choices"] as? JsonArray ?: return false
+            if (options.any { it !is JsonPrimitive || !it.isString } || JsonPrimitive(choice) !in options) return false
+        }
+        return sendAnswer(r, kotlinx.serialization.json.buildJsonObject { put("choice", JsonPrimitive(choice)) })
     }
 
-    private fun sendAnswer(r: ServerRequest, result: kotlinx.serialization.json.JsonObject) {
-        client.reply(r.id, result)
-        requests.remove(r)
-    }
+    private fun sendAnswer(r: ServerRequest, result: kotlinx.serialization.json.JsonObject) =
+        client.reply(r.id, result) && requests.remove(r)
 
     /** Re-deliver requests a resumed session reports as still open. */
     fun adoptOpenRequests(open: JsonArray?, resumed: ServerRequest.Binding? = null) {

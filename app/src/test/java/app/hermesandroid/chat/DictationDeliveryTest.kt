@@ -9,6 +9,7 @@ import app.hermesandroid.sessions.SessionRow
 import app.hermesandroid.sessions.Filter
 import app.hermesandroid.sessions.conversation
 import app.hermesandroid.HermesApp
+import app.hermesandroid.voice.LiveCall
 import app.hermesandroid.login.ConnectionAttempt
 import app.hermesandroid.login.ConnectionForm
 import app.hermesandroid.login.VerifiedConnection
@@ -42,12 +43,18 @@ class DictationDeliveryTest {
     private val chat get() = graph.chat
     private val looper get() = shadowOf(Looper.getMainLooper())
     private val frames = mutableListOf<JsonObject>()
+    private var refuseReply = false
     private fun connect(epoch: Int = 1) {
         val client = graph.client
         val socket = object : okhttp3.WebSocket {
             override fun request() = okhttp3.Request.Builder().url("http://localhost/").build()
             override fun queueSize() = 0L
-            override fun send(text: String): Boolean { frames += Json.parseToJsonElement(text).jsonObject; return true }
+            override fun send(text: String): Boolean {
+                val frame = Json.parseToJsonElement(text).jsonObject
+                if (refuseReply && "result" in frame) return false
+                frames += frame
+                return true
+            }
             override fun send(bytes: okio.ByteString) = false
             override fun close(code: Int, reason: String?) = true
             override fun cancel() {}
@@ -118,6 +125,93 @@ class DictationDeliveryTest {
         assertSame(both.first(), graph.requests.single())
         emit("approval.cancelled", "{}")
         assertTrue(graph.requests.isEmpty())
+    }
+
+    private fun voiceTool(name: String, args: String) {
+        val live = graph.liveCall
+        val socket = graph.client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.get(graph.client)
+        live.javaClass.getDeclaredField("socket").apply { isAccessible = true }.set(live, socket)
+        live.javaClass.getDeclaredField("ready").apply { isAccessible = true }.setBoolean(live, true)
+        val state = LiveCall.State.Listening
+        live.javaClass.getDeclaredMethod("setState", state.javaClass).apply { isAccessible = true }.invoke(live, state)
+        live.javaClass.getDeclaredMethod("handle", String::class.java, okhttp3.WebSocket::class.java)
+            .apply { isAccessible = true }.invoke(live,
+                """{"toolCall":{"functionCalls":[{"id":"tool","name":"$name","args":$args}]}}""", socket)
+        looper.idle()
+    }
+
+    private fun voiceAnswer(args: String, expected: String? = null) {
+        val before = graph.requests.toList()
+        val offset = frames.size
+        voiceTool("answer_approval", args)
+        val sent = frames.drop(offset)
+        val replies = sent.filter { "result" in it }
+        val outcome = sent.single { "toolResponse" in it }["toolResponse"]!!.jsonObject["functionResponses"]!!
+            .jsonArray.single().jsonObject["response"]!!.jsonObject
+        if (expected == null) {
+            assertTrue(args, replies.isEmpty())
+            assertEquals(before, graph.requests.toList())
+            assertTrue("error" in outcome && "status" !in outcome)
+        } else {
+            assertEquals("local", replies.single().str("id"))
+            assertEquals(expected, replies.single()["result"]!!.jsonObject.str("choice"))
+            assertEquals(before.filterNot { it.id == "local" }, graph.requests.toList())
+            assertEquals(if (expected == "deny") "denied" else "approved", outcome.str("status"))
+        }
+    }
+
+    private fun voiceJob(stored: String = "S", extra: String = "") {
+        connect()
+        voiceTool("start_hermes_job", """{"request":"prepare"}""")
+        reply(calls("session.create").single(), """{"session_id":"R","stored_session_id":"$stored"}""")
+        assertEquals("R", graph.liveCall.jobs.single().sessionId)
+        attachShared("helper", approval("foreign", "X"))
+        attachShared("default", approval("local", "Y", extra))
+        assertEquals(2, graph.requests.size)
+    }
+
+    @Test fun voiceApprovalRequiresNamedJobAndExplicitChoice() {
+        voiceJob()
+        voiceAnswer("""{"job":"42","choice":"once"}""")
+        voiceAnswer("""{"choice":"deny"}""")
+        voiceAnswer("""{"job":"1"}""")
+        voiceAnswer("""{"job":"1","choice":"yes"}""")
+        voiceAnswer("""{"job":"1","choice":"once"}""", "once")
+        voiceAnswer("""{"job":"1","choice":"once"}""")
+    }
+
+    @Test fun voiceApprovalCannotConfirmRejectedWriteOrInvalidChoice() {
+        voiceJob()
+        voiceAnswer("""{"job":"1","choice":"always"}""")
+        voiceAnswer("""{"job":1,"choice":"once"}""")
+        refuseReply = true
+        voiceAnswer("""{"job":"1","choice":"once"}""")
+    }
+
+    @Test fun voiceApprovalMustNotConfirmARefusedFrame() {
+        voiceJob()
+        refuseReply = true
+        voiceAnswer("""{"job":"1","choice":"deny"}""")
+    }
+
+    @Test fun voiceApprovalHonoursChoicesIncludingExplicitDenial() {
+        voiceJob(extra = ""","choices":["deny"]""")
+        voiceAnswer("""{"job":"1","choice":"once"}""")
+        voiceAnswer("""{"job":"1","choice":"deny"}""", "deny")
+    }
+
+    @Test fun voiceApprovalCannotBorrowSameRuntimeFromAnotherStoredChat() {
+        voiceJob(stored = "T")
+        voiceAnswer("""{"job":"1","choice":"once"}""")
+    }
+
+    @Test fun voiceApprovalCannotFollowAReplacementSocketOrAmbiguousRequest() {
+        voiceJob()
+        incoming("""{"id":"local2","method":"approval","params":{"session_id":"R"}}""")
+        voiceAnswer("""{"job":"1","choice":"deny"}""")
+        connect(epoch = 2)
+        attachShared("default", approval("local", "new"))
+        voiceAnswer("""{"job":"1","choice":"deny"}""")
     }
 
     @Test fun mergedRequestsFollowAttestedProfileThroughAnswerAndCancellation() {

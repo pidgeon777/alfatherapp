@@ -24,6 +24,8 @@ import app.hermesandroid.control.CONTROL_RULES
 import app.hermesandroid.control.PhoneAgent
 import app.hermesandroid.control.parseReply
 import app.hermesandroid.net.HermesEvent
+import app.hermesandroid.net.ServerRequest
+import app.hermesandroid.sessions.wireText
 import app.hermesandroid.net.bool
 import app.hermesandroid.net.obj
 import app.hermesandroid.net.str
@@ -135,8 +137,11 @@ object LiveProtocol {
         }
         val calls = (o["toolCall"].obj()?.get("functionCalls") as? JsonArray).orEmpty().mapNotNull { c ->
             val co = c.obj() ?: return@mapNotNull null
-            Call(co.str("id") ?: return@mapNotNull null, co.str("name") ?: return@mapNotNull null,
-                co["args"].obj().orEmpty().mapValues { (_, v) -> (v as? JsonPrimitive)?.contentOrNull ?: v.toString() })
+            val name = co.str("name") ?: return@mapNotNull null
+            val args = co["args"].obj().orEmpty()
+            Call(co.str("id") ?: return@mapNotNull null, name,
+                if (name == "answer_approval" && args.values.any { it !is JsonPrimitive || !it.isString }) emptyMap()
+                else args.mapValues { (_, v) -> (v as? JsonPrimitive)?.contentOrNull ?: v.toString() })
         }
         return Server(
             setupComplete = o.containsKey("setupComplete"), audio = audio,
@@ -173,6 +178,11 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
     var startedAt = 0L
         private set
     val jobs = mutableStateListOf<VoiceJob>()
+    // Only a runtime issued to this call is authority. An incoming call's display SID is not.
+    private data class JobOrigin(val call: String, val owner: AppGraph.DrawerOwner, val epoch: Int)
+    private fun origin() = graph.drawerOwner()?.let { JobOrigin(callId, it, graph.connectedEpoch) }
+    private val jobOrigins = mutableMapOf<Int, JobOrigin>()
+    private val announced = mutableMapOf<Int, ServerRequest>()
     /** Where the last call's transcript was saved (a chat), once it is. */
     var savedSession by mutableStateOf<String?>(null)
         private set
@@ -232,6 +242,7 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
         incoming = call
         this.remote = remote
         lines.clear(); jobs.clear(); error = null; muted = false; endAfterTurn = false; startedAt = System.currentTimeMillis()
+        jobOrigins.clear(); announced.clear()
         handle = null; ready = false; queued.clear(); reconnects = 0; freshAfterLost = false; handoff = null
         savedSession = null; callId = "android-" + java.util.UUID.randomUUID()
         state = State.Connecting
@@ -551,9 +562,18 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
                 val request = call.args["request"].orEmpty().trim()
                 if (request.isEmpty()) { respond(call, "error" to "Missing the request."); return }
                 runCatching {
+                    val issued = checkNotNull(origin())
                     val r = graph.client.call("session.create", buildJsonObject { put("cols", 96); put("source", "desktop") }).obj()
-                    val sid = r?.str("session_id") ?: throw IllegalStateException("no session")
-                    val job = VoiceJob(jobs.size + 1, request, sid, r.str("stored_session_id"))
+                    val sid = r?.wireText("session_id") ?: throw IllegalStateException("no session")
+                    check(active && issued == origin() && jobs.none { it.sessionId == sid })
+                    val stored = r.wireText("stored_session_id") ?: r.wireText("session_key")
+                    for (info in listOfNotNull(r, r["info"].obj())) {
+                        check(listOf("profile", "profile_name").all { it !in info || info.wireText(it) == issued.owner.profile })
+                        check(listOf("stored_session_id", "session_key").all { it !in info || stored != null && info.wireText(it) == stored })
+                        check("session_id" !in info || info.wireText("session_id") == sid)
+                    }
+                    val job = VoiceJob(jobs.size + 1, request, sid, stored)
+                    jobOrigins[job.n] = issued
                     jobs += job
                     jobText[sid] = StringBuilder()
                     // With phone control on, the job gets the rules and the screen, as in the app's chats.
@@ -581,12 +601,16 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
             }
             "list_hermes_jobs" -> respond(call, "jobs" to (jobs.joinToString("\n") { "${it.n}. ${it.request.take(80)} — ${it.status}" }.ifEmpty { "No jobs yet." }))
             "answer_approval" -> {
-                val job = jobs.firstOrNull { it.n.toString() == call.args["job"] }
-                // A call about an approval names the chat by another id than the request: one waiting approval is that one.
-                val req = graph.requests.singleOrNull { graph.voiceRequest(it) && (job == null || it.binding?.runtime == job.sessionId) }
-                if (req == null) { respond(call, "error" to "That job isn't waiting for any approval."); return }
-                val choice = if (call.args["choice"] == "deny") "deny" else "once"
-                graph.answerVoice(req, buildJsonObject { put("choice", choice) })
+                val job = jobs.singleOrNull { it.n.toString() == call.args["job"] }
+                val choice = call.args["choice"]
+                val req = job?.let { announced[it.n] }
+                if (job == null || choice == null || req == null || job.status != "awaiting approval" ||
+                    !ownsApproval(job, req) || graph.requests.singleOrNull {
+                        it.binding?.runtime == job.sessionId && graph.voiceRequest(it)
+                    } !== req || !graph.answerVoice(req, choice)) {
+                    respond(call, "error" to "No matching approval and choice for that job."); return
+                }
+                announced.remove(job.n)
                 respond(call, "status" to if (choice == "deny") "denied" else "approved")
             }
             "web_search" -> {
@@ -690,8 +714,17 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
     }
 
     /** Called when a server request (approval) arrives for one of this call's jobs. */
-    fun approvalArrived(sessionId: String, description: String) {
-        val i = jobs.indexOfFirst { it.sessionId == sessionId }.takeIf { it >= 0 } ?: return
+    private fun ownsApproval(job: VoiceJob, request: ServerRequest): Boolean {
+        val issued = jobOrigins[job.n] ?: return false
+        val b = request.binding ?: return false
+        return issued == origin() && graph.voiceRequest(request) && b.runtime == job.sessionId &&
+            (b.stored == null || job.storedId == null || b.stored == job.storedId)
+    }
+
+    internal fun approvalArrived(request: ServerRequest, description: String) {
+        val i = jobs.indices.singleOrNull { ownsApproval(jobs[it], request) } ?: return
+        if (jobs[i].status !in setOf("working", "awaiting approval")) return
+        announced[jobs[i].n] = request
         jobs[i] = jobs[i].copy(status = "awaiting approval")
         if (active) send(LiveProtocol.text("[Job ${jobs[i].n} needs approval] $description\nExplain it to the user and ask whether they approve.", complete = true))
     }
