@@ -78,11 +78,16 @@ class SessionListParityTest {
         } finally { graph.scope.cancel() }
     }
 
-    @Test fun refusedRenameRestoresUntitledRowAndOtherUpdatesSurvive() {
+    private fun editingGraph(): AppGraph {
         val context = RuntimeEnvironment.getApplication() as android.content.Context
-        val graph = AppGraph(context, app.hermesandroid.net.Store(context, false))
+        return AppGraph(context, app.hermesandroid.net.Store(context, false).apply {
+            addDashboard(); username = "synthetic"; password = "fixture"; baseUrl = "http://127.0.0.1:1"
+        })
+    }
+
+    @Test fun refusedRenameRestoresUntitledRowAndOtherUpdatesSurvive() {
+        val graph = editingGraph()
         try {
-            graph.store.baseUrl = "http://127.0.0.1:1"
             val methods = java.util.concurrent.CopyOnWriteArrayList<String>()
             val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
                 methods.add(chain.request().method)
@@ -103,7 +108,7 @@ class SessionListParityTest {
     }
 
     @Test fun renameUpdatesOnlyItsProfileBeforeAnyNetworkReply() {
-        val graph = AppGraph(RuntimeEnvironment.getApplication())
+        val graph = editingGraph()
         try {
             val state = graph.chats
             val other = SessionRow("same", "Other", null, 2.0, "chat", false, profile = "helper")
