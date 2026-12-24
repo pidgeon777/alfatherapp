@@ -1720,12 +1720,23 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         turnStartedAt = System.currentTimeMillis()
     }
 
+    internal fun attachedTitleProfile(runtime: String, stored: String): String? {
+        if (!isOpen || runtime.isBlank() || runtimeId != runtime || storedId != stored ||
+            boundOwner != activeOwner() || attachedEpoch != graph.connectedEpoch ||
+            historyOwner == null || !currentSearchOwner()) return null
+        return pickerProfile
+    }
+
+    internal fun receiveTitle(value: String) {
+        if (value != BOT_CHAT_TITLE) title = app.hermesandroid.sessions.ChatsState.readablePreview(value)
+    }
+
     private fun onEvent(e: HermesEvent) {
         val p = e.payload
         val owner = boundOwner ?: return
         // AppGraph updates these in-memory values when it switches bindings; don't read prefs/hash per token.
         if (!isOpen || owner.dashboard != graph.activeDashboard || owner.profile != graph.profile) return
-        if (storedId != null && e.type == "session.title" && p.str("session_id") == storedId) p.str("title")?.takeIf { it != BOT_CHAT_TITLE }?.let { title = app.hermesandroid.sessions.ChatsState.readablePreview(it) }
+        // ChatsState resolves session.title once for both the list and the attached chat.
         if (attachedEpoch != graph.connectedEpoch || runtimeId == null) return
         if (e.type == "sessions.changed" && e.sessionId.isEmpty()) { refreshTail(); return }
         if (e.sessionId.isEmpty() || e.sessionId != runtimeId) return

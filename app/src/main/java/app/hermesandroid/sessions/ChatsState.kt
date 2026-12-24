@@ -210,16 +210,25 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             when (event.type) {
                 "sessions.changed" -> scheduleCatalog()
                 "session.title" -> {
-                    ensureOwner()
-                    val id = event.payload.wireText("session_id") ?: return@listen
-                    val title = event.payload.wireText("title") ?: return@listen
+                    if (!bound() || (drawerOwner == null && graph.store.hasCredentials)) return@listen
+                    if (client.connected.value && client.authenticatedOrigin?.let { client.matchesOrigin(it) } != true) return@listen
+                    val payload = event.payload
+                    val id = payload.wireText("session_id") ?: return@listen
+                    val title = payload.wireText("title") ?: return@listen
+                    val runtime = event.sessionId
                     val open = graph.chat
-                    val identified = event.sessionId.isNotBlank() && open.runtimeId == event.sessionId && open.storedId == id
-                    val key = when {
-                        identified -> (open.chatProfile ?: owner.profile) to id
-                        live.stored(event.sessionId) == id -> owner.profile to id
-                        else -> sessions.singleOrNull { it.id == id }?.address()
-                    } ?: run { scheduleCatalog(); return@listen }
+                    val attached = open.attachedTitleProfile(runtime, id)
+                    if (runtime == open.runtimeId && attached == null) return@listen
+                    val mapped = live.stored(runtime)
+                    if (mapped != null && (mapped != id || attached != null && attached != owner.profile)) return@listen
+                    val profile = attached ?: mapped?.let { owner.profile }
+                        ?: payload.wireText("profile_name") ?: payload.wireText("profile")
+                        ?: sessions.singleOrNull { it.id == id }?.address()?.first ?: return@listen
+                    if (profile == "all" || listOf("profile_name", "profile").any {
+                            it in payload && payload.wireText(it) != profile
+                        }) return@listen
+                    val key = profile to id
+                    if (attached != null) open.receiveTitle(title)
                     val name = Name(readablePreview(title), true)
                     if (refreshing) pageTitles[key] = name
                     val edit = renames[key]

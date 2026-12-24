@@ -896,6 +896,26 @@ class DraftModelPickerUiTest {
         assertEquals(1, calls.getValue("config.set").size)
     }
 
+    @Test fun sessionTitleNeedsTheAttachedRuntimeAndConsistentProfile() {
+        authority = false; contextFixture = true; mount()
+        val chat = graph.chat
+        chat.open("existing", "Thread"); drawer = false; pending("subagent.list")
+        assertEquals("old-runtime", chat.runtimeId)
+        val rows = graph.chats.sessions
+        val row = app.hermesandroid.sessions.SessionRow("existing", "default title", null, 2.0, "chat", false)
+        rows.addAll(listOf(row, row.copy(profile = "helper", title = "other title")))
+        val before = chat.title
+        event("session.title", "other-runtime", """{"session_id":"existing","profile":"helper","title":"Changed elsewhere"}""")
+        event("session.title", "old-runtime", """{"session_id":"existing","profile_name":"helper","title":"Mismatch"}""")
+        event("message.start", "old-runtime", "{}")
+        await("ordered frames processed") { chat.running }
+        assertEquals(before, chat.title)
+        assertEquals("default title", rows.first().title)
+        event("session.title", "old-runtime", """{"session_id":"existing","profile":"default","title":"Mine"}""")
+        await("both title consumers") { chat.title == "Mine" && rows.first().title == "Mine" }
+        assertEquals("Changed elsewhere", rows.last().title)
+    }
+
     @Test fun legacyOpenModelChangeRequiresScopedReturnNotJustCommandAck() {
         optionsGate = java.util.concurrent.CountDownLatch(1)
         authority=false;contextFixture=true;httpCatalog=catalog;mount(); graph.chat.open("existing","Thread");drawer=false;pending("subagent.list")

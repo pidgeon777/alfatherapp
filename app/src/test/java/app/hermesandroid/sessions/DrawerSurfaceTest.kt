@@ -224,6 +224,19 @@ class DrawerSurfaceTest {
         fail("condition not reached")
     }
 
+    @Test fun v3TitleRejectsInconsistentProfileAndMappedId() {
+        show(true) { Sidebar(graph) {} }
+        val rows = graph.chats.sessions
+        rows += stored
+        push("session.title", """{"session_id":"S","profile":"helper","title":"Foreign"}""")
+        assertSame(stored, rows.single())
+        push("session.info", """{"stored_session_id":"another"}""")
+        push("session.title", """{"session_id":"S","title":"Wrong runtime"}""")
+        assertSame(stored, rows.single())
+        push("session.title", """{"session_id":"S","profile_name":"default","title":"Valid"}""", "other-runtime")
+        assertEquals("Valid", rows.single().title)
+    }
+
     @Test fun v3ScopedStarsPersistWithoutSharingOrOverwritingLegacy() {
         show(true) { Sidebar(graph) {} }
         val chats = graph.chats
