@@ -546,6 +546,71 @@ class DictationDeliveryTest {
         assertEquals(2, calls("prompt.submit").size); assertEquals(2, calls("session.create").size)
     }
 
+    private val createdByVoice = """{"session_id":"R","stored_session_id":"S","info":{"profile_name":"default","session_id":"R","stored_session_id":"S"}}"""
+
+    private fun startNewDictation(): JsonObject {
+        connect(); chat.openNew(); sendDictation("hello")
+        return calls("session.create").single()
+    }
+
+    private fun voiceTitleAndRequest() {
+        emit("session.title", """{"session_id":"S","title":"Voice title"}""")
+        incoming(approval("live", "queue").removeSurrounding("[", "]"))
+    }
+
+    @Test fun dictatedCreateImmediatelyRoutesTitleAndLiveApproval() {
+        val create = startNewDictation()
+        val row = SessionRow("S", "Global", null, 1.0, "chat", false)
+        graph.chats.sessions.addAll(listOf(row, row.copy(profile = "helper", title = "Sibling")))
+        reply(create, createdByVoice)
+        assertEquals("R", chat.runtimeId); assertEquals("S", chat.storedId)
+        val submit = calls("prompt.submit").single()
+        assertEquals("R", submit["params"]!!.jsonObject.str("session_id"))
+        voiceTitleAndRequest()
+        assertEquals("Voice title", chat.title)
+        assertEquals(listOf("Voice title", "Sibling"), graph.chats.sessions.map { it.title })
+        val request = chat.requests.single()
+        assertEquals("S", request.binding?.stored)
+        chat.answerApproval(request, "once"); chat.answerApproval(request, "deny")
+        assertEquals("once", frames.single { it.str("id") == "live" }["result"]!!.jsonObject.str("choice"))
+        assertTrue(chat.requests.isEmpty()); assertTrue(calls("session.resume").isEmpty())
+        reply(submit, """{"status":"streaming"}""")
+        assertEquals(listOf(submit), finalCalls())
+    }
+
+    @Test fun dictatedCreateRejectsForeignEvidenceAndStaleActions() {
+        reply(startNewDictation(), createdByVoice)
+        incoming(approval("live", "queue").removeSurrounding("[", "]"))
+        val held = chat.requests.single()
+        val original = chat.title
+        emit("session.title", """{"session_id":"S","profile_name":"helper","title":"Foreign"}""")
+        incoming("""{"id":"foreign","method":"approval","params":{"session_id":"R","profile":"helper"}}""")
+        assertEquals(original, chat.title); assertSame(held, chat.requests.single())
+        connect(epoch = 2)
+        emit("session.title", """{"session_id":"S","title":"Stale"}""")
+        chat.answerApproval(held, "once")
+        assertEquals(original, chat.title); assertTrue(chat.requests.isEmpty())
+        assertFalse(frames.any { it.str("id") == "live" })
+    }
+
+    @Test fun dictatedCreateCannotRetargetAnotherOpenChat() {
+        val create = startNewDictation()
+        chat.open("T", "Other"); looper.idle()
+        reply(calls("session.resume").single(), """{"session_id":"RT","resumed":"T","running":false}""")
+        chat.draft = "untouched"
+        reply(create, createdByVoice); voiceTitleAndRequest()
+        assertEquals("R", finalCalls().single()["params"]!!.jsonObject.str("session_id"))
+        assertEquals("Other", chat.title); assertEquals("untouched", chat.draft)
+        assertEquals("T", chat.storedId); assertEquals("RT", chat.runtimeId)
+        assertTrue(chat.requests.isEmpty()); assertFalse(frames.any { it.str("id") == "live" })
+    }
+
+    @Test fun dictatedCreateWithConflictingProfileDoesNotAttach() {
+        reply(startNewDictation(), createdByVoice.replace("default", "helper"))
+        assertNull(chat.storedId); assertNull(chat.runtimeId); assertNull(chat.requestBinding())
+        assertTrue(finalCalls().isEmpty())
+    }
+
     @Test fun firstDictatedPromptKeepsReceivingTheAttachedRuntime() {
         connect();chat.openNew();val d=chat.dictationDelivery;val a=requireNotNull(d.start());d.seal(a,true);d.finish(a,"fixture");looper.idle()
         reply(calls("session.create").single(), """{"session_id":"runtime","stored_session_id":"saved"}""")

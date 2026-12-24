@@ -450,12 +450,27 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
     }
     internal fun promoteDictation(from: DictationAddress, to: DictationAddress, runtime: String): Boolean {
-        if (showing(to) || memory.load(to.owner, to.slot) != null) return false
+        val stored = (to.slot as? ComposerSlot.Stored)?.id ?: return false
+        if (from.owner != to.owner || showing(to) || memory.load(to.owner, to.slot) != null) return false
+        // DictationDelivery already checked the create echoes and capture epoch. Only the
+        // visible origin may acquire the corresponding authenticated attachment.
+        val key = if (showing(from)) {
+            if (historyOwner == null || !currentSearchOwner() || boundOwner != activeOwner()) return false
+            val host = graph.modelCatalog.owner(to.owner.profile) ?: return false
+            if (host.device != to.owner.dashboard) return false
+            IndicatorKey(host, stored)
+        } else null
         val current = currentDictation(from)
         memory.save(to.owner, to.slot, current); memory.save(from.owner, from.slot, LocalComposer())
         publishComposer(to, current); publishComposer(from, LocalComposer())
         if (memory.localSlot(from.owner) == from.slot) memory.selectLocal(from.owner, ComposerSlot.Local)
-        if (showing(from)) { composerSlot = to.slot; runtimeId = runtime; attachedEpoch = graph.connectedEpoch; remember() }
+        if (key != null) {
+            composerSlot = to.slot
+            indicatorKey = key
+            attachedEpoch = graph.connectedEpoch
+            runtimeId = runtime
+            remember()
+        }
         return true
     }
     internal fun validDictationRuntime(a: DictationAddress, runtime: String) = if (showing(a))
