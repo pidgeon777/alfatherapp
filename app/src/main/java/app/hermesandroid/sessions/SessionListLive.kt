@@ -81,7 +81,7 @@ internal class SessionListLive(
 
     private fun unavailable() { phases.clear(); runtimes.clear(); streaming.clear(); turns.clear() }
 
-    fun active(reply: JsonElement?, at: Long, profile: String = "default") {
+    fun active(reply: JsonElement?, at: Long, profile: String = "default", foreignRuntime: String? = null) {
         if (at != version) return
         val rows = reply.obj()?.get("sessions") as? JsonArray
         if (rows == null) return unavailable()
@@ -91,6 +91,7 @@ internal class SessionListLive(
             val row = value.obj() ?: return unavailable()
             if (listOf("profile_name", "profile").any { it in row && row.wireText(it) != profile }) continue
             val runtime = row.wireText("id") ?: return unavailable()
+            if (runtime == foreignRuntime) continue
             val stored = row.wireText("session_key") ?: return unavailable()
             mapped[runtime] = stored
             val status = row.wireText("status") ?: "unknown"
@@ -125,12 +126,13 @@ internal class SessionListLive(
         delegates.keys.retainAll(next.keys); delegates.putAll(next)
     }
 
-    fun event(e: HermesEvent, profile: String) {
+    fun event(e: HermesEvent, profile: String, foreignRuntime: String? = null) {
         val p = e.payload
         if (("profile_name" in p && p.wireText("profile_name") != profile) || ("profile" in p && p.wireText("profile") != profile)) return
         val runtime = if (e.type == "session.info" || e.type == "session.reclaimed")
             p.wireText("session_id") ?: e.sessionId else e.sessionId
-        if (runtime.isBlank()) return
+        if (runtime.isBlank() || runtime == foreignRuntime) return
+        if (e.type == "session.info" && e.sessionId.isNotBlank() && runtime != e.sessionId) return
         if (e.type == "session.info") p.wireText("stored_session_id")?.let { stored ->
             val previous = runtimes.put(runtime, stored)
             if (previous != stored) {

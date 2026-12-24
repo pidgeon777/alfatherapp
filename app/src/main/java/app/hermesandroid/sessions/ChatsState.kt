@@ -221,13 +221,15 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                     val attached = open.attachedTitleProfile(runtime, id)
                     if (runtime == open.runtimeId && attached == null) return@listen
                     val mapped = live.stored(runtime)
-                    if (mapped != null && (mapped != id || attached != null && attached != owner.profile)) return@listen
+                    if (mapped != null && mapped != id) return@listen
                     val profile = attached ?: mapped?.let { owner.profile }
                         ?: payload.wireText("profile_name") ?: payload.wireText("profile")
                         ?: sessions.singleOrNull { it.id == id }?.address()?.first ?: return@listen
                     if (profile == "all" || listOf("profile_name", "profile").any {
                             it in payload && payload.wireText(it) != profile
                         }) return@listen
+                    if ("stored_session_id" in payload && payload.wireText("stored_session_id") != id) return@listen
+                    if (open.runtimeId != null && open.storedId == id && open.pickerProfile == profile && attached == null) return@listen
                     val key = profile to id
                     if (attached != null) open.receiveTitle(title)
                     val name = Name(readablePreview(title), true)
@@ -238,7 +240,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 else -> {
                     if (owner.dashboard != graph.activeDashboard || owner.profile != graph.profile) return@listen
                     if (event.type !in TOKEN_EVENTS) ensureOwner()
-                    live.event(event, owner.profile)
+                    live.event(event, owner.profile, graph.foreignRuntime)
                     when (event.type) {
                         "subagent.start", "subagent.complete", "background.complete" -> requestLive()
                         "message.complete" -> scheduleCatalog()
@@ -430,7 +432,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 val at = live.version
                 val active = runCatching { source.rpc("session.active_list") }.getOrNull()
                 if (!valid() || generation != live.generation || !client.connected.value) return@launch
-                if (at != live.version) livePending = true else live.active(active, at, owner.profile)
+                if (at != live.version) livePending = true else live.active(active, at, owner.profile, graph.foreignRuntime)
                 if (!rosterUnsupported) {
                     val result = runCatching { source.rpc("subagent.roster") }
                     if (!valid() || generation != live.generation || !client.connected.value) return@launch

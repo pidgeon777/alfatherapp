@@ -128,6 +128,40 @@ class DictationDeliveryTest {
         assertTrue(chat.requests.isEmpty())
     }
 
+    @Test fun mergedForeignTitleSurvivesUnqualifiedInfoWithoutLendingTheRuntime() {
+        connect()
+        val chats = graph.chats
+        val local = SessionRow("S", "Global", null, 1.0, "chat", false)
+        val foreign = local.copy(profile = "helper", title = "Foreign")
+        chats.sessions.addAll(listOf(local, foreign, foreign.copy(id = "other")))
+        attachShared("helper")
+        emit("session.info", """{"stored_session_id":"S","running":true,"model":"private"}""")
+        emit("session.title", """{"session_id":"S","profile_name":"helper","title":"Changed"}""")
+        assertEquals("Changed", chat.title)
+        assertEquals(listOf("Global", "Changed", "Foreign"), chats.sessions.map { it.title })
+        assertNull(chats.liveModel(local)); assertNull(chats.running["S"])
+        emit("session.title", """{"session_id":"S","profile":"default","title":"Not global"}""")
+        emit("session.title", """{"session_id":"S","profile":"helper","profile_name":"default","title":"Conflict"}""")
+        emit("session.title", """{"session_id":"other","profile":"helper","title":"Wrong SID"}""")
+        emit("session.title", """{"session_id":"S","profile":"helper","title":"Stale runtime"}""", "stale")
+        emit("session.info", """{"session_id":"R","stored_session_id":"S","profile":"default","model":"wrong"}""", "stale")
+        assertNull(chats.liveModel(local))
+        assertEquals("Changed", chat.title)
+        assertEquals(listOf("Global", "Changed", "Foreign"), chats.sessions.map { it.title })
+        assertEquals("default", graph.profile)
+    }
+
+    @Test fun mergedForeignTitleRejectsConflictingResumeEvidence() {
+        connect()
+        val row = SessionRow("S", "Foreign", null, 1.0, "chat", false, profile = "helper")
+        graph.chats.sessions += row
+        chat.open("S", "Foreign", "helper"); looper.idle()
+        reply(calls("session.resume").single(), """{"session_id":"R","resumed":"S","session_key":"other","info":{"profile_name":"helper"}}""")
+        emit("session.title", """{"session_id":"S","profile":"helper","title":"Mismatch"}""")
+        assertEquals("Foreign", chat.title)
+        assertEquals(row, graph.chats.sessions.single())
+    }
+
     @Test @Config(qualifiers = "it") fun anonymousReplayAfterTextStartNeedsCorrelatedProof() = replayAfterStart(false)
     @Test @Config(qualifiers = "it") fun anonymousReplayAfterVoiceStartNeedsCorrelatedProof() = replayAfterStart(true)
 

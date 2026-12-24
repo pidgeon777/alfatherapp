@@ -844,7 +844,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             val identities = listOfNotNull(r.str("stored_session_id"), r.str("session_key"), r.str("resumed"), info?.str("stored_session_id"))
                 .filter(String::isNotBlank)
             require(r.str("stored_session_id")?.let { it==stored } != false && info?.str("profile_name")?.let { it==pickerProfile } != false)
-            val confirmed = identities.isNotEmpty() && identities.all { it == stored }
+            val confirmed = identities.isNotEmpty() && identities.all { it == stored } &&
+                listOfNotNull(r, info).all { data ->
+                    listOf("profile", "profile_name").all { it !in data || data.str(it) == pickerProfile } &&
+                        listOf("session_key", "resumed", "stored_session_id").all { it !in data || data.str(it) == stored } &&
+                        ("session_id" !in data || data.str("session_id") == resumedRuntime)
+                }
             attachedPickTarget = if (confirmed && r.str("stored_session_id")==stored && (!client.sessionAuthority || info?.str("desktop_protocol")=="hermes-gateway-v1" && resumedRuntime==stored)) targetFor(r,resumedRuntime,stored,pickerProfile) else null
             val nextGeneration=r["execution_generation"]?.let { (it as? JsonPrimitive)?.contentOrNull?.toLongOrNull() }
             if (indicatorGeneration != null && nextGeneration != indicatorGeneration || !confirmed) {
@@ -855,9 +860,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             attestDelegation(r)
             running = r.bool("running") ?: false
             applyInfo(info, acceptInfoUsage = confirmed)
-            if (confirmed && listOf(r, info).filterNotNull().all { data ->
-                    listOf("profile", "profile_name").all { it !in data || data.str(it) == pickerProfile }
-                }) requestBinding()?.let { graph.adoptOpenRequests(r["open_requests"] as? JsonArray, it) }
+            if (confirmed) requestBinding()?.let { graph.adoptOpenRequests(r["open_requests"] as? JsonArray, it) }
             afterAttach()
         } catch (e: CancellationException) {
             throw e
@@ -893,7 +896,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private fun matchesInfo(info: JsonObject, binding: ContextBinding): Boolean =
         listOf("stored_session_id", "session_key", "resumed").all { info.str(it)?.let { value -> value == binding.stored } != false } &&
             info.str("session_id")?.let { it == binding.runtime } != false &&
-            info.str("profile_name")?.let { it == binding.owner.profile } != false &&
+            listOf("profile_name", "profile").all { it !in info || info.str(it) == binding.owner.profile } &&
             (!client.sessionAuthority || info.str("desktop_protocol")?.let { it == "hermes-gateway-v1" } != false)
 
     private fun readInfo(binding: ContextBinding) {
@@ -1734,6 +1737,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     internal fun attachedTitleProfile(runtime: String, stored: String): String? {
         if (!isOpen || runtime.isBlank() || runtimeId != runtime || storedId != stored ||
+            indicatorKey?.physical != stored || indicatorKey?.host?.profile != pickerProfile ||
             boundOwner != activeOwner() || attachedEpoch != graph.connectedEpoch ||
             historyOwner == null || !currentSearchOwner()) return null
         return pickerProfile

@@ -189,6 +189,8 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
     val chats by chatsLoaded
     private val chatLoaded = lazy { ChatState(this, context) }
     val chat by chatLoaded
+    internal val foreignRuntime: String?
+        get() = if (chatLoaded.isInitialized() && chat.pickerProfile != profile) chat.runtimeId else null
     val tasks by lazy { app.hermesandroid.tasks.TasksState(this) }
     val bots by lazy { app.hermesandroid.bots.BotsState(this, context) }
     val hostConfig by lazy { app.hermesandroid.settings.HostConfig(this) }
