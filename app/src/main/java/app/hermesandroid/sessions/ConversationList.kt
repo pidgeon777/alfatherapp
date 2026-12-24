@@ -173,7 +173,7 @@ private fun ChatsState.counts(profile: String, waiting: Set<String>, stars: Set<
         if (row.archived) { if (row.source != "cron") add(Filter.Archived); continue }
         if (row.source == "cron") { add(Filter.Scheduled); continue }
         add(Filter.All)
-        if (row.id in stars) add(Filter.Starred)
+        if (isStarred(row, stars)) add(Filter.Starred)
         if (isUnread(row)) add(Filter.Unread)
         if ((row.profile ?: profile) == profile && (row.id in waiting || running[row.id] == "waiting")) add(Filter.Approval)
         if (phase(row).isWorking()) add(Filter.Running)
@@ -183,10 +183,10 @@ private fun ChatsState.counts(profile: String, waiting: Set<String>, stars: Set<
     return counts
 }
 
-@Composable internal fun ConversationList(graph: AppGraph, delegate: DelegateDrawer, eligible: List<SessionRow>,
+@Composable internal fun ConversationList(graph: AppGraph, delegate: DelegateDrawer,
     waiting: Set<String>, active: Boolean, connected: Boolean, error: String?,
     go: (Page) -> Unit, create: () -> Unit, profileAction: () -> Unit, toggleSearch: () -> Unit,
-    search: @Composable () -> Unit, dismiss: () -> Unit, open: (String, String, String?) -> Unit,
+    search: @Composable () -> Unit,
     render: @Composable (ConversationItem) -> Unit) {
     val chats = graph.chats
     val drawer = chats.drawer
@@ -197,17 +197,9 @@ private fun ChatsState.counts(profile: String, waiting: Set<String>, stars: Set<
     val searching = drawer.searching || chats.query.isNotEmpty()
     val stars by remember(chats) { derivedStateOf { chats.starred.toSet() } }
     val rows by remember(delegate.roots, o, waiting, stars, profile) {
-        derivedStateOf { ordered(delegate.roots.map { chats.conversation(it, profile, waiting, stars) }, controls, o) }
+        derivedStateOf { drawer.onOrder?.invoke(); ordered(delegate.roots.map { chats.conversation(it, profile, waiting, stars) }, controls, o) }
     }
     val counts by remember(chats, profile, waiting, stars) { derivedStateOf { chats.counts(profile, waiting, stars) } }
-    val remoteSearch = chats.query.isNotBlank()
-    val allowed = remember(eligible, controls.pins) { eligible.filter(controls.pins::admits) }
-    val loaded = rememberLoadedResults(graph, remoteSearch, allowed)
-    val remote = if (!remoteSearch) emptyList() else {
-        val restricted = controls.pins == PinMode.Only || controls.pins == PinMode.Rest
-        val ids = if (restricted) allowed.mapTo(hashSetOf()) { (it.profile ?: profile) to it.id } else emptySet()
-        chats.remoteHits(allowed).filter { !restricted || (it.profile to it.id) in ids }
-    }
     val locale = LocalConfiguration.current.locales[0]
     val clock = remember(locale, active) { ReceiptClock(locale) }
     val ticking = active && o.time && o.format == ReceiptFormat.Relative
@@ -246,8 +238,7 @@ private fun ChatsState.counts(profile: String, waiting: Set<String>, stars: Set<
                                 chats.error?.let { item("err") { ErrorState(it) { chats.refresh() } } }
                                 delegateCoverage(delegate)
                                 conversationSections(rows, controls, o.view, delegate, dashboard, profile, render)
-                                if (remoteSearch) searchResults(graph, loaded, remote, dismiss, open)
-                                if (rows.isEmpty() && remote.isEmpty() && loaded.isEmpty() && !chats.searching && !chats.searchFailed) {
+                                if (rows.isEmpty()) {
                                     item("empty") {
                                         if (chats.refreshing) Skeleton(4)
                                         else EmptyState(AF.Chats, stringResource(R.string.chatsscreen_no_match),

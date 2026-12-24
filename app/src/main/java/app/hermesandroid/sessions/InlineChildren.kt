@@ -90,6 +90,19 @@ internal fun DelegateDrawer.key(row: SessionRow) = host?.let { h -> row.profile?
         DelegateDisclosure(row.title,key in expanded) { toggle(key) }
 }
 
+/** Filter display edges only. Keep the original parent proof and quarantine for history.
+ * Promote a matching child whose immediate parent is hidden; never resurrect a filtered
+ * sibling on expansion or manufacture a composer for a read-only result. */
+internal fun DelegateDrawer.project(rows: List<SessionRow>): DelegateDrawer {
+    val source = tree ?: return copy(roots = rows)
+    val keys = rows.mapNotNullTo(hashSetOf()) { key(it) }
+    val displayed = rows.filter { row -> source.parent[key(row)] !in keys }
+    val children = source.children.mapValues { (_, children) ->
+        children.filter { it.runtimeOwner != null || it in keys }
+    }.filterValues { it.isNotEmpty() }
+    return copy(roots = displayed, tree = source.copy(children = children))
+}
+
 /** A title hit may be a child even when its parent is outside the title matches. No composer fallback. */
 internal fun DelegateDrawer.historyAction(row: SessionRow): (() -> Unit)? {
     val child = key(row) ?: return null

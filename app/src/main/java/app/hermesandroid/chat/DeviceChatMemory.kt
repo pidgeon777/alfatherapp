@@ -80,6 +80,19 @@ internal class DeviceChatMemory(context: Context) {
         prefs.edit().putString("last:${owner.key}", json.encodeToString(destination)).apply()
     }
     fun load(owner: ChatOwner, slot: ComposerSlot) = prefs.getString(owner.composerKey(slot), null)?.let { runCatching { json.decodeFromString<LocalComposer>(it) }.getOrNull() }
+    /** One preferences snapshot per catalog batch. Read only the existing stored composer slots. */
+    fun storedBatch(dashboard: String, keys: List<Pair<String, String>>): Map<Pair<String, String>, LocalComposer> {
+        val snapshot = prefs.all
+        val owners = mutableMapOf<String, ChatOwner>()
+        return buildMap {
+            for (key in keys) {
+                val owner = owners.getOrPut(key.first) { ChatOwner(dashboard, key.first) }
+                val raw = snapshot[owner.threadKey(key.second)] as? String ?: continue
+                runCatching { json.decodeFromString<LocalComposer>(raw) }.getOrNull()?.let { put(key, it) }
+            }
+        }
+    }
+
     fun save(owner: ChatOwner, slot: ComposerSlot, value: LocalComposer) {
         val key = owner.composerKey(slot)
         prefs.edit().apply { if (value == LocalComposer()) remove(key) else putString(key, json.encodeToString(value)) }.apply()

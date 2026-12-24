@@ -74,7 +74,6 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hermesandroid.AppGraph
-import app.hermesandroid.net.str
 import app.hermesandroid.ui.components.AfField
 import app.hermesandroid.ui.components.ago
 import app.hermesandroid.ui.components.Divider
@@ -147,16 +146,18 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
     val presentation = remember(identityRevision,graph.profile,s.drawer) { s.boundDrawer() }
     androidx.compose.runtime.key(presentation) {
         val eligible by remember(s) { derivedStateOf { s.eligible() } }
-        val candidates = if (graph.store.conversations.view == ConversationView.Classic) eligible else {
+        val classic = graph.store.conversations.view == ConversationView.Classic
+        val catalog by remember(s) { derivedStateOf { s.listed } }
+        val hierarchy = rememberDelegateDrawer(graph, if (classic) eligible else catalog)
+        val delegate = if (classic) hierarchy else {
             val profile = graph.profile
             val filtered by remember(eligible, profile) { derivedStateOf {
                 val pins = presentation.controls.pins
                 val q = s.query.trim()
                 eligible.filter { pins.admits(it) && s.matchesLocal(it, profile, q) }
             } }
-            filtered
+            remember(hierarchy, filtered) { hierarchy.project(filtered) }
         }
-        val delegate = rememberDelegateDrawer(graph, candidates)
         Box(Modifier.onGloballyPositioned { position -> open = position.boundsInWindow().width > 0f }) {
             SidebarContent(graph, presentation, eligible, delegate, open && resumed, onClose)
         }
@@ -193,7 +194,7 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
     }
     val connected by graph.client.connected.collectAsStateWithLifecycle()
     val lastError by graph.client.lastError.collectAsStateWithLifecycle()
-    val waiting by remember(graph) { derivedStateOf { graph.requests.mapNotNull { it.params.str("session_id") }.toSet() } }
+    val waiting by remember(graph) { derivedStateOf { s.waitingIds() } }
     // A style/metadata change, a restored anchor, or a new dataset must never page the network.
     LaunchedEffect(list,s) {
         snapshotFlow { list.isScrollInProgress && list.layoutInfo.visibleItemsInfo.lastOrNull()?.index?.let { it >= list.layoutInfo.totalItemsCount - 5 } == true }
@@ -211,10 +212,9 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
             }
         }
         val controls = presentation.controls
-        ConversationList(graph, delegate, eligible, waiting, active, connected, lastError, ::go,
+        ConversationList(graph, delegate, waiting, active, connected, lastError, ::go,
             { leaveSearch(); graph.chat.openNew(); onClose() }, { profilesSheet = true }, ::toggleSearch,
-            { SearchField(s, profileTitle(profile), searchFocus(focusSearch) { focusSearch = false }) },
-            { leaveSearch(); onClose() }, ::open) { item ->
+            { SearchField(s, profileTitle(profile), searchFocus(focusSearch) { focusSearch = false }) }) { item ->
             val chat = item.row
             val key = chat.drawerKey(scopeId, profile)
             if (chat.treeHistoryOnly) {
@@ -225,7 +225,9 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
             } else SidebarRow(s, chat, item.approval, { dialog = it }, DrawerEntry(chat, 0), appearance,
                 controls.details[key] == true, { if (controls.details.remove(key) == null) controls.details[key] = true },
                 graph.chat.storedId == chat.id && (graph.chat.chatProfile ?: profile) == (chat.profile ?: profile),
-                (chat.profile ?: profile) == profile && connected, { delegate.Branch(chat) }, item, graph.store.conversations) {
+                (chat.profile ?: profile) == profile && connected, { delegate.Branch(chat) },
+                if (graph.store.conversations.view == ConversationView.Draft || controls.details[key] == true)
+                    item.copy(local = s.indicators.get(chat.profile ?: profile, chat.id)) else item, graph.store.conversations) {
                 open(chat.id, chat.title, chat.profile)
             }
         }
@@ -250,7 +252,7 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
         val startOfToday = remember { Calendar.getInstance().apply { set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis }
         val visible = remember(eligible,s.query) { eligible.filter { s.query.isBlank() || it.matchesDrawerTitle(s.query.trim()) } }
         val activeSearch = fieldVisible && s.query.isNotBlank()
-        val loaded = rememberLoadedResults(graph, activeSearch, eligible)
+        val loaded = rememberLoadedResults(graph, active && activeSearch, eligible)
         val remote = if (activeSearch) s.remoteHits(eligible) else emptyList()
         val flat = s.filter == Filter.Archived || s.filter == Filter.Scheduled
         val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
@@ -413,7 +415,7 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
                     )
                 }
                 .combinedClickable(onClick = { Haptic.Light.perform(view); onClick() }, onLongClick = { Haptic.Medium.perform(view); menu = true })
-        val signals = DrawerSignals(needsApproval,unread,runState.takeIf { activeOwner || !it.isWorking() },row.id in s.starred,s.botOf(row),selected,
+        val signals = DrawerSignals(needsApproval,unread,runState.takeIf { activeOwner || !it.isWorking() },s.isStarred(row),s.botOf(row),selected,
             s.liveCount(row).takeIf { activeOwner },s.lastEvent(row),s.liveModel(row))
         if (item != null && options != null) ConversationBody(item, options, signals, expanded, toggleDetail, gestures, branch)
         else if(appearance.layout != DrawerLayout.Original) DrawerRowBody(entry,appearance,
@@ -431,7 +433,7 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
                 needsApproval -> Icon(AF.VerifiedUser, stringResource(R.string.chatsscreen_awaiting_approval), tint = c.attention, modifier = Modifier.size(14.dp))
                 isRunning -> CircularProgressIndicator(Modifier.size(12.dp), color = c.text, strokeWidth = 1.5.dp)
                 unread -> Box(Modifier.size(6.dp).clip(CircleShape).background(c.accent))
-                row.id in s.starred -> Icon(AF.Star, null, tint = c.tertiary, modifier = Modifier.size(11.dp))
+                s.isStarred(row) -> Icon(AF.Star, null, tint = c.tertiary, modifier = Modifier.size(11.dp))
             }
         }
         if(appearance.modelPhase || appearance.activityCount) Column(Modifier.padding(horizontal=22.dp)) { DrawerMetadata(row,appearance,signals) }
@@ -466,11 +468,11 @@ private fun SessionMenu(open: Boolean, onDismiss: () -> Unit, s: ChatsState, row
     val c = C.colors
     DropdownMenu(open, onDismiss) {
         DropdownMenuItem({ Text(pinLabel(row)) }, { onDismiss(); s.setPinned(row, !row.pinned) }, leadingIcon = { Icon(AF.PushPin, null) })
-        DropdownMenuItem({ Text(stringResource(if (row.id in s.starred) R.string.chatsscreen_unstar else R.string.chatsscreen_star)) }, { onDismiss(); s.toggleStar(row) }, leadingIcon = { Icon(AF.StarBorder, null) })
-        DropdownMenuItem({ Text(stringResource(if (unread) R.string.chatsscreen_mark_read else R.string.chatsscreen_mark_unread)) }, { onDismiss(); if (unread) s.markSeen(row.id) else s.markUnread(row) },
+        DropdownMenuItem({ Text(stringResource(if (s.isStarred(row)) R.string.chatsscreen_unstar else R.string.chatsscreen_star)) }, { onDismiss(); s.toggleStar(row) }, leadingIcon = { Icon(AF.StarBorder, null) })
+        DropdownMenuItem({ Text(stringResource(if (unread) R.string.chatsscreen_mark_read else R.string.chatsscreen_mark_unread)) }, { onDismiss(); if (unread) s.markSeen(row) else s.markUnread(row) },
             leadingIcon = { Icon(if (unread) AF.MarkEmailRead else AF.MarkEmailUnread, null) })
         DropdownMenuItem({ Text(stringResource(R.string.chatsscreen_rename_menu)) }, { onDismiss(); onDialog(Dialog.Rename(row)) }, leadingIcon = { Icon(AF.Edit, null) })
-        DropdownMenuItem({ Text(stringResource(R.string.chatsscreen_move_menu)) }, { onDismiss(); onDialog(Dialog.Move(row)) }, leadingIcon = { Icon(AF.DriveFileMove, null) })
+        if (s.canMove(row)) DropdownMenuItem({ Text(stringResource(R.string.chatsscreen_move_menu)) }, { onDismiss(); onDialog(Dialog.Move(row)) }, leadingIcon = { Icon(AF.DriveFileMove, null) })
         if (row.source != "cron") DropdownMenuItem({ Text(archiveLabel(row)) }, { onDismiss(); s.setArchived(row, !row.archived) },
             leadingIcon = { Icon(if (row.archived) AF.Unarchive else AF.Archive, null) })
         DropdownMenuItem({ Text(stringResource(R.string.chatsscreen_delete_menu), color = c.red) }, { onDismiss(); onDialog(Dialog.Delete(row)) }, leadingIcon = { Icon(AF.Delete, null, tint = c.red) })
@@ -486,7 +488,7 @@ fun ProjectsScreen(graph: AppGraph, onBack: () -> Unit) {
     Column(Modifier.fillMaxSize()) {
         PageBar({ if (s.openProject != null) s.openProject = null else onBack() }, trailing = { if (s.openProject == null) CapsuleIcon(AF.Add, stringResource(R.string.chatsscreen_new_project)) { dialog = Dialog.NewProject } })
         val p = s.openProject
-        if (p != null) ProjectPage(s, p, onOpen = { id, title -> graph.chat.open(id, title) }, onNewChat = { graph.chat.openNew(it) }, bottomInset = 0.dp) { dialog = it }
+        if (p != null) ProjectPage(s, p, onOpen = { graph.chat.open(it.id, it.title, it.profile) }, onNewChat = { graph.chat.openNew(it) }, bottomInset = 0.dp) { dialog = it }
         else {
             ScreenHeader(stringResource(R.string.chatsscreen_spaces), stringResource(R.string.chatsscreen_projects), "%02d".format(s.projects.size))
             ScrollRule()
@@ -509,7 +511,7 @@ private fun FilterMenu(s: ChatsState, open: Boolean, onDismiss: () -> Unit) {
     }
     DropdownMenu(open, onDismiss) {
         item(Filter.All, stringResource(R.string.chatsscreen_filter_all), AF.Inbox)
-        item(Filter.Starred, stringResource(R.string.chatsscreen_filter_starred), AF.StarBorder, s.listed.count { it.id in s.starred })
+        item(Filter.Starred, stringResource(R.string.chatsscreen_filter_starred), AF.StarBorder, s.listed.count { s.isStarred(it) })
         HorizontalDivider()
         item(Filter.Unread, stringResource(R.string.chatsscreen_filter_unread), AF.Circle, s.listed.count(s::isUnread))
         item(Filter.Approval, stringResource(R.string.chatsscreen_filter_approval_menu), AF.VerifiedUser)
@@ -565,7 +567,8 @@ private fun SearchField(s: ChatsState, profile: String, focusModifier: Modifier)
         Box(Modifier.weight(1f)) {
             val hint = stringResource(R.string.chatsscreen_search_in, profile)
             if (s.query.isEmpty()) Text(hint, style = CType.subheadline, color = c.secondary)
-            BasicTextField(s.query, s::onQueryChange, singleLine = true, textStyle = CType.subheadline.copy(color = c.text), cursorBrush = SolidColor(c.accent), modifier = focusModifier.fillMaxWidth().semantics { contentDescription = hint })
+            val local = s.localSearch
+            BasicTextField(s.query, { if (local == s.localSearch) s.onQueryChange(it) }, singleLine = true, textStyle = CType.subheadline.copy(color = c.text), cursorBrush = SolidColor(c.accent), modifier = focusModifier.fillMaxWidth().semantics { contentDescription = hint })
         }
         if (s.query.isNotEmpty()) Box(Modifier.size(48.dp).pressable(label = stringResource(R.string.chatsscreen_clear)) { s.onQueryChange("") }, contentAlignment = Alignment.Center) {
             Icon(AF.Cancel, null, tint = c.secondary, modifier = Modifier.size(17.dp))
@@ -609,7 +612,7 @@ private fun SessionRowView(s: ChatsState, row: SessionRow, needsApproval: Boolea
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(row.title, style = CType.callout.medium(), color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    if (row.id in s.starred) Icon(AF.Star, null, tint = c.accent, modifier = Modifier.size(11.dp))
+                    if (s.isStarred(row)) Icon(AF.Star, null, tint = c.accent, modifier = Modifier.size(11.dp))
                     if (row.updated > 0) Text(
                         ago(row.updated),
                         style = CType.data, color = c.secondary,
@@ -707,7 +710,7 @@ private fun ProjectTile(s: ChatsState, p: Project, onDialog: (Dialog) -> Unit) {
 }
 
 @Composable
-private fun ProjectPage(s: ChatsState, p: Project, onOpen: (String, String) -> Unit, onNewChat: (String?) -> Unit, bottomInset: Dp, onDialog: (Dialog) -> Unit) {
+private fun ProjectPage(s: ChatsState, p: Project, onOpen: (SessionRow) -> Unit, onNewChat: (String?) -> Unit, bottomInset: Dp, onDialog: (Dialog) -> Unit) {
     val c = C.colors
     androidx.activity.compose.BackHandler { s.openProject = null }
     // No fixed header here: the project's title scrolls with its lanes, so the rule sits under the bar.
@@ -725,7 +728,7 @@ private fun ProjectPage(s: ChatsState, p: Project, onOpen: (String, String) -> U
         }
         s.lanes.forEach { lane ->
             row("lane-" + lane.id) { SectionHeader(lane.title, lane.sessions.size, collapsed = false) {} }
-            rows(lane.sessions, key = { lane.id + it.id }) { row -> SessionRowView(s, row, false, onDialog) { onOpen(row.id, row.title) } }
+            rows(lane.sessions, key = { it.drawerKey(lane.id, "default") }) { row -> SessionRowView(s, row, false, onDialog) { onOpen(row) } }
         }
         if (s.lanes.isEmpty()) item { Text(stringResource(R.string.chatsscreen_project_empty), style = CType.subheadline, color = c.secondary, modifier = Modifier.padding(16.dp)) }
     }

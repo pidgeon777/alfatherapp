@@ -20,9 +20,35 @@ internal class SessionListLive(
     val delegates = mutableStateMapOf<String, Int>()
     val streaming = mutableStateMapOf<String, Boolean>()
     val receipts = mutableStateMapOf<String, Double>()
-    private val lastCompletion = mutableMapOf<String, String>()
+    // A row can outlive several runtimes and many turns. Check identity before *any* write.
+    class Turn(val runtime: String, var id: String?, var submission: String?)
+    private val turns = mutableMapOf<String, Turn>()
+    fun turn(id: String) = turns[id]
+    private val retired = mutableMapOf<String, LinkedHashSet<String>>()
+    var onTurn: (String, Turn, Boolean) -> Unit = { _, _, _ -> }
+    private fun remember(id: String, key: String) {
+        val history = retired.getOrPut(id) { linkedSetOf() }
+        history.add(key)
+        if (history.size > 256) history.remove(history.first())
+    }
+    private fun end(id: String) {
+        val turn = turns.remove(id) ?: return
+        turn.id?.let { remember(id, "t:$it") }
+        turn.submission?.let { remember(id, "s:$it") }
+        onTurn(id, turn, true)
+    }
+    private fun rebind(runtime: String, old: String, new: String) {
+        // A runtime can be reused for a different stored chat. Carry replay fences, not its state.
+        if (old == new) return
+        val turn = turns[old]?.takeIf { it.runtime == runtime }
+        turn?.id?.let { remember(new, "t:$it") }
+        turn?.submission?.let { remember(new, "s:$it") }
+        retired[old]?.forEach { remember(new, it) }
+        if (turn != null) { turns.remove(old); streaming.remove(old) }
+    }
+    fun resetOwner() { retired.clear() }
     fun stored(runtime: String) = runtimes[runtime]
-    private val runtimes = mutableMapOf<String, String>()
+    private val runtimes = mutableStateMapOf<String, String>()
     var generation = 0L; private set
     // A snapshot requested before a transition must not erase a newer push.
     var version = 0L; private set
@@ -30,12 +56,12 @@ internal class SessionListLive(
     fun disconnect() {
         generation++; version++
         phases.clear(); runtimes.clear(); delegates.clear(); events.clear(); models.clear()
-        streaming.clear(); receipts.clear(); lastCompletion.clear()
+        streaming.clear(); receipts.clear(); turns.clear()
     }
 
-    private fun unavailable() { phases.clear(); runtimes.clear(); streaming.clear() }
+    private fun unavailable() { phases.clear(); runtimes.clear(); streaming.clear(); turns.clear() }
 
-    fun active(reply: JsonElement?, at: Long) {
+    fun active(reply: JsonElement?, at: Long, profile: String = "default") {
         if (at != version) return
         val rows = reply.obj()?.get("sessions") as? JsonArray
         if (rows == null) return unavailable()
@@ -43,11 +69,18 @@ internal class SessionListLive(
         val mapped = mutableMapOf<String, String>()
         for (value in rows) {
             val row = value.obj() ?: return unavailable()
+            if (listOf("profile_name", "profile").any { it in row && row.wireText(it) != profile }) continue
             val runtime = row.wireText("id") ?: return unavailable()
             val stored = row.wireText("session_key") ?: return unavailable()
             mapped[runtime] = stored
             val status = row.wireText("status") ?: "unknown"
             if (!next[stored].isWorking()) next[stored] = status
+        }
+        mapped.forEach { (runtime, id) -> runtimes[runtime]?.let { rebind(runtime, it, id) } }
+        for ((id, turn) in turns.toMap()) {
+            if (mapped[turn.runtime] != id || !next[id].isWorking()) {
+                turns.remove(id); streaming.remove(id)
+            }
         }
         // Missing from a successful complete snapshot after known work is evidence; malformed/failed is not.
         for ((id, was) in phases.toMap()) if (was.isWorking() && (id !in next || next[id] == "idle")) {
@@ -73,7 +106,7 @@ internal class SessionListLive(
 
     fun event(e: HermesEvent, profile: String) {
         val p = e.payload
-        if (p.wireText("profile_name")?.let { it != profile } == true) return
+        if (("profile_name" in p && p.wireText("profile_name") != profile) || ("profile" in p && p.wireText("profile") != profile)) return
         val runtime = if (e.type == "session.info" || e.type == "session.reclaimed")
             p.wireText("session_id") ?: e.sessionId else e.sessionId
         if (runtime.isBlank()) return
@@ -81,20 +114,24 @@ internal class SessionListLive(
             val previous = runtimes.put(runtime, stored)
             if (previous != stored) {
                 version++
+                if (previous != null) rebind(runtime, previous, stored)
                 if (previous != null && previous !in runtimes.values) {
+                    turns.remove(previous)
                     phases.remove(previous)
                     streaming.remove(previous)
                 }
             }
         }
         val id = runtimes[runtime] ?: return
+        if (p.wireText("stored_session_id")?.let { it != id } == true) return
         fun phase(value: String) {
             if (phases[id] != value) { version++; phases[id] = value }
-            if (value.isWorking()) started(id)
+            if (value.isWorking()) started(id) else turns.remove(id)
             if (!value.isWorking()) streaming.remove(id)
         }
         when (e.type) {
             "session.info" -> {
+                if (turns[id]?.let { it.runtime != runtime } == true) return
                 p.wireText("model")?.let { models[id] = it }
                 when (p.bool("running")) {
                     true -> phase("working")
@@ -104,34 +141,70 @@ internal class SessionListLive(
             }
             "session.reclaimed" -> {
                 runtimes.remove(runtime); version++
+                if (turns[id]?.runtime == runtime) { turns.remove(id); streaming.remove(id) }
                 if (id !in runtimes.values) {
                     phases.remove(id) // lost runtime, not proof of turn success
                     streaming.remove(id)
                 }
             }
             "model.update" -> p.wireText("model")?.let { models[id] = it }
-            "message.start" -> { phase("working"); streaming[id] = true; events[id] = e.type }
-            "message.delta" -> {
-                if (phases[id] == "waiting") phase("working")
-                // The first actual output is a transition. Subsequent tokens are not state writes.
-                if (phases[id].isWorking() && streaming[id] != true) streaming[id] = true
+            "message.start", "message.delta", "message.token", "tool.start", "message.complete", "message.done" -> {
+                val start = e.type == "message.start"
+                val output = e.type == "message.delta" || e.type == "message.token"
+                val terminal = e.type == "message.complete" || e.type == "message.done"
+                if (output && (p["text"] as? JsonPrimitive)?.let { it.isString && it.content.isNotEmpty() } != true) return
+                val turnId = p.wireText("turn_id")
+                val submission = p.wireText("submission_id")
+                val completion = p.wireText("completion_id")
+                val history = retired[id]
+                if (history != null && ((turnId != null && "t:$turnId" in history) ||
+                        (submission != null && "s:$submission" in history) ||
+                        (completion != null && "c:$completion" in history))) return
+                val previous = turns[id]
+                if (terminal && previous?.id != null && turnId == null && submission == null && completion == null) return
+                val outcome = if (!terminal) null else when (p.wireText("status")) {
+                    "error", "failed" -> "failed"
+                    "interrupted", "cancelled", "canceled", "stopped" -> "stopped"
+                    null, "ok", "success", "completed", "finished", "done" -> "finished"
+                    else -> return
+                }
+                if (previous != null) {
+                    val mismatch = previous.runtime != runtime ||
+                        (turnId != null && previous.id != null && previous.id != turnId) ||
+                        (submission != null && previous.submission != null && previous.submission != submission)
+                    if (mismatch && !start) return
+                    if (start && !mismatch && turnId != null && previous.id == turnId) return
+                    if (start) {
+                        previous.id?.let { remember(id, "t:$it") }
+                        turns.remove(id)
+                    }
+                }
+                if (terminal && !phases[id].isWorking() && (completion == null || e.type == "message.done")) return
+                if (output && !phases[id].isWorking() && turnId == null && submission == null) return
+                val turn = turns[id] ?: Turn(runtime, turnId, submission).also {
+                    turns[id] = it; version++
+                    if (!terminal) onTurn(id, it, false)
+                }
+                if (turn.id == null) turn.id = turnId
+                if (turn.submission == null && submission != null) {
+                    turn.submission = submission
+                    if (!terminal) onTurn(id, turn, false)
+                }
+                when {
+                    outcome != null -> {
+                        completion?.let { remember(id, "c:$it") }
+                        if (outcome == "finished") receipts[id] = System.currentTimeMillis() / 1000.0
+                        end(id); finished(id, outcome, completion); phase("idle"); events[id] = e.type
+                    }
+                    output -> if (streaming[id] != true || !phases[id].isWorking() || phases[id] == "waiting") {
+                        phase("working"); streaming[id] = true; version++
+                    }
+                    else -> { phase("working"); streaming.remove(id); events[id] = e.type }
+                }
             }
             "thinking.delta", "reasoning.delta" -> if (phases[id] == "waiting") phase("working")
-            "tool.start" -> { phase("working"); events[id] = e.type }
             "tool.complete", "subagent.start", "subagent.complete" -> events[id] = e.type
-            "message.complete", "message.done" -> {
-                if (e.type == "message.done" && !phases[id].isWorking()) return
-                val outcome = when (p.wireText("status")) {
-                    "error" -> "failed"; "interrupted" -> "stopped"; else -> "finished"
-                }
-                val completion = p.wireText("completion_id")
-                if (outcome == "finished" && (completion != null || phases[id].isWorking()) &&
-                    (completion == null || completion != lastCompletion[id])) {
-                    receipts[id] = System.currentTimeMillis() / 1000.0
-                    if (completion != null) lastCompletion[id] = completion
-                }
-                finished(id, outcome, p.wireText("completion_id")); phase("idle"); events[id] = e.type
-            }
+
         }
     }
 }

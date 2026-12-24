@@ -30,8 +30,14 @@ import kotlinx.coroutines.*
     if (eligible.none { it.id == thread.id && (it.profile ?: graph.profile) == thread.profile }) return emptyList()
     val generation = chat.opened
     val result = remember(thread,generation,q) { mutableStateOf(emptyList<LoadedMatch>()) }
-    val messages = chat.messages.toList() // immutable snapshot; no disk reads or message fetches
-    LaunchedEffect(result,messages) { result.value = withContext(Dispatchers.Default) { loadedMatches(thread,generation,messages,q) } }
+    // A replacement of the streaming tail is not a new search. Refresh on page and turn
+    // boundaries; LoadedMatch.locate still validates the exact source before navigation.
+    val size by remember(chat) { derivedStateOf { chat.messages.size } }
+    LaunchedEffect(result, size, chat.running) {
+        graph.chats.drawer.onHistoryScan?.invoke()
+        val messages = chat.messages.toList()
+        result.value = withContext(Dispatchers.Default) { loadedMatches(thread, generation, messages, q) }
+    }
     return result.value
 }
 

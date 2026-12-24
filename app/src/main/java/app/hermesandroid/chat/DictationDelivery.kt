@@ -343,7 +343,7 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         val wire = if (origin.council) "<system-reminder>\n${ChatState.COUNCIL_RULES}\n</system-reminder>\n$text" else text
         val method = when { steer -> "session.steer"; redirect -> "session.redirect"; else -> "prompt.submit" }
         job.issued = true
-        job.receipt = job.index?.pending(job.address)
+        job.receipt = job.index?.pending(job.address, sid, job.id.takeIf { job.canonical && !control })
         val ack = call(method, buildJsonObject {
             put("session_id", sid); put("text", wire)
             if (job.canonical && !control) put("submission_id", job.id)

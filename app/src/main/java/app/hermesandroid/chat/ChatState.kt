@@ -430,6 +430,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (!matchesDictation(a, expected)) return false
         if (showing(a)) applyComposer(next)
         memory.save(a.owner, a.slot, next)
+        publishComposer(a, next)
         return true
     }
     internal fun optionsMatch(
@@ -450,6 +451,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (showing(to) || memory.load(to.owner, to.slot) != null) return false
         val current = currentDictation(from)
         memory.save(to.owner, to.slot, current); memory.save(from.owner, from.slot, LocalComposer())
+        publishComposer(to, current); publishComposer(from, LocalComposer())
         if (memory.localSlot(from.owner) == from.slot) memory.selectLocal(from.owner, ComposerSlot.Local)
         if (showing(from)) { composerSlot = to.slot; runtimeId = runtime; attachedEpoch = graph.connectedEpoch; remember() }
         return true
@@ -518,7 +520,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     }
     private fun restoreComposer() {
         val slot = composerSlot ?: return
-        applyComposer(threadOwner?.let { memory.load(it, slot) } ?: LocalComposer())
+        val restored = threadOwner?.let { memory.load(it, slot) } ?: LocalComposer()
+        applyComposer(restored)
+        threadOwner?.let { publishComposer(DictationAddress(it, slot), restored) }
     }
     private fun applyComposer(snapshot: LocalComposer) {
         draftField = snapshot.field()
@@ -565,11 +569,13 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             // Include the view generation: a delayed write must never follow an identical ID into a new view.
             snapshotFlow { composerSlot?.let { Triple(opened, it, snapshot()) } }.collectLatest { change ->
                 if (change == null) return@collectLatest
+                if (isOpen && change.first == opened && change.second == composerSlot) threadOwner?.let {
+                    publishComposer(DictationAddress(it, change.second), LocalComposer.capture(draftField, attachments, draftCwd))
+                }
                 delay(300)
                 if (isOpen && change.first == opened && change.second == composerSlot && change.third == snapshot()) {
                     threadOwner?.let {
                         memory.save(it, change.second, change.third)
-                        publishComposer(DictationAddress(it, change.second), LocalComposer.capture(draftField, attachments, draftCwd))
                     }
                 }
             }
@@ -741,7 +747,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         threadOwner?.let { owner -> composerSlot?.let { dictationDelivery.leaving(DictationAddress(owner, it)) } }
         saveComposer()
         remember()
-        storedId?.let { id -> writeCache(id); if (boundOwner == activeOwner()) graph.chats.markSeen(id) }
+        storedId?.let { id -> writeCache(id); if (boundOwner == activeOwner() && currentSearchOwner()) graph.chats.markSeen(id, chatProfile ?: graph.profile) }
         keepIndicators(); indicatorKey=null; indicatorGeneration=null; infoFresh=false; percentCached=false; cachedAgents=null; agentsKnown=false; listFlight=null; touchedDuringList=null; agentsSnapshot=false
         sessionPreparing=false; sessionPreparationFailed=false
         clearContextRead()
@@ -1117,7 +1123,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 val withRefs = uploadAttachments(text, files) ?: return@launch
                 guard()
                 if (currentSearchOwner() && historyOwner != null) {
-                    receipt = composerAddress()?.let { graph.chats.indicators.pending(it) }
+                    val canonicalSubmit = client.sessionAuthority && (!running || (action ?: busyAction) == BusyAction.Queue)
+                    if (canonicalSubmit && admission?.first != original) {
+                        admission = original to java.util.UUID.randomUUID().toString()
+                    }
+                    receipt = composerAddress()?.let { graph.chats.indicators.pending(it, runtimeId,
+                        admission?.takeIf { a -> canonicalSubmit && a.first == original }?.second) }
                 }
                 accepted = if (running) busySend(withRefs, action ?: busyAction) else submit(withRefs)
             } catch (e: kotlinx.coroutines.CancellationException) { if (!isActive) throw e; addSystem(tr(R.string.chatstate_not_sent,"Connection changed"),error=true) }

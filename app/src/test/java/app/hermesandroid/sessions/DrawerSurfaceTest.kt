@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.Modifier
 
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.unit.dp
@@ -47,6 +48,478 @@ import java.time.Duration
 @Config(sdk = [29], qualifiers = "en-rUS-w390dp-h844dp-mdpi", application = HermesApp::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DrawerSurfaceTest {
+    @Test fun v3BoundaryUnknownDeliverySurvivesDisconnectAndLateAck() {
+        bind()
+        startTurn("A"); finish("A")
+        val chats = graph.chats
+        val reply = chats.indicators.pending(destination(), "R", "send-B")
+        ChatsState::class.java.getDeclaredMethod("resetLive").apply { isAccessible = true }.invoke(chats)
+        reply(Stage.Ack)
+        assertEquals(Stage.Lost, phase())
+        push("session.info", """{"stored_session_id":"S","running":true}""", "fresh")
+        push("message.delta", """{"turn_id":"X","submission_id":"other","text":"unrelated"}""", "fresh")
+        assertEquals(Stage.Lost, phase())
+        push("message.start", """{"turn_id":"B","submission_id":"send-B"}""", "fresh")
+        push("message.delta", """{"turn_id":"B","submission_id":"send-B","text":"real"}""", "fresh")
+        assertEquals(Stage.Stream, phase())
+        push("message.complete", """{"turn_id":"B","completion_id":"B"}""", "fresh")
+        assertEquals(Stage.Done, phase())
+    }
+
+    @Test fun v3BoundaryRuntimeMismatchCannotRetireAnotherStream() {
+        bind()
+        push("session.info", """{"stored_session_id":"S"}""", "stale")
+        val ack = graph.chats.indicators.pending(destination(), "R", "B")
+        ack(Stage.Ack)
+        push("message.start", """{"turn_id":"B","submission_id":"B"}""")
+        delta("B")
+        push("session.info", """{"stored_session_id":"S","running":false}""", "stale")
+        push("message.complete", """{"turn_id":"unused","completion_id":"stale"}""", "stale")
+        assertEquals(Stage.Stream, phase())
+        assertNull(graph.chats.reception(stored))
+        push("message.done", "{}")
+        assertEquals(Stage.Stream, phase())
+        push("message.complete", """{"turn_id":"B","status":"queued","completion_id":"idB"}""")
+        assertEquals(Stage.Stream, phase())
+        finish("B", "idB")
+        assertEquals(Stage.Done, phase())
+    }
+
+    @Test fun v3BoundaryRemappedRuntimeRejectsOldTurnAndSubmissionMismatch() {
+        bind()
+        startTurn("A"); delta("A")
+        val second = stored.copy(id = "other", title = "New session")
+        graph.chats.sessions += second
+        push("session.info", """{"stored_session_id":"other","running":true}""")
+        finish("A")
+        assertNull(graph.chats.reception(second))
+        assertTrue(graph.chats.phase(second).isWorking())
+        assertFalse(graph.chats.isStreaming(stored))
+    }
+
+    private fun windowsWithText(value: String) = android.view.inspector.WindowInspector.getGlobalWindowViews()
+        .asSequence().flatMap { it.roots() }.flatMap { it.semanticsOwner.rootSemanticsNode.walk() }
+        .filter { node -> node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == value } }.toList()
+
+    @Test fun v3NavigationChildOnlySearchOpensVerifiedHistoryNotComposer() {
+        show(true) { Sidebar(graph) {} }
+        val requests = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        intercept { req ->
+            requests.add(req)
+            when (req.url.encodedPath) {
+                "/api/profiles/sessions" -> """{"sessions":[{"id":"parent","title":"Root","profile":"default"},{"id":"child","title":"Needle","profile":"default","source":"subagent","parent_session_id":"parent","pinned":true}]}"""
+                "/api/sessions/child" -> """{"id":"child","profile":"default","parent_session_id":"parent","model_config":{"_delegate_from":"parent"}}"""
+                else -> """{"session_id":"child","profile":"default","messages":[{"role":"assistant","content":"Read only answer"}]}"""
+            }
+        }
+        val chats = graph.chats
+        chats.refresh(); awaitUi { chats.sessions.size == 2 }
+        choose(ConversationView.Detail)
+        chats.onQueryChange("Needle"); settle()
+        assertTrue(text("Root").isEmpty())
+        chats.drawer.controls.changeMode(PinMode.Rest); settle()
+        assertTrue(text("Needle").isEmpty())
+        chats.drawer.controls.changeMode(PinMode.Only); settle()
+        val hit = text("Needle").single()
+        assertEquals("Open read-only history", hit.config.getOrNull(SemanticsActions.OnClick)?.label)
+        click(hit)
+        awaitUi { windowsWithText("Read only answer").isNotEmpty() }
+        assertNull(graph.chat.storedId)
+        assertTrue(requests.all { it.method == "GET" })
+        assertEquals(listOf("/api/sessions/child", "/api/sessions/child/messages"),
+            requests.filter { it.url.queryParameter("profile") == "default" }.map { it.url.encodedPath })
+    }
+
+    @Test fun v3NavigationLongPressReadThenOpenForeignSibling() {
+        var closed = 0
+        show(true) { Sidebar(graph) { closed++ } }
+        intercept { """{"messages":[]}""" }
+        val chats = graph.chats
+        chats.sessions.addAll(listOf(stored, other))
+        chats.markUnread(stored); chats.markUnread(other)
+        choose(ConversationView.Detail)
+        assertTrue(text(other.title).single().config[SemanticsActions.OnLongClick].action!!.invoke()); settle()
+        click(windowsWithText("Mark as read").single())
+        assertTrue(chats.isUnread(stored)); assertFalse(chats.isUnread(other))
+        assertEquals(0, closed)
+        click(text(other.title).single())
+        assertEquals(1, closed)
+        assertEquals(stored.id, graph.chat.storedId); assertEquals(other.profile, graph.chat.chatProfile)
+    }
+
+    @Test fun v3NavigationLandscapeDestinationsReturnAndSwitchProfile() {
+        var closed = 0
+        show(true) { Box(Modifier.width(360.dp).height(288.dp)) { Sidebar(graph) { closed++ } } }
+        intercept { """{"sessions":[]}""" }
+        choose(ConversationView.Detail)
+        val drawer = graph.chats.drawer
+        for (page in listOf(app.hermesandroid.Page.Tasks, app.hermesandroid.Page.Bots,
+                app.hermesandroid.Page.Projects, app.hermesandroid.Page.Artifacts)) {
+            click(label("Tools").single())
+            val target = label(page.name).single()
+            assertTrue(target.boundsInWindow.height > 0)
+            click(target)
+            assertEquals(page, graph.page)
+            assertTrue(graph.closePanel(requireNotNull(graph.panelVisit)))
+            settle(); assertNull(graph.page); assertSame(drawer, graph.chats.drawer)
+        }
+        assertEquals(4, closed)
+        graph.profiles += "helper"
+        choose(ConversationView.Avatar)
+        click(nodes().single { it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().any { s -> s.startsWith("Profile:") } })
+        click(windowsWithText(app.hermesandroid.ui.shell.profileTitle("helper")).single())
+        assertEquals("helper", graph.profile); assertNotSame(drawer, graph.chats.drawer)
+    }
+
+    @Test fun v3NavigationLaneArrowsAndExplicitPagination() {
+        show(true) { Sidebar(graph) {} }
+        val offsets = java.util.concurrent.CopyOnWriteArrayList<String>()
+        intercept { req ->
+            val offset = requireNotNull(req.url.queryParameter("offset")); offsets.add(offset)
+            val range = if (offset == "0") 0 until ChatsState.PAGE else ChatsState.PAGE..ChatsState.PAGE
+            range.joinToString(prefix = "{\"sessions\":[", postfix = "]}") { """{"id":"id$it","title":"Entry $it"}""" }
+        }
+        val chats = graph.chats
+        chats.refresh(); awaitUi { chats.hasMore }
+        repeat(5) { chats.running["id$it"] = "running" }
+        choose(ConversationView.Lane)
+        fun firstCard() = nodes().filter { it.config.getOrNull(SemanticsActions.OnClick)?.label != null }
+            .filter { it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { value -> value.text.startsWith("Entry ") } }
+            .maxBy { it.boundsInWindow.width }.config[SemanticsProperties.Text].first().text
+        assertEquals("Entry 0", firstCard())
+        click(label("Next activity").single()); assertEquals("Entry 1", firstCard())
+        click(label("Previous activity").single()); assertEquals("Entry 0", firstCard())
+        chats.onQueryChange("Entry"); settle()
+        chats.drawer.list.requestScrollToItem(chats.drawer.list.layoutInfo.totalItemsCount - 1); settle()
+        click(text("Load more chats").single()); awaitUi { !chats.hasMore }
+        assertEquals(listOf("0", ChatsState.PAGE.toString()), offsets.toList())
+        assertEquals("id${ChatsState.PAGE}", chats.sessions.last().id)
+    }
+
+    @Test fun v3NavigationSwipePinsOnlyTouchedRow() {
+        show(true) { Sidebar(graph) {} }
+        val requests = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        intercept { requests.add(it); "{}" }
+        val chats = graph.chats
+        chats.sessions.addAll(listOf(stored, other))
+        choose(ConversationView.Detail)
+        val bounds = text(other.title).single().boundsInWindow
+        val down = android.os.SystemClock.uptimeMillis()
+        fun touch(action: Int, x: Float) {
+            val e = android.view.MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), action, x, bounds.center.y, 0)
+            try { decor.dispatchTouchEvent(e) } finally { e.recycle() }
+            settle(1)
+        }
+        touch(android.view.MotionEvent.ACTION_DOWN, bounds.left + 20)
+        repeat(12) { touch(android.view.MotionEvent.ACTION_MOVE, bounds.left + 20 + bounds.width * (it + 1) / 14) }
+        touch(android.view.MotionEvent.ACTION_UP, bounds.right - 5)
+        awaitUi { requests.any { it.method == "PATCH" } }
+        assertEquals("helper", requests.single { it.method == "PATCH" }.url.queryParameter("profile"))
+        assertEquals(listOf(stored, other.copy(pinned = true)), chats.sessions.toList())
+    }
+
+    private val other by lazy { stored.copy(title = "Other bot", profile = "helper") }
+    private fun awaitUi(condition: () -> Boolean) {
+        repeat(150) { settle(1); if (condition()) return; Thread.sleep(3) }
+        fail("condition not reached")
+    }
+
+    @Test fun v3ScopedStarsPersistWithoutSharingOrOverwritingLegacy() {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val prefs = host.get().getSharedPreferences("chats", 0)
+        val oldKey = "starred-v2:${destination().owner.key}"
+        prefs.edit().putStringSet(oldKey, setOf("legacy")).apply()
+        chats.clear()
+        val legacy = stored.copy(id = "legacy")
+        val rows = listOf(stored, other, legacy, other.copy(id = "legacy"))
+        chats.sessions.addAll(rows)
+        chats.toggleStar(other)
+        chats.applyFilter(Filter.Starred)
+        assertEquals(listOf(other, legacy), chats.eligible())
+        chats.clear(); chats.sessions.addAll(rows); chats.applyFilter(Filter.Starred)
+        assertEquals(listOf(other, legacy), chats.eligible())
+        assertEquals(setOf("legacy"), prefs.getStringSet(oldKey, null))
+        graph.store.username = "second"
+        chats.boundDrawer(); chats.sessions.addAll(rows); chats.applyFilter(Filter.Starred)
+        assertTrue(chats.eligible().isEmpty())
+    }
+
+    @Test fun v3ScopedPinAndArchiveSendOnlyToChosenProfile() {
+        show(true) { Sidebar(graph) {} }
+        val requests = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        intercept { requests.add(it); "{}" }
+        val chats = graph.chats
+        chats.sessions.addAll(listOf(stored, other))
+        chats.markUnread(stored); chats.markUnread(other)
+        chats.markSeen(other)
+        assertTrue(chats.isUnread(stored)); assertFalse(chats.isUnread(other))
+        assertFalse(chats.canMove(other))
+        chats.setPinned(other, true)
+        assertEquals(listOf(stored, other.copy(pinned = true)), chats.sessions.toList())
+        awaitUi { requests.any { it.method == "PATCH" } }
+        chats.setArchived(chats.sessions.last(), true)
+        assertEquals(listOf(stored), chats.sessions.toList())
+        awaitUi { requests.count { it.method == "PATCH" } == 2 }
+        assertTrue(requests.all { it.url.queryParameter("profile") == "helper" })
+        requests.filter { it.method == "PATCH" }.forEach { request ->
+            val buffer = okio.Buffer(); request.body!!.writeTo(buffer)
+            assertTrue(buffer.readUtf8().contains("\"profile\":\"helper\""))
+        }
+        graph.store.username = "changed"
+        chats.setPinned(stored, true); settle()
+        assertEquals(2, requests.count { it.method == "PATCH" })
+    }
+
+    @Test fun v3ScopedDeleteDoesNotCloseOrRemoveSibling() {
+        show(true) { Sidebar(graph) {} }
+        val deletes = java.util.concurrent.CopyOnWriteArrayList<String>()
+        intercept { if (it.method == "DELETE") deletes += it.url.toString(); "{}" }
+        val chats = graph.chats
+        chats.sessions.addAll(listOf(stored, other))
+        graph.chat.open(stored.id, stored.title)
+        chats.delete(other)
+        awaitUi { other !in chats.sessions }
+        assertEquals(listOf(stored), chats.sessions.toList())
+        assertEquals("S", graph.chat.storedId)
+        assertTrue(deletes.single().contains("profile=helper"))
+    }
+
+    @Test fun v3ApprovalReactsWhenRuntimeIsMappedAfterRequest() {
+        show { Sidebar(graph) {} }
+        val chats = graph.chats
+        chats.sessions.addAll(listOf(stored, other))
+        choose(ConversationView.Quick)
+        fun request(id: String, profile: String) = app.hermesandroid.net.ServerRequest("approval", "approval",
+            kotlinx.serialization.json.buildJsonObject {
+                put("session_id", kotlinx.serialization.json.JsonPrimitive(id))
+                put("profile_name", kotlinx.serialization.json.JsonPrimitive(profile))
+            })
+        graph.requests += request("R", graph.profile)
+        chats.applyFilter(Filter.Approval); settle()
+        assertTrue(chats.eligible().isEmpty())
+        push("session.info", """{"stored_session_id":"S","running":true}""")
+        settle()
+        assertEquals(listOf(stored), chats.eligible())
+        assertEquals(1, text(stored.title).size)
+        assertTrue(text(other.title).isEmpty())
+        assertTrue(text("Approval").single().config[SemanticsProperties.Text].any { it.text == "1" })
+        click(text("Approval").single()); assertEquals(Filter.All, chats.filter)
+        graph.requests[0] = request("S", "helper"); chats.applyFilter(Filter.Approval); settle()
+        assertTrue(chats.eligible().isEmpty())
+        graph.requests[0] = request("S", graph.profile); settle()
+        assertEquals(listOf(stored), chats.eligible())
+        graph.requests.clear(); settle()
+        assertTrue(text(stored.title).isEmpty())
+    }
+
+    @Test fun v3ImmediateDraftAndFilesSurviveResetAndColdCatalog() {
+        show(true) { Sidebar(graph) {} }
+        intercept { """{"messages":[]}""" }
+        val chats = graph.chats
+        chats.sessions += stored
+        choose(ConversationView.Draft)
+        graph.chat.open("S", stored.title)
+        graph.chat.draft = "synthetic note"
+        graph.chat.attachments += app.hermesandroid.chat.Attachment(android.net.Uri.parse("content://fixture/a"), "a", "text/plain", 2)
+        settle(5)
+        assertEquals(1, text("synthetic note").size)
+        graph.chat.open("B", "Other")
+        val previous = chats.indicators
+        val receipt = previous.pending(destination())
+        ChatsState::class.java.getDeclaredMethod("resetLive").apply { isAccessible = true }.invoke(chats)
+        receipt(Stage.Ack)
+        assertNull(chats.indicators.get(graph.profile, "S").send)
+        assertEquals(1, chats.indicators.get(graph.profile, "S").files)
+        chats.onQueryChange("note"); choose(ConversationView.Detail)
+        click(label("Details").single())
+        assertEquals(1, text("synthetic note").size)
+        val cold = AppGraph(host.get().applicationContext, Store(host.get(), false))
+        try {
+            cold.chats.sessions += stored
+            repeat(120) { settle(1); if (!cold.chats.matchesLocal(stored, cold.profile, "note")) Thread.sleep(2) }
+            assertTrue(cold.chats.matchesLocal(stored, cold.profile, "note"))
+            assertEquals(1, cold.chats.indicators.get(cold.profile, "S").files)
+            assertFalse(cold.chats.matchesLocal(stored.copy(profile = "other"), cold.profile, "note"))
+            cold.store.baseUrl = "http://127.0.0.1:2"
+            cold.chats.boundDrawer(); cold.chats.sessions += stored; settle()
+            assertFalse(cold.chats.matchesLocal(stored, cold.profile, "note"))
+        } finally { cold.scope.cancel() }
+    }
+
+    @Test fun v3TextEditsRepaintPreviewWithoutOrderingCatalogAgain() {
+        show { Sidebar(graph) {} }
+        val chats = graph.chats
+        var orders = 0
+        chats.drawer.onOrder = { orders++ }
+        chats.sessions.addAll(List(500) { stored.copy(id = if (it == 0) "S" else "id$it", title = "Item $it") })
+        choose(ConversationView.Draft)
+        fun write(i: Int) {
+            chats.indicators.composer(destination(), app.hermesandroid.chat.LocalComposer("note $i"))
+            settle(3)
+        }
+        write(0)
+        assertTrue(orders > 0)
+        val baseline = orders
+        repeat(30) { write(it + 1) }
+        assertEquals(1, text("note 30").size)
+        assertEquals(0, orders - baseline)
+        chats.onQueryChange("note 31"); settle()
+        assertTrue(text("Item 0").isEmpty())
+        write(31)
+        assertEquals(1, text("Item 0").size)
+    }
+
+    @Test fun classicLoadedSearchIgnoresLiveTokensAndHiddenDrawer() {
+        val visible = mutableStateOf(true)
+        show(true) { Box(Modifier.offset(x = if (visible.value) 0.dp else (-800).dp)) { Sidebar(graph) {} } }
+        intercept { """{"messages":[],"results":[]}""" }
+        graph.chats.sessions += stored
+        graph.chat.open("S", stored.title)
+        val list = graph.chat.messages
+        val message = app.hermesandroid.chat.ChatMsg(1, app.hermesandroid.chat.Role.Assistant, "**sample**", rowId = 1)
+        list.add(message); settle()
+        var scans = 0
+        graph.chats.drawer.onHistoryScan = { scans++ }
+        graph.chats.onQueryChange("sample"); settle()
+        assertTrue(scans > 0)
+        val before = scans
+        repeat(25) { list[list.lastIndex] = message.copy(text = "sample $it"); settle(2) }
+        assertEquals(0, scans - before)
+        visible.value = false; settle()
+        assertTrue("drawer must be outside the window", text(stored.title).all { it.boundsInWindow.isEmpty })
+        val hidden = scans
+        repeat(10) { list.add(message.copy(key = it + 2L, rowId = it + 2L)); settle(2) }
+        assertEquals(0, scans - hidden)
+        visible.value = true; settle()
+        assertTrue(scans > hidden)
+    }
+
+    @Test fun v3OneRotationOnlyInVisibleRowNeverInDetailLaneOrReducedMotion() {
+        val reduced = mutableStateOf(false)
+        show { androidx.compose.runtime.CompositionLocalProvider(app.hermesandroid.ui.theme.LocalReducedMotion provides reduced.value) {
+            Sidebar(graph) {}
+        } }
+        graph.chats.sessions += stored
+        choose(ConversationView.Detail)
+        push("session.info", """{"stored_session_id":"S"}""")
+        startTurn("A"); delta("A"); settle()
+        fun rotations() = decor.roots().first().semanticsOwner.unmergedRootSemanticsNode.walk().count {
+            it.config.getOrNull(SemanticsProperties.TestTag) == "reply-rotation"
+        }
+        assertEquals(1, rotations())
+        click(label("Details").single())
+        assertEquals(1, rotations())
+        choose(ConversationView.Lane)
+        assertEquals(1, rotations())
+        reduced.value = true; settle()
+        assertEquals(0, rotations())
+        assertTrue(label("Reply").isNotEmpty())
+    }
+
+    private val stored = SessionRow("S", "Shared", null, 1.0, "chat", false)
+    private fun destination() = app.hermesandroid.chat.DictationAddress(
+        app.hermesandroid.chat.ChatOwner(graph.activeDashboard, graph.profile), app.hermesandroid.chat.ComposerSlot.Stored("S"))
+    private fun push(type: String, data: String, runtime: String = "R") {
+        val wire = """{"method":"event","params":{"type":"$type","session_id":"$runtime","payload":$data}}"""
+        assertTrue(graph.client.inbox.trySend(app.hermesandroid.net.parseFrames(wire).single()).isSuccess)
+        settle(2)
+    }
+    private fun startTurn(id: String) = push("message.start", """{"turn_id":"$id"}""")
+    private fun delta(id: String) = push("message.delta", """{"turn_id":"$id","text":"reply"}""")
+    private fun finish(id: String, receipt: String = id) = push("message.complete", """{"turn_id":"$id","completion_id":"$receipt"}""")
+    private fun phase() = graph.chats.conversation(stored, graph.profile, emptySet(), emptySet()).stage
+    private fun bind() {
+        show { Sidebar(graph) {} }
+        graph.chats.sessions += stored
+        push("session.info", """{"stored_session_id":"S"}""")
+    }
+
+    @Test fun v3ReplayMustNotFinishNewTurnOrConsumeItsReceipt() {
+        bind()
+        val chats = graph.chats
+        startTurn("A"); finish("A")
+        val first = chats.reception(stored)
+        val ack = chats.indicators.pending(destination())
+        startTurn("B"); delta("B")
+        finish("A"); finish("A", "other")
+        assertTrue(chats.isStreaming(stored))
+        assertEquals(first, chats.reception(stored))
+        ack(Stage.Ack)
+        assertEquals(Stage.Ack, chats.indicators.get(graph.profile, "S").send)
+        finish("B")
+        chats.markSeen(stored.id)
+        val last = chats.reception(stored)
+        finish("A")
+        assertFalse(chats.isUnread(stored))
+        assertEquals(last, chats.reception(stored))
+        assertEquals(Stage.Done, phase())
+    }
+
+    @Test fun v3OldTurnCannotConsumeQueuedAttemptOrRevealOldOutput() {
+        bind()
+        val index = graph.chats.indicators
+        val old = index.pending(destination())
+        startTurn("A"); delta("A")
+        val next = index.pending(destination())
+        old(Stage.Ack); next(Stage.Lost)
+        assertEquals(Stage.Lost, phase())
+        delta("A"); finish("A")
+        assertEquals(Stage.Lost, phase())
+        startTurn("B"); delta("A")
+        assertEquals(Stage.Lost, phase())
+        delta("B")
+        assertEquals(Stage.Stream, phase())
+        finish("B")
+        assertEquals(Stage.Done, phase())
+    }
+
+    @Test fun v3OnlyActualOutputCanSupersedeUncertainSendAndToolsStopStreaming() {
+        bind()
+        startTurn("A"); assertEquals(Stage.Busy, phase())
+        push("message.delta", """{"text":""}"""); assertEquals(Stage.Busy, phase())
+        delta("A"); assertEquals(Stage.Stream, phase())
+        push("tool.start", """{"turn_id":"A"}"""); assertEquals(Stage.Busy, phase())
+        finish("A")
+        graph.chats.indicators.pending(destination())(Stage.Lost)
+        startTurn("B"); assertEquals(Stage.Lost, phase())
+        delta("B"); assertEquals(Stage.Stream, phase())
+        push("message.complete", """{"turn_id":"B","status":"error"}""")
+        assertEquals(Stage.Failed, phase())
+    }
+
+    private fun intercept(handler: (okhttp3.Request) -> String) {
+        graph.store.baseUrl = "http://127.0.0.1:1"
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("OK").body(handler(chain.request()).toResponseBody()).build()
+        }.build()
+        graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.set(graph.client, http)
+        settle()
+    }
+
+    @Test fun v3PrivateFieldNeverSchedulesLookupOrSeedsClassic() {
+        show { Sidebar(graph) {} }
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        intercept { calls.add(it.url.toString()); """{"results":[]}""" }
+        choose(ConversationView.Draft)
+        click(label("Search").single())
+        val field = nodes().single { it.config.getOrNull(SemanticsActions.SetText) != null }
+        assertTrue(field.config[SemanticsActions.SetText].action!!(androidx.compose.ui.text.AnnotatedString("private")))
+        settle()
+        assertEquals("private", graph.chats.query)
+        graph.chats.applyFilter(Filter.Voice)
+        settle()
+        choose(ConversationView.Classic)
+        graph.chats.applyFilter(Filter.All)
+        settle()
+        assertTrue("private lookup: $calls", calls.isEmpty())
+        assertEquals("", graph.chats.query)
+        graph.chats.onQueryChange("public")
+        repeat(100) { settle(1); if (graph.chats.searching) Thread.sleep(2) }
+        assertTrue(calls.single().contains("public"))
+    }
+
     private lateinit var graph: AppGraph
     private lateinit var host: ActivityController<ComponentActivity>
     private val decor get() = host.get().window.decorView
@@ -58,9 +531,16 @@ class DrawerSurfaceTest {
     private val recomposer = Recomposer(scope.coroutineContext)
     private var frame = 0L
 
-    private fun show(content: @Composable () -> Unit) {
+    private fun show(signed: Boolean = false, content: @Composable () -> Unit) {
         host = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        graph = AppGraph(host.get().applicationContext, Store(host.get(), false))
+        val local = Store(host.get(), false)
+        if (signed) {
+            local.addDashboard()
+            local.baseUrl = "http://127.0.0.1:1"
+            local.username = "fixture"
+            local.password = "demo"
+        }
+        graph = AppGraph(host.get().applicationContext, local)
         scope.launch { recomposer.runRecomposeAndApplyChanges() }
         host.get().setContentView(ComposeView(host.get()).apply {
             setParentCompositionContext(recomposer)

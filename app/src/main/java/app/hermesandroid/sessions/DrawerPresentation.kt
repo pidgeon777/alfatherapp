@@ -11,6 +11,9 @@ import androidx.compose.runtime.setValue
 
 /** UI only; ChatsState remains the sole owner of query, filter, section collapse and catalog. */
 class DrawerPresentation {
+    // Optional work counters for instrumented drawer tests. No session data is exposed.
+    internal var onOrder: (() -> Unit)? = null
+    internal var onHistoryScan: (() -> Unit)? = null
     val list = LazyListState()
     internal val controls = ConversationControls()
     var searching by mutableStateOf(false)

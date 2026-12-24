@@ -63,14 +63,46 @@ internal data class LocalSignals(
     val transcribing: Int = 0, val compressions: Int = 0, val send: Stage? = null,
 )
 
-/** A generation is discarded as a unit on owner/socket change. Late callbacks retain only
- * their old handle. No composer reads, file names, audio, transcript or token observations. */
+/** One handle per socket. Only the local draft index survives a socket change. */
 internal class ConversationIndex {
+    private val texts = mutableMapOf<Pair<String, String>, MutableState<String?>>()
+    private val loaded = mutableSetOf<Pair<String, String>>()
+    fun missing(keys: List<Pair<String, String>>) = keys.filterNot(loaded::contains)
+    fun seed(keys: List<Pair<String, String>>, batch: Map<Pair<String, String>, LocalComposer>) {
+        if (retired) return
+        for (key in keys) if (loaded.add(key)) batch[key]?.let { draft(key, it) }
+    }
+    fun nextSocket(): ConversationIndex {
+        val fresh = ConversationIndex()
+        fresh.loaded.addAll(loaded)
+        fresh.texts.putAll(texts)
+        for ((key, local) in values) if (local.draft != null) {
+            fresh.values[key] = LocalSignals(local.draft, local.files)
+        }
+        // A transport attempt whose socket disappeared has no verified terminal outcome.
+        // Keep only its evidence, not the callback or the old runtime binding.
+        for ((key, attempt) in attempts) {
+            if (attempt.runtime == null && !attempt.resolved) continue
+            fresh.attempts[key] = Attempt(null, attempt.submission, detached = true).apply { resolved = true }
+            fresh.update(key) { it.copy(send = Stage.Lost) }
+        }
+        retire()
+        return fresh
+    }
     private val values = mutableStateMapOf<Pair<String, String>, LocalSignals>()
-    private val attempts = mutableMapOf<Pair<String, String>, Any>()
+    private class Attempt(val runtime: String?, val submission: String?, val detached: Boolean = false) {
+        var turn: SessionListLive.Turn? = null
+        var resolved = false
+    }
+    private val attempts = mutableMapOf<Pair<String, String>, Attempt>()
     private var retired = false
-    fun retire() { retired = true; values.clear(); attempts.clear() }
-    fun get(profile: String, id: String) = values[profile to id] ?: empty
+    fun retire() { retired = true; values.clear(); attempts.clear(); texts.clear(); loaded.clear() }
+    fun summary(profile: String, id: String) = values[profile to id] ?: empty
+    fun get(profile: String, id: String): LocalSignals {
+        val signals = summary(profile, id)
+        if (signals.draft == null) return signals
+        return signals.copy(draft = texts[profile to id]?.value)
+    }
     private val empty = LocalSignals()
     private fun update(key: Pair<String, String>, block: (LocalSignals) -> LocalSignals) {
         if (retired) return
@@ -82,8 +114,17 @@ internal class ConversationIndex {
     private fun DictationAddress.key() = (slot as? ComposerSlot.Stored)?.let { owner.profile to it.id }
     fun composer(address: DictationAddress, value: LocalComposer) {
         val key = address.key() ?: return
+        if (retired) return
+        loaded.add(key) // even a clear must win against an in-flight cold load
+        draft(key, value)
+    }
+    private fun draft(key: Pair<String, String>, value: LocalComposer) {
         val text = value.text.takeIf { it.isNotEmpty() || value.files.isNotEmpty() }
-        update(key) { it.copy(draft = text, files = value.files.size) }
+        if (text == null) texts.remove(key)?.value = null
+        else texts.getOrPut(key) { mutableStateOf(null) }.value = text
+        // The catalog orders by absent / empty / non-empty, never by the private contents.
+        val category = text?.let { if (it.isBlank()) "" else "•" }
+        update(key) { it.copy(draft = category, files = value.files.size) }
     }
     fun voice(address: DictationAddress, recording: Boolean?, change: Int) {
         val key = address.key() ?: return
@@ -93,13 +134,34 @@ internal class ConversationIndex {
         val key = address.key() ?: return
         update(key) { it.copy(compressions = (it.compressions + delta).coerceAtLeast(0)) }
     }
-    fun pending(address: DictationAddress): (Stage) -> Unit {
+    fun pending(address: DictationAddress, runtime: String? = null, submission: String? = null): (Stage) -> Unit {
         val key = address.key()
         if (retired || key == null) return {}
-        val token = Any()
+        val token = Attempt(runtime, submission)
         attempts[key] = token
         update(key) { it.copy(send = Stage.Waiting) }
-        return { stage -> if (attempts.remove(key, token)) update(key) { it.copy(send = stage) } }
+        return { stage ->
+            if (attempts[key] === token && !token.resolved) {
+                token.resolved = true
+                update(key) { it.copy(send = stage) }
+            }
+        }
+    }
+    fun observe(profile: String, id: String, turn: SessionListLive.Turn, terminal: Boolean) {
+        val key = profile to id
+        val attempt = attempts[key] ?: return
+        val identified = turn.submission != null && turn.submission == attempt.submission
+        if (attempt.runtime != null && attempt.runtime != turn.runtime) return
+        if (attempt.detached && !identified) return
+        if (turn.submission != null && attempt.submission != null && !identified) return
+        if (terminal) {
+            if (attempt.turn === turn || identified) terminal(profile, id)
+        } else if (attempt.turn == null || identified) attempt.turn = turn
+    }
+    fun ownsOutput(profile: String, id: String, turn: SessionListLive.Turn?): Boolean {
+        val attempt = attempts[profile to id] ?: return true
+        if (turn == null || turn !== attempt.turn) return false
+        return turn.submission == null || attempt.submission == null || turn.submission == attempt.submission
     }
     fun terminal(profile: String, id: String) {
         val key = profile to id
@@ -134,12 +196,11 @@ internal data class ConversationItem(
 
 internal fun ChatsState.conversation(row: SessionRow, profile: String, waiting: Set<String>, stars: Set<String>): ConversationItem {
     val owner = row.profile ?: profile
-    val local = indicators.get(owner, row.id)
+    val local = indicators.summary(owner, row.id)
     val phase = phase(row)
     val stage = when {
-        local.send == Stage.Lost || local.send == Stage.Waiting -> local.send
-        phase.isWorking() && isStreaming(row) -> Stage.Stream
-        local.send == Stage.Ack -> Stage.Ack
+        phase.isWorking() && isStreaming(row) && indicators.ownsOutput(owner, row.id, currentTurn(row)) -> Stage.Stream
+        local.send != null -> local.send
         phase.isWorking() || phase == "starting" -> Stage.Busy
         phase == "finished" -> Stage.Done
         phase == "failed" -> Stage.Failed
@@ -147,7 +208,7 @@ internal fun ChatsState.conversation(row: SessionRow, profile: String, waiting: 
         else -> Stage.Ready
     }
     return ConversationItem(row, local, stage, liveModel(row), reception(row),
-        owner == profile && (row.id in waiting || phase == "waiting"), isUnread(row), row.id in stars)
+        owner == profile && (row.id in waiting || phase == "waiting"), isUnread(row), isStarred(row, stars))
 }
 
 internal fun ordered(items: List<ConversationItem>, controls: ConversationControls, options: ConversationOptions): List<ConversationItem> {

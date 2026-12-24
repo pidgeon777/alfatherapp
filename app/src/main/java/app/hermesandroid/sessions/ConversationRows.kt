@@ -116,7 +116,7 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
     else -> C.colors.secondary
 }
 
-@Composable private fun Phase(stage: Stage, verbose: Boolean = false, always: Boolean = false, size: Int = 17) {
+@Composable private fun Phase(stage: Stage, verbose: Boolean = false, always: Boolean = false, size: Int = 17, animate: Boolean = true) {
     if (!always && stage == Stage.Ready) return
     val tint = stageColor(stage)
     val icon = when (stage) {
@@ -133,13 +133,13 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
     val named = verbose && stage != Stage.Stream
     val label = stringResource(stage.label)
     var modifier = Modifier.size(size.dp)
-    if (stage == Stage.Stream && LocalReceiptDisplay.current.animate && !reducedMotion()) {
+    if (animate && stage == Stage.Stream && LocalReceiptDisplay.current.animate && !reducedMotion()) {
         var visible by remember { mutableStateOf(false) }
         modifier = modifier.onGloballyPositioned { visible = !it.boundsInWindow().isEmpty }
         if (visible) {
             val progress = rememberInfiniteTransition(label = "reply").animateFloat(0f, 360f,
                 infiniteRepeatable(tween(1100, easing = LinearEasing)), label = "turn")
-            modifier = modifier.graphicsLayer { rotationZ = progress.value }
+            modifier = modifier.semantics { testTag = "reply-rotation" }.graphicsLayer { rotationZ = progress.value }
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -296,7 +296,7 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
         if (view == ConversationView.Detail && expanded) Column(Modifier.fillMaxWidth().background(c.raised).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Preview(local, o.hideDraft)
-            Wrap { Preparation(local, true, draft = false); Phase(stage, verbose = true, always = true) }
+            Wrap { Preparation(local, true, draft = false); Phase(stage, verbose = true, always = true, animate = false) }
         }
         HorizontalDivider(color = c.tertiary.copy(alpha = .2f))
     }
@@ -305,7 +305,7 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
 @Composable internal fun SignalLegend() {
     Wrap {
         for (stage in Stage.entries) Row(Modifier.padding(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Phase(stage, always = true)
+            Phase(stage, always = true, animate = false)
             Caption(stringResource(stage.label))
         }
         Mark(AF.Edit, R.string.v3_draft, gold, true)
@@ -319,7 +319,7 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
 
 @Composable internal fun ActivityCard(item: ConversationItem, o: ConversationOptions, modifier: Modifier) {
     Column(modifier.background(C.colors.raised, RoundedCornerShape(10.dp)).padding(9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) { Name(item, Modifier.weight(1f)); Phase(item.stage) }
+        Row(verticalAlignment = Alignment.CenterVertically) { Name(item, Modifier.weight(1f)); Phase(item.stage, animate = false) }
         Wrap { Model(item, o); Total(item, o); Receipt(item, o); Preparation(item.local) }
     }
 }

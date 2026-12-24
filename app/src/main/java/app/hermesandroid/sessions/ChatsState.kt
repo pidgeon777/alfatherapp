@@ -101,7 +101,12 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         private set
     var hasMore by mutableStateOf(false)
         private set
-    var query by mutableStateOf("")
+    private var classicQuery by mutableStateOf("")
+    private var localQuery by mutableStateOf("")
+    internal val localSearch get() = graph.store.conversations.view != ConversationView.Classic
+    var query: String
+        get() = if (localSearch) localQuery else classicQuery
+        set(value) { if (localSearch) localQuery = value else classicQuery = value }
     var filter by mutableStateOf<Filter>(Filter.All)
         private set
     val collapsed = mutableStateListOf<String>()
@@ -120,6 +125,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         private set
     internal fun reception(row: SessionRow): Double? = listOfNotNull(row.lastReceived,
         live.receipts[row.id].takeIf { row.address().first == owner.profile }).maxOrNull()
+    internal fun currentTurn(row: SessionRow) = live.turn(row.id)
     internal fun isStreaming(row: SessionRow) = row.address().first == owner.profile && live.streaming[row.id] == true
     internal fun phase(row: SessionRow): String? {
         val runtime = running[row.id].takeIf { row.address().first == owner.profile }
@@ -134,7 +140,12 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     private var rosterUnsupported = false
     private var catalogChange: Job? = null
     private var catalogDirty = false
+    // Keep active-profile IDs compatible with the original drawer. Foreign IDs live in
+    // a distinct namespace, so even an opaque SID containing a separator cannot collide.
     val starred = mutableStateListOf<String>()
+    private val foreignStars = mutableStateMapOf<Pair<String, String>, Boolean>()
+    internal fun isStarred(row: SessionRow, active: Collection<String> = starred) =
+        if (row.address().first == owner.profile) row.id in active else foreignStars[row.address()] == true
     private data class Watermark(val time: Double, val count: Int?)
     private val seen = mutableStateMapOf<String, Watermark>()
     private fun SessionRow.watermark(unread: Boolean = false) = Watermark(
@@ -175,6 +186,20 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     private var catalogInitialized = false
 
     init {
+        graph.scope.launch {
+            val memory = app.hermesandroid.chat.DeviceChatMemory(context)
+            androidx.compose.runtime.snapshotFlow { indicators to sessions.map { it.address() } }.collect { (index, keys) ->
+                val binding = drawerOwner ?: return@collect
+                if (keys.isEmpty() || binding != graph.drawerOwner() || !draftOwnerMatches(binding)) return@collect
+                val missing = index.missing(keys)
+                if (missing.isEmpty()) return@collect
+                val batch = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    memory.storedBatch(binding.dashboard, missing)
+                }
+                if (index === indicators && binding == graph.drawerOwner() && valid()) index.seed(missing, batch)
+            }
+        }
+        live.onTurn = { id, turn, terminal -> indicators.observe(owner.profile, id, turn, terminal) }
         loadLocal()
         // Account/endpoint edits (also from another Store) can keep the active slot and profile.
         // Credential renewal for the same principal is not a catalog change. Never refresh just to restore UI.
@@ -218,11 +243,20 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         }
     }
 
+    // Store.commitConnection normally allocates a fresh dashboard for an endpoint/account edit.
+    // Never rediscover old slots if a legacy editor reuses the same dashboard for a different owner.
+    private fun draftOwnerMatches(binding: AppGraph.DrawerOwner): Boolean {
+        val key = "draft-owner:${binding.dashboard}"
+        val identity = ChatOwner(binding.endpoint, binding.principal).key
+        val saved = prefs.getString(key, null)
+        if (saved == null) prefs.edit().putString(key, identity).apply()
+        return saved == null || saved == identity
+    }
+
     private fun resetLive() {
         liveFetch?.cancel(); liveFetch = null; livePending = false; rosterUnsupported = false
         live.disconnect()
-        indicators.retire()
-        indicators = ConversationIndex()
+        indicators = indicators.nextSocket()
     }
 
     /** Invalidation, not a row delta: wait for a burst to settle; keep all pages already loaded. */
@@ -244,15 +278,16 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         revision++
         pageRequest++
         jobs.cancel()
-        resetLive(); catalogChange = null; catalogDirty = false
+        resetLive(); live.resetOwner(); catalogChange = null; catalogDirty = false
         jobs = SupervisorJob(graph.scope.coroutineContext[Job])
         owner = activeOwner()
+        indicators.retire(); indicators = ConversationIndex()
         lookup.cancel(); selection = null; searchFailed = false
         drawerOwner = graph.drawerOwner()
         error = null
         refreshing = false
         hasMore = false
-        query = ""
+        classicQuery = ""; localQuery = ""
         filter = Filter.All
         collapsed.clear()
         drawer = DrawerPresentation()
@@ -343,8 +378,8 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 val rows = page(sessions.size)
                 if (!valid() || request != pageRequest) return@launch
                 if (delegateCatalogHost != graph.delegateHost()) return@launch
-                val known = sessions.mapTo(mutableSetOf()) { it.profile to it.id }
-                sessions.addAll(rows.filter { known.add(it.profile to it.id) }.withPending())
+                val known = sessions.mapTo(mutableSetOf()) { it.address() }
+                sessions.addAll(rows.filter { known.add(it.address()) }.withPending())
                 hasMore = rows.size >= PAGE
                 seedSeen(rows)
             }
@@ -381,7 +416,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 val at = live.version
                 val active = runCatching { source.rpc("session.active_list") }.getOrNull()
                 if (!valid() || generation != live.generation || !client.connected.value) return@launch
-                if (at != live.version) livePending = true else live.active(active, at)
+                if (at != live.version) livePending = true else live.active(active, at, owner.profile)
                 if (!rosterUnsupported) {
                     val result = runCatching { source.rpc("subagent.roster") }
                     if (!valid() || generation != live.generation || !client.connected.value) return@launch
@@ -399,8 +434,20 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         .joinToString("") { "${it.length}:$it" }
     private fun loadLocal() {
         starred.clear()
-        starred.addAll(prefs.getStringSet("starred-v2:${owner.key}", emptySet()).orEmpty())
+        foreignStars.clear()
         val scope = scopeKey()
+        val legacy = "starred-v2:${owner.key}"
+        val savedStars = prefs.getStringSet("starred-v3:$scope", null)
+        if (savedStars != null) starred.addAll(savedStars)
+        else if (prefs.contains(legacy) && prefs.getString("$legacy:scope", scope) == scope) {
+            starred.addAll(prefs.getStringSet(legacy, emptySet()).orEmpty())
+            prefs.edit().putString("$legacy:scope", scope).putStringSet("starred-v3:$scope", starred.toSet()).apply()
+        }
+        prefs.getStringSet("foreign-stars:$scope", emptySet()).orEmpty().forEach { key ->
+            val size = key.substringBefore(':').toIntOrNull() ?: return@forEach
+            val value = key.substringAfter(':')
+            if (size in 1 until value.length) foreignStars[value.take(size) to value.drop(size)] = true
+        }
         seen.clear(); attention.clear()
         val saved = prefs.getString("seen-v3:$scope", null)
         catalogInitialized = saved != null
@@ -443,7 +490,6 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         if (completion != null && previous?.completion == completion) return
         if (completion == null && previous != null) return
         attention[key] = Attention(outcome, completion, !onScreen(owner.profile, id)); saveAttention()
-        indicators.terminal(owner.profile, id)
     }
 
     /** Read host revisions, never the phone clock. Older pages first encountered by pagination are a baseline. */
@@ -469,20 +515,25 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         return if (row.messageCount != null && mark.count != null) row.messageCount > mark.count else row.updated > mark.time
     }
 
-    fun markSeen(id: String) {
-        ensureOwner()
-        val profile = graph.chat.chatProfile ?: owner.profile
+    fun markSeen(row: SessionRow) {
+        if (accepts(row)) markSeen(row.id, row.address().first)
+    }
+
+    fun markSeen(id: String, profile: String = graph.chat.chatProfile ?: owner.profile) {
+        if (!bound()) return
         val key = readKey(profile, id)
         sessions.firstOrNull { it.address() == profile to id }?.let { seen[key] = it.watermark(); saveSeen() }
         attention[key]?.takeIf { it.unread }?.let { attention[key] = it.copy(unread = false); saveAttention() }
     }
 
     fun markUnread(row: SessionRow) {
+        if (!accepts(row)) return
         seen[readKey(row.address().first, row.id)] = row.watermark(unread = true)
         saveSeen()
     }
 
     fun markAllRead() {
+        if (!bound()) return
         sessions.forEach { row ->
             val key = readKey(row.address().first, row.id)
             seen[key] = row.watermark()
@@ -491,10 +542,32 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         saveSeen(); saveAttention()
     }
 
+    private fun bound() = owner == activeOwner() && drawerOwner == graph.drawerOwner()
+    private fun accepts(row: SessionRow): Boolean {
+        if (!bound() || row.id.isBlank() || row.treeHistoryOnly) return false
+        val profile = row.address().first
+        if (profile.isBlank() || profile == "all") return false
+        return drawerOwner == null || sessions.any { it === row } || lanes.any { lane -> lane.sessions.any { it === row } }
+    }
+
     fun toggleStar(row: SessionRow) {
-        ensureOwner()
-        if (row.id in starred) starred.remove(row.id) else starred.add(row.id)
-        prefs.edit().putStringSet("starred-v2:${owner.key}", starred.toSet()).apply()
+        if (!accepts(row)) return
+        val key = row.address()
+        if (key.first == owner.profile) {
+            if (!starred.remove(row.id)) starred.add(row.id)
+            prefs.edit().putStringSet("starred-v3:${scopeKey()}", starred.toSet()).apply()
+        } else {
+            if (foreignStars.remove(key) == null) foreignStars[key] = true
+            val encoded = foreignStars.keys.mapTo(hashSetOf()) { readKey(it.first, it.second) }
+            prefs.edit().putStringSet("foreign-stars:${scopeKey()}", encoded).apply()
+        }
+    }
+
+    internal fun waitingIds(): Set<String> = graph.requests.mapNotNullTo(hashSetOf()) { request ->
+        val params = request.params
+        if (listOf("profile_name", "profile").any { it in params && params.wireText(it) != owner.profile }) return@mapNotNullTo null
+        val id = params.wireText("session_id") ?: return@mapNotNullTo null
+        live.stored(id) ?: id
     }
 
     /** The chats the list shows: the Pulse chat lives behind the Pulse page instead. */
@@ -503,11 +576,11 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     fun visible(): List<SessionRow> = eligible().let { rows -> query.trim().let { q -> if (q.isEmpty()) rows else rows.filter { it.matchesDrawerTitle(q) } } }
 
     internal fun eligible(): List<SessionRow> {
-        val waiting = graph.requests.mapNotNull { it.params.str("session_id") }.toSet()
+        val waiting = waitingIds()
         return listed.filter { row ->
             row.archived == (filter == Filter.Archived) && (row.source == "cron") == (filter == Filter.Scheduled) && when (val f = filter) {
                 Filter.All, Filter.Archived, Filter.Scheduled -> true
-                Filter.Starred -> row.id in starred
+                Filter.Starred -> isStarred(row)
                 Filter.Unread -> isUnread(row)
                 Filter.Approval -> row.address().first == owner.profile && (row.id in waiting || running[row.id] == "waiting")
                 Filter.Running -> phase(row).isWorking()
@@ -525,44 +598,45 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
      * Changes shown before the host has them (row id → how the row looks meanwhile, null = gone from this list). A refresh
      * that lands while one is in flight (sessions.changed fires mid-request) re-applies them instead of undoing them.
      */
-    private val pending = mutableMapOf<String, (SessionRow) -> SessionRow?>()
+    private val pending = mutableMapOf<Pair<String, String>, (SessionRow) -> SessionRow?>()
 
     private val pageTitles = mutableMapOf<Pair<String, String>, Name>()
     private fun List<SessionRow>.withPending() = mapNotNull { original ->
         val key = original.address()
         val name = renames[key]?.requested ?: pageTitles[key]
         val r = if (name == null) original else original.copy(title = name.title, hasStoredTitle = name.stored)
-        val f = pending[r.id]; if (f == null) r else f(r)
+        val f = pending[key]; if (f == null) r else f(r)
     }
 
     /** Holds [shown] over refreshes until [block] is done; a later change to the same row supersedes it. */
-    private suspend fun held(id: String, shown: (SessionRow) -> SessionRow?, block: suspend () -> Unit) {
+    private suspend fun held(id: Pair<String, String>, shown: (SessionRow) -> SessionRow?, block: suspend () -> Unit) {
         pending[id] = shown
         try { block() } finally { if (pending[id] === shown) pending.remove(id) }
     }
 
     fun setPinned(row: SessionRow, pinned: Boolean) {
+        if (!accepts(row)) return
         val shown = { r: SessionRow -> r.copy(pinned = pinned) }
-        replace(row.id, shown)
-        act(R.string.chatsstate_pin_failed, revert = { replace(row.id) { it.copy(pinned = row.pinned) } }) {
-            held(row.id, shown) { mutate(row, buildJsonObject { put("pinned", pinned) }) }
+        replace(row.address(), shown)
+        act(R.string.chatsstate_pin_failed, revert = { replace(row.address()) { it.copy(pinned = row.pinned) } }) {
+            held(row.address(), shown) { mutate(row, buildJsonObject { put("pinned", pinned) }) }
         }
     }
 
     /** Leaves (or changes in) the list at once; archiving offers Undo, which puts the row back where it was. */
     fun setArchived(row: SessionRow, archived: Boolean) {
-        if (row.source == "cron") return
+        if (!accepts(row) || row.source == "cron") return
         val binding = revision
-        val at = sessions.indexOfFirst { it.id == row.id }
+        val at = sessions.indexOfFirst { it.address() == row.address() }
         // Leaves the list only if it no longer belongs to what's shown.
         val leaves = archived != (filter == Filter.Archived)
         val shown = { r: SessionRow -> if (leaves) null else r.copy(archived = archived) }
-        replace(row.id, shown)
-        val restore = { if (leaves && at >= 0 && sessions.none { it.id == row.id }) sessions.add(at.coerceAtMost(sessions.size), row) else replace(row.id) { row } }
-        if (archived) graph.notify(tr(R.string.chatsstate_archived), undo = { if (revision == binding && owner == activeOwner()) { restore(); setArchived(row.copy(archived = true), false) } })
+        replace(row.address(), shown)
+        val restore = { if (leaves && at >= 0 && sessions.none { it.address() == row.address() }) sessions.add(at.coerceAtMost(sessions.size), row) else replace(row.address()) { row } }
+        if (archived) graph.notify(tr(R.string.chatsstate_archived), undo = { if (revision == binding && bound()) { restore(); setArchived(row, false) } })
         act(R.string.chatsstate_archive_failed, revert = restore) {
-            held(row.id, shown) { mutate(row, buildJsonObject { put("archived", archived) }) }
-            if (valid() && !archived && filter != Filter.Archived && sessions.none { it.id == row.id }) refresh()
+            held(row.address(), shown) { mutate(row, buildJsonObject { put("archived", archived) }) }
+            if (valid() && !archived && filter != Filter.Archived && sessions.none { it.address() == row.address() }) refresh()
         }
     }
 
@@ -577,7 +651,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     }
 
     fun rename(row: SessionRow, title: String) {
-        ensureOwner()
+        if (!accepts(row)) return
         val name = Name(title.trim().takeIf { it.isNotEmpty() && it != row.title } ?: return, true)
         val key = row.address()
         showName(key, name)
@@ -607,16 +681,21 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     }
 
     fun delete(row: SessionRow) = act(R.string.chatsstate_delete_failed) {
+        if (!accepts(row)) return@act
         mutate(row, null)
         if (!valid()) return@act
-        sessions.removeAll { it.id == row.id }
-        if (graph.chat.storedId == row.id) graph.chat.close()
+        sessions.removeAll { it.address() == row.address() }
+        if (graph.chat.storedId == row.id && (graph.chat.chatProfile ?: owner.profile) == row.address().first) graph.chat.close()
     }
+
+    // workspace.move is scoped to the current project/profile, never a merged foreign row.
+    internal fun canMove(row: SessionRow) = row.address().first == owner.profile && client.profile == owner.profile
 
     /** Project membership follows the session's folder: moving the folder moves the chat. */
     fun moveTo(row: SessionRow, project: Project) = act(R.string.chatsstate_move_failed) {
+        if (!canMove(row) || !accepts(row)) return@act
         val cwd = project.path ?: throw IllegalStateException(tr(R.string.chatsstate_no_folder))
-        client.call("session.workspace.move", buildJsonObject { put("session_key", row.id); put("cwd", cwd) })
+        client.call("session.workspace.move", buildJsonObject { put("session_key", row.id); put("cwd", cwd); put("profile", owner.profile) })
         if (valid() && openProject != null) openProject?.let(::openProjectPage)
     }
 
@@ -635,8 +714,8 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     }
 
     /** A null result takes the row out of the list. */
-    private fun replace(id: String, f: (SessionRow) -> SessionRow?) {
-        val i = sessions.indexOfFirst { it.id == id }
+    private fun replace(id: Pair<String, String>, f: (SessionRow) -> SessionRow?) {
+        val i = sessions.indexOfFirst { it.address() == id }
         if (i < 0) return
         val r = f(sessions[i])
         if (r == null) sessions.removeAt(i) else sessions[i] = r
@@ -648,7 +727,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     /** In the chat's own profile: a bot's chat lives in that bot's state.db. */
     private suspend fun mutate(row: SessionRow, body: JsonObject?) {
         val id = row.id
-        val owner = row.profile ?: graph.profile
+        val owner = row.address().first
         try {
             mutateOnce(id, body, owner)
         } catch (e: HttpError) {
@@ -658,10 +737,11 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     }
 
     private suspend fun mutateOnce(id: String, body: JsonObject?, owner: String) {
+        check(valid())
         val enc = URLEncoder.encode(id, "UTF-8")
-        val snapshot = runCatching { client.rest("GET", client.withProfile("/api/sessions/$enc/mutation-snapshot", owner)).obj() }.getOrNull()
+        val snapshot = runCatching { client.rest("GET", client.withProfile("/api/sessions/$enc/mutation-snapshot", owner), dashboard = this.owner.dashboard).obj() }.getOrNull()
         currentCoroutineContext().ensureActive()
-        check(this.owner == activeOwner())
+        check(valid())
         val identity = snapshot?.num("runtime_revision")?.takeIf { it >= 0 }?.let { rev ->
             buildMap {
                 put("request_id", UUID.randomUUID().toString())
@@ -677,10 +757,10 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 identity?.forEach { (k, v) -> if (k == "request_id") put(k, v) else put(k, v.toLong()) }
                 if (owner != "default") put("profile", owner)
             }
-            client.rest("PATCH", path, full)
+            client.rest("PATCH", path, full, dashboard = this.owner.dashboard)
         } else {
             val q = identity?.entries?.sortedBy { it.key }?.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}" }
-            client.rest("DELETE", if (q == null) path else path + (if ('?' in path) "&" else "?") + q)
+            client.rest("DELETE", if (q == null) path else path + (if ('?' in path) "&" else "?") + q, dashboard = this.owner.dashboard)
         }
     }
 
@@ -689,10 +769,14 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     fun onQueryChange(q: String) {
         ensureOwner()
         query = q
+        if (localSearch) {
+            lookup.cancel(); searching = false; remote.clear(); searchFailed = false
+            return
+        }
         searching = q.trim().length >= 2
         remote.clear(); searchFailed = false
         val origin = owner; val dataset = filter; val principal = drawerOwner
-        lookup.submit(viewScope, origin.profile, q, dataset, { origin == activeOwner() && principal == graph.drawerOwner() && filter == dataset && query == q }) { hits, failed ->
+        lookup.submit(viewScope, origin.profile, q, dataset, { origin == activeOwner() && principal == graph.drawerOwner() && filter == dataset && !localSearch && classicQuery == q }) { hits, failed ->
             remote.addAll(hits); searching = false; searchFailed = failed
         }
     }
@@ -772,7 +856,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
 
     companion object {
         const val PAGE = 200
-        private val TOKEN_EVENTS = setOf("message.delta", "thinking.delta", "reasoning.delta")
+        private val TOKEN_EVENTS = setOf("message.delta", "message.token", "thinking.delta", "reasoning.delta")
         private val RETRYABLE = listOf("revision_conflict", "stale_generation", "mutation_identity_required")
 
         /** The watch, the assistant and phone control send their instructions before the user's words: name the source instead. */

@@ -62,8 +62,10 @@ class ConversationDrawerTest {
         event("message.complete")
         event("session.info", """{"stored_session_id":"a","profile_name":"p"}""")
         event("message.start")
+        assertTrue("start is not text", live.streaming.isEmpty())
+        event("message.delta", """{"text":"first"}""")
         val revision = live.version
-        repeat(10000) { event("message.delta") }
+        repeat(10000) { event("message.delta", """{"text":"token"}""") }
         assertEquals(revision, live.version)
         assertEquals(mapOf("a" to true), live.streaming.toMap())
         assertTrue(live.receipts.isEmpty())
