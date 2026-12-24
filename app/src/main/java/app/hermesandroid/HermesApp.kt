@@ -265,6 +265,9 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
     }
 
     init {
+        scope.launch {
+            store.identityChanges.collect { invalidateForeignRequests() }
+        }
         app.hermesandroid.ui.theme.DisplayPrefs.chatScale = store.chatScale
         app.hermesandroid.ui.theme.DisplayPrefs.haptics = store.haptics
         store.defaultName.takeIf { it.isNotBlank() }?.let { app.hermesandroid.ui.shell.defaultProfileTitle = it }
@@ -484,6 +487,8 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
         if (chatLoaded.isInitialized()) modules.leaveDevice(this)
         client.profile = name
         profile = name
+        // Drop locally only. The new profile can rediscover its own still-open requests.
+        requests.clear()
         modelCatalog.load(name)
         chats.profileChanged()
         if (route.page == RootPage.Chat) modules.restoreChat(this)
@@ -525,7 +530,18 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
         listeners.forEach { it(e) }
     }
 
+    private var requestOwner: DrawerOwner? = null
+
+    private fun invalidateForeignRequests() {
+        val current = drawerOwner()
+        if (current != requestOwner) {
+            requests.clear()
+            requestOwner = current
+        }
+    }
+
     private fun onServerRequest(r: ServerRequest) {
+        invalidateForeignRequests()
         if (r.method == "approval") r.params.str("session_id")?.let { sid -> liveCall.approvalArrived(sid, r.params.str("description") ?: r.params.str("command") ?: "${app.hermesandroid.ui.shell.defaultProfileTitle} is asking for permission.") }
         when {
             r.method in ANSWERED -> if (requests.none { it.id == r.id }) requests += r
@@ -536,6 +552,8 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
     }
 
     fun answer(r: ServerRequest, result: kotlinx.serialization.json.JsonObject) {
+        invalidateForeignRequests()
+        if (requests.none { it === r }) return
         client.reply(r.id, result)
         requests.remove(r)
     }

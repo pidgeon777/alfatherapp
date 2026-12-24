@@ -344,6 +344,41 @@ class DrawerSurfaceTest {
         assertTrue(deletes.single().contains("profile=helper"))
     }
 
+    @Test fun v3ApprovalCannotFollowAnUnqualifiedIdToAnotherProfile() {
+        show(true) { Sidebar(graph) {} }
+        intercept { """{"sessions":[]}""" }
+        val chats = graph.chats
+        fun request(id: String) {
+            graph.adoptOpenRequests(kotlinx.serialization.json.Json.parseToJsonElement(
+                """[{"id":"ask-$id","method":"approval","params":{"session_id":"$id"}}]"""
+            ) as kotlinx.serialization.json.JsonArray)
+        }
+        request("S"); request("R")
+        assertEquals(setOf("S", "R"), chats.waitingIds())
+        push("session.info", """{"stored_session_id":"mapped"}""")
+        assertEquals(setOf("S", "mapped"), chats.waitingIds())
+        graph.switchProfile("helper")
+        awaitUi { !chats.refreshing }
+        chats.sessions.addAll(listOf(other, other.copy(id = "R")))
+        chats.applyFilter(Filter.Approval)
+        assertTrue(chats.eligible().isEmpty())
+        assertTrue(graph.requests.isEmpty())
+        request("S")
+        assertEquals(listOf(other), chats.eligible())
+    }
+
+    @Test fun v3ApprovalDoesNotSurvivePrincipalReplacementInTheSameSlot() {
+        show(true) { Sidebar(graph) {} }
+        graph.adoptOpenRequests(kotlinx.serialization.json.Json.parseToJsonElement(
+            """[{"id":"ask","method":"approval","params":{"session_id":"S"}}]"""
+        ) as kotlinx.serialization.json.JsonArray)
+        assertEquals(setOf("S"), graph.chats.waitingIds())
+        graph.store.username = "replacement"
+        settle()
+        assertTrue(graph.requests.isEmpty())
+        assertTrue(graph.chats.waitingIds().isEmpty())
+    }
+
     @Test fun v3ApprovalReactsWhenRuntimeIsMappedAfterRequest() {
         show { Sidebar(graph) {} }
         val chats = graph.chats
