@@ -330,6 +330,133 @@ class DrawerSurfaceTest {
         assertEquals(2, requests.count { it.method == "PATCH" })
     }
 
+    @Test fun v3DeleteBeforeOldRefreshPage() = oldPageAfterDelete(false)
+    @Test fun v3DeleteBeforeOldAppendPage() = oldPageAfterDelete(true)
+
+    private fun oldPageAfterDelete(append: Boolean) {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val offsets = java.util.concurrent.CopyOnWriteArrayList<String?>()
+        val deletes = java.util.concurrent.atomic.AtomicInteger()
+        val initial = (1..ChatsState.PAGE).joinToString(",") { i -> when (i) {
+            1 -> """{"id":"S","title":"Old"}"""
+            2 -> """{"id":"S","title":"Sibling","profile":"helper"}"""
+            else -> """{"id":"p$i","title":"Row $i"}"""
+        } }
+        intercept { req ->
+            when {
+                req.method == "DELETE" -> { deletes.incrementAndGet(); "{}" }
+                req.url.encodedPath.endsWith("/profiles/sessions") -> {
+                    offsets += req.url.queryParameter("offset")
+                    when (offsets.size) {
+                        1 -> """{"sessions":[$initial]}"""
+                        2 -> {
+                            entered.countDown()
+                            check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                            """{"sessions":[{"id":"S","title":"Old"},{"id":"S","profile":"helper","title":"Sibling"},{"id":"fresh","title":"Other update"}]}"""
+                        }
+                        else -> """{"sessions":[{"id":"S","title":"Recreated","created_at":77},{"id":"S","profile":"helper","title":"Sibling"}]}"""
+                    }
+                }
+                else -> "{}"
+            }
+        }
+        chats.refresh(); awaitUi { !chats.refreshing && chats.hasMore }
+        val target = chats.sessions.first()
+        assertEquals("Old", target.title)
+        graph.chat.open("S", target.title)
+        try {
+            if (append) chats.loadMore() else chats.refresh()
+            awaitUi { entered.count == 0L }
+            assertTrue(chats.refreshing)
+            chats.delete(target)
+            awaitUi { !graph.chat.isOpen && target !in chats.sessions }
+            assertEquals(1, deletes.get())
+        } finally { release.countDown() }
+        awaitUi { !chats.refreshing }
+        assertEquals(listOf("0", if (append) ChatsState.PAGE.toString() else "0"), offsets.toList())
+        assertEquals(listOf("helper"), chats.sessions.filter { it.id == "S" }.map { it.profile })
+        assertTrue(chats.sessions.any { it.id == "fresh" })
+        assertFalse(graph.chat.isOpen)
+        chats.refresh(); awaitUi { !chats.refreshing && offsets.size == 3 }
+        assertEquals(listOf("Recreated", "Sibling"), chats.sessions.map { it.title })
+        assertFalse(graph.chat.isOpen)
+    }
+
+    @Test fun v3DeleteCannotAdoptUnknownCatalogLifetimeDuringSnapshot() = catalogDuringDelete("GET", false)
+    @Test fun v3DeleteCannotRemoveUnknownCatalogLifetimeAfterResponse() = catalogDuringDelete("DELETE", false)
+    @Test fun v3DeleteFollowsCatalogMetadataOfSameLifetime() = catalogDuringDelete("GET", true)
+
+    private fun catalogDuringDelete(hold: String, known: Boolean) {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val deletes = java.util.concurrent.atomic.AtomicInteger()
+        intercept { req ->
+            if (req.url.encodedPath.endsWith("/profiles/sessions")) {
+                val stamp = if (known) ""","created_at":42""" else ""
+                """{"sessions":[{"id":"S","title":"Updated"$stamp}]}"""
+            } else {
+                if (req.method == "DELETE") deletes.incrementAndGet()
+                if (req.method == hold && (hold == "DELETE" || req.url.encodedPath.endsWith("mutation-snapshot"))) {
+                    entered.countDown(); check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                }
+                "{}"
+            }
+        }
+        val target = stored.copy(createdAt = if (known) 42.0 else null)
+        chats.sessions += target
+        graph.chat.open("S", target.title)
+        try {
+            chats.delete(target); awaitUi { entered.count == 0L }
+            chats.refresh(); awaitUi { !chats.refreshing && chats.sessions.singleOrNull()?.title == "Updated" }
+        } finally { release.countDown() }
+        awaitDeleteSettled()
+        assertEquals(if (known || hold == "DELETE") 1 else 0, deletes.get())
+        assertEquals(!known, graph.chat.isOpen)
+        assertEquals(if (known) emptyList() else listOf("Updated"), chats.sessions.map { it.title })
+    }
+
+    private fun awaitDeleteSettled() {
+        val pending = ChatsState::class.java.getDeclaredField("deletes").apply { isAccessible = true }
+        awaitUi { (pending.get(graph.chats) as Map<*, *>).isEmpty() }
+    }
+
+    @Test fun v3DeleteRefusesStaleGeneration() = deleteConflict("stale_generation", 8, false)
+    @Test fun v3DeleteRefusesGenerationChangeOnRevisionRetry() = deleteConflict("revision_conflict", 8, false)
+    @Test fun v3DeleteRefusesMissingGenerationOnRevisionRetry() = deleteConflict("revision_conflict", null, false)
+    @Test fun v3DeleteRetriesVerifiedRevisionOfSameGeneration() = deleteConflict("revision_conflict", 7, true)
+
+    private fun deleteConflict(reason: String, next: Int?, retry: Boolean) {
+        show(true) { Sidebar(graph) {} }
+        val generations = java.util.concurrent.CopyOnWriteArrayList<String?>()
+        val snapshots = java.util.concurrent.atomic.AtomicInteger()
+        intercept(status = { req -> if (req.method == "DELETE" && generations.isEmpty()) 409 else 200 }) { req ->
+            when {
+                req.url.encodedPath.endsWith("mutation-snapshot") -> {
+                    val rev = snapshots.incrementAndGet()
+                    val gen = if (rev == 1) 7 else next
+                    """{"runtime_revision":$rev,"runtime_generation":$gen}"""
+                }
+                req.method == "DELETE" -> {
+                    generations += req.url.queryParameter("expected_generation")
+                    if (generations.size == 1) """{"detail":"$reason"}""" else "{}"
+                }
+                else -> "{}"
+            }
+        }
+        val chats = graph.chats
+        chats.sessions += stored
+        graph.chat.open("S", stored.title)
+        chats.delete(stored); awaitUi { generations.isNotEmpty() }; awaitDeleteSettled()
+        assertEquals(if (retry) listOf("7", "7") else listOf("7"), generations.toList())
+        assertEquals(!retry, graph.chat.isOpen)
+        assertEquals(!retry, stored in chats.sessions)
+    }
+
     @Test fun v3DeleteTitleDuringSnapshot() = heldDelete("GET", "title")
     @Test fun v3DeleteTitleDuringResponse() = heldDelete("DELETE", "title")
     @Test fun v3DeleteReplacementDuringSnapshot() = heldDelete("GET", "replace")
@@ -726,11 +853,11 @@ class DrawerSurfaceTest {
         assertEquals(Stage.Failed, phase())
     }
 
-    private fun intercept(handler: (okhttp3.Request) -> String) {
+    private fun intercept(status: (okhttp3.Request) -> Int = { 200 }, handler: (okhttp3.Request) -> String) {
         graph.store.baseUrl = "http://127.0.0.1:1"
         val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
             okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
-                .code(200).message("OK").body(handler(chain.request()).toResponseBody()).build()
+                .code(status(chain.request())).message("synthetic").body(handler(chain.request()).toResponseBody()).build()
         }.build()
         graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.set(graph.client, http)
         settle()

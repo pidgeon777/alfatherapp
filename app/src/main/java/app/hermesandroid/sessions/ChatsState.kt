@@ -88,6 +88,13 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     private val viewScope get() = CoroutineScope(graph.scope.coroutineContext + jobs)
     private var revision = 0
     private var pageRequest = 0
+    // Applies only to reads already in flight at DELETE success, never to the next catalog.
+    private val deletedDuringPage = mutableSetOf<Pair<String, String>>()
+    private fun beginPage(): Int {
+        pageTitles.clear(); deletedDuringPage.clear()
+        refreshing = true
+        return ++pageRequest
+    }
     private suspend fun valid() = currentCoroutineContext().isActive && owner == activeOwner() && drawerOwner == graph.drawerOwner()
     private fun ensureOwner() { if (owner != activeOwner() || drawerOwner != graph.drawerOwner()) clear() }
     /** Synchronous first-render guard; don't wait for the identity flow's collector to invalidate the old list. */
@@ -287,6 +294,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
 
     private fun afterPage() {
         refreshing = false
+        deletedDuringPage.clear()
         if (catalogDirty) scheduleCatalog()
     }
 
@@ -312,7 +320,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         projectsError = null
         projectsLoaded = false
         lanes.clear()
-        pending.clear(); renames.clear(); pageTitles.clear()
+        pending.clear(); renames.clear(); pageTitles.clear(); deletedDuringPage.clear(); deletes.clear()
         delegateCatalogHost = null
         loadLocal()
         sessions.clear()
@@ -339,9 +347,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         val preservePage = catalogDirty && delegateCatalogHost == host
         catalogDirty = false
         requestLive()
-        pageTitles.clear()
-        val request = ++pageRequest
-        refreshing = true
+        val request = beginPage()
         viewScope.launch {
             try {
                 val rows = mutableListOf<SessionRow>()
@@ -354,6 +360,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 } while (more && rows.size < keep)
                 if (!valid() || request != pageRequest || host != graph.delegateHost()) return@launch
                 delegateCatalogHost = host
+                rows.removeAll { it.address() in deletedDuringPage }
                 val next = rows.distinctBy { it.address() }.withPending()
                 val continuing = deletes.values.filter { ticket -> sessions.any { it === ticket.current } }
                 // A timestamp/title edit in a stable ordering touches just the affected slot.
@@ -372,7 +379,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                     }
                 } else if (sessions != next) { sessions.clear(); sessions.addAll(next) }
                 continuing.forEach { ticket ->
-                    ticket.advance(sessions.singleOrNull { it.address() == ticket.key })
+                    ticket.advance(sessions.singleOrNull { it.address() == ticket.key }, fromCatalog = true)
                 }
                 if (filter == Filter.All) app.hermesandroid.sharesheet.publishChatShortcuts(context, listed, graph.profile, graph.store.activeId)
                 hasMore = more
@@ -390,17 +397,16 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     fun loadMore() {
         ensureOwner()
         if (!hasMore || refreshing) return
-        pageTitles.clear()
-        val request = ++pageRequest
-        refreshing = true
+        val request = beginPage()
         viewScope.launch {
             runCatching {
-                val rows = page(sessions.size)
+                val page = page(sessions.size)
                 if (!valid() || request != pageRequest) return@launch
                 if (delegateCatalogHost != graph.delegateHost()) return@launch
+                val rows = page.filterNot { it.address() in deletedDuringPage }
                 val known = sessions.mapTo(mutableSetOf()) { it.address() }
                 sessions.addAll(rows.filter { known.add(it.address()) }.withPending())
-                hasMore = rows.size >= PAGE
+                hasMore = page.size >= PAGE
                 seedSeen(rows)
             }
             if (valid() && request == pageRequest) afterPage()
@@ -730,10 +736,22 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         val binding = revision
         var current: SessionRow? = row
             private set
-        fun advance(next: SessionRow?) {
+        fun advance(next: SessionRow?, fromCatalog: Boolean = false) {
             val old = current ?: return
+            // A local edit has a known predecessor. Two missing timestamps in independent
+            // catalog reads do not attest that a replacement is still the selected chat.
             current = next?.takeIf { it.address() == key && it.source == old.source &&
-                it.createdAt == old.createdAt && !it.treeHistoryOnly }
+                (!fromCatalog || old.createdAt != null) && it.createdAt == old.createdAt && !it.treeHistoryOnly }
+        }
+        var generation: Long? = null
+            private set
+        fun verifySnapshot(snapshot: JsonObject?, retry: Boolean) {
+            if (snapshot != null) {
+                check(listOf("profile", "profile_name").all { it !in snapshot || snapshot.wireText(it) == key.first })
+                check("stored_session_id" !in snapshot || snapshot.wireText("stored_session_id") == key.second)
+            }
+            val next = (snapshot?.get("runtime_generation") as? JsonPrimitive)?.content?.toLongOrNull()?.takeIf { it >= 0 }
+            if (retry) check(generation != null && next == generation) else generation = next
         }
         fun validTarget(): Boolean {
             val target = current ?: return false
@@ -751,6 +769,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         try {
             mutate(row, null, ticket)
             if (!valid() || !ticket.validTarget()) return@act
+            if (refreshing) deletedDuringPage += ticket.key
             sessions.removeAll { it === ticket.current }
             if (graph.chat.storedId == row.id && (graph.chat.chatProfile ?: owner.profile) == ticket.key.first) graph.chat.close()
         } finally {
@@ -806,10 +825,13 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         fun permitted() = if (body == null) deletion?.validTarget() == true else mayContinue(key) || (removal != null && pending[key] === removal && canMutate() &&
             sessions.none { it.address() == key } && lanes.none { lane -> lane.sessions.any { it.address() == key } })
         try {
-            mutateOnce(id, body, owner, ::permitted)
+            mutateOnce(id, body, owner, ::permitted, deletion)
         } catch (e: HttpError) {
-            // A concurrent edit bumped the revision: read a fresh snapshot once and retry.
-            if (e.code == 409 && RETRYABLE.any { e.message?.contains(it, true) == true }) mutateOnce(id, body, owner, ::permitted) else throw e
+            if (e.code != 409 || RETRYABLE.none { e.message?.contains(it, true) == true || e.word == it }) throw e
+            // A revision can advance within a lifetime. Never take a new generation as consent.
+            if (deletion != null && (deletion.generation == null || e.word == "stale_generation" ||
+                    e.message?.contains("stale_generation", true) == true)) throw e
+            mutateOnce(id, body, owner, ::permitted, deletion, retry = true)
         }
     }
 
@@ -820,17 +842,20 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         return current != null && !current.treeHistoryOnly
     }
 
-    private suspend fun mutateOnce(id: String, body: JsonObject?, owner: String, permitted: () -> Boolean) {
+    private suspend fun mutateOnce(id: String, body: JsonObject?, owner: String, permitted: () -> Boolean,
+                                   deletion: DeleteTicket?, retry: Boolean = false) {
         check(valid() && permitted())
         val enc = URLEncoder.encode(id, "UTF-8")
         val snapshot = runCatching { client.rest("GET", client.withProfile("/api/sessions/$enc/mutation-snapshot", owner), dashboard = this.owner.dashboard).obj() }.getOrNull()
         currentCoroutineContext().ensureActive()
         check(valid() && permitted())
+        deletion?.verifySnapshot(snapshot, retry)
         val identity = snapshot?.num("runtime_revision")?.takeIf { it >= 0 }?.let { rev ->
             buildMap {
                 put("request_id", UUID.randomUUID().toString())
                 put("expected_revision", rev.toLong().toString())
-                snapshot.num("runtime_generation")?.takeIf { it >= 0 }?.let { put("expected_generation", it.toLong().toString()) }
+                val generation = if (deletion != null) deletion.generation else snapshot.num("runtime_generation")?.takeIf { it >= 0 }?.toLong()
+                generation?.let { put("expected_generation", it.toString()) }
             }
         }
         val path = client.withProfile("/api/sessions/$enc", owner)
@@ -843,6 +868,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             }
             client.rest("PATCH", path, full, dashboard = this.owner.dashboard)
         } else {
+            check(!retry || identity?.get("expected_generation") != null)
             val q = identity?.entries?.sortedBy { it.key }?.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}" }
             client.rest("DELETE", if (q == null) path else path + (if ('?' in path) "&" else "?") + q, dashboard = this.owner.dashboard)
         }
