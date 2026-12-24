@@ -168,6 +168,7 @@ private fun ChatsState.counts(profile: String, waiting: Set<String>, stars: Set<
     fun add(f: Filter) { counts[f] = (counts[f] ?: 0) + 1 }
     val q = query.trim()
     val pins = drawer.controls.pins
+    drawer.onCountScan?.invoke()
     for (row in listed) {
         if (!pins.admits(row) || !matchesLocal(row, profile, q)) continue
         if (row.archived) { if (row.source != "cron") add(Filter.Archived); continue }

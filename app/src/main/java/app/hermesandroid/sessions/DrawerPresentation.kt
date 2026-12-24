@@ -13,6 +13,8 @@ import androidx.compose.runtime.setValue
 class DrawerPresentation {
     // Optional work counters for instrumented drawer tests. No session data is exposed.
     internal var onOrder: (() -> Unit)? = null
+    internal var onFilterScan: (() -> Unit)? = null
+    internal var onCountScan: (() -> Unit)? = null
     internal var onHistoryScan: (() -> Unit)? = null
     val list = LazyListState()
     internal val controls = ConversationControls()

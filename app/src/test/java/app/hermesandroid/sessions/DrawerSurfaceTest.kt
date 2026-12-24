@@ -464,6 +464,45 @@ class DrawerSurfaceTest {
         assertEquals(1, text("Item 0").size)
     }
 
+    @Test fun v3HiddenQueryDefersFilteringAndCountsUntilReopened() {
+        val visible = mutableStateOf(true)
+        show(true) { Box(Modifier.offset(x = if (visible.value) 0.dp else (-800).dp)) { Sidebar(graph) {} } }
+        val paths = java.util.concurrent.CopyOnWriteArrayList<String>()
+        intercept { paths.add(it.url.encodedPath); "{}" }
+        val chats = graph.chats
+        val drawer = chats.drawer
+        var filters = 0; var counts = 0; var orders = 0; var history = 0
+        drawer.onFilterScan = { filters++ }; drawer.onCountScan = { counts++ }
+        drawer.onOrder = { orders++ }; drawer.onHistoryScan = { history++ }
+        chats.sessions.addAll(List(100) { stored.copy(id = "id$it", title = "needle $it", updated = 200.0 - it) })
+        chats.sessions += stored
+        choose(ConversationView.Quick)
+        chats.applyFilter(Filter.Source("chat"))
+        chats.onQueryChange("needle")
+        fun write(value: String) {
+            chats.indicators.composer(destination(), app.hermesandroid.chat.LocalComposer(value))
+            settle(4)
+        }
+        write("private")
+        assertTrue(filters > 0 && counts > 0 && orders > 0)
+        drawer.list.requestScrollToItem(30, 7); settle()
+        fun anchor() = drawer.list.layoutInfo.visibleItemsInfo.first().key to drawer.list.firstVisibleItemScrollOffset
+        val before = anchor()
+        visible.value = false; settle()
+        val hidden = listOf(filters, counts, orders)
+        repeat(20) { write("private $it") }
+        write("needle final")
+        assertEquals(hidden, listOf(filters, counts, orders))
+        visible.value = true; settle()
+        assertTrue(filters > hidden[0] && counts > hidden[1])
+        assertEquals("needle", chats.query); assertEquals(Filter.Source("chat"), chats.filter)
+        assertEquals(before, anchor())
+        // No receipt timestamps: stable date order keeps the draft at the end of the page.
+        drawer.list.requestScrollToItem(drawer.list.layoutInfo.totalItemsCount - 1); settle()
+        assertEquals(1, text(stored.title).size)
+        assertEquals(0, history); assertTrue(paths.toString(), paths.isEmpty())
+    }
+
     @Test fun classicLoadedSearchIgnoresLiveTokensAndHiddenDrawer() {
         val visible = mutableStateOf(true)
         show(true) { Box(Modifier.offset(x = if (visible.value) 0.dp else (-800).dp)) { Sidebar(graph) {} } }

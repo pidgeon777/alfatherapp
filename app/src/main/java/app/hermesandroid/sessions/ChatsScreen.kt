@@ -145,22 +145,26 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
     val identityRevision by graph.store.identityChanges.collectAsStateWithLifecycle()
     val presentation = remember(identityRevision,graph.profile,s.drawer) { s.boundDrawer() }
     androidx.compose.runtime.key(presentation) {
-        val eligible by remember(s) { derivedStateOf { s.eligible() } }
         val classic = graph.store.conversations.view == ConversationView.Classic
-        val catalog by remember(s) { derivedStateOf { s.listed } }
-        val hierarchy = rememberDelegateDrawer(graph, if (classic) eligible else catalog)
-        val delegate = if (classic) hierarchy else {
-            val profile = graph.profile
-            val filtered by remember(eligible, profile) { derivedStateOf {
-                val pins = presentation.controls.pins
-                val q = s.query.trim()
-                eligible.filter { pins.admits(it) && s.matchesLocal(it, profile, q) }
-            } }
-            val includeLive = s.query.isBlank() && s.filter == Filter.All &&
-                (presentation.controls.pins == PinMode.First || presentation.controls.pins == PinMode.Mixed)
-            remember(hierarchy, filtered, includeLive) { hierarchy.project(filtered, includeLive) }
-        }
-        Box(Modifier.onGloballyPositioned { position -> open = position.boundsInWindow().width > 0f }) {
+        // Keep a measurable host offscreen, not a second subscriber to every private draft.
+        // Presentation owns the list state, query controls and disclosure across re-entry.
+        Box(Modifier.fillMaxSize().onGloballyPositioned { position -> open = position.boundsInWindow().width > 0f }) {
+            if (!classic && !(open && resumed)) return@Box
+            val eligible by remember(s) { derivedStateOf { s.eligible() } }
+            val catalog by remember(s) { derivedStateOf { s.listed } }
+            val hierarchy = rememberDelegateDrawer(graph, if (classic) eligible else catalog)
+            val delegate = if (classic) hierarchy else {
+                val profile = graph.profile
+                val filtered by remember(eligible, profile) { derivedStateOf {
+                    val pins = presentation.controls.pins
+                    val q = s.query.trim()
+                    presentation.onFilterScan?.invoke()
+                    eligible.filter { pins.admits(it) && s.matchesLocal(it, profile, q) }
+                } }
+                val includeLive = s.query.isBlank() && s.filter == Filter.All &&
+                    (presentation.controls.pins == PinMode.First || presentation.controls.pins == PinMode.Mixed)
+                remember(hierarchy, filtered, includeLive) { hierarchy.project(filtered, includeLive) }
+            }
             SidebarContent(graph, presentation, eligible, delegate, open && resumed, onClose)
         }
     }
