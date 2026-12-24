@@ -7,6 +7,7 @@ import app.hermesandroid.AppGraph
 import app.hermesandroid.sessions.Stage
 import app.hermesandroid.sessions.SessionRow
 import app.hermesandroid.sessions.Filter
+import app.hermesandroid.sessions.conversation
 import app.hermesandroid.HermesApp
 import app.hermesandroid.login.ConnectionAttempt
 import app.hermesandroid.login.ConnectionForm
@@ -125,6 +126,58 @@ class DictationDeliveryTest {
         assertTrue(chat.requests.isEmpty())
         incoming("""{"id":"bad2","method":"approval","params":{"session_id":"R","profile_name":"helper","profile":"default"}}""")
         assertTrue(chat.requests.isEmpty())
+    }
+
+    @Test @Config(qualifiers = "it") fun anonymousReplayAfterTextStartNeedsCorrelatedProof() = replayAfterStart(false)
+    @Test @Config(qualifiers = "it") fun anonymousReplayAfterVoiceStartNeedsCorrelatedProof() = replayAfterStart(true)
+
+    private fun replayAfterStart(voice: Boolean) {
+        connect(); attachShared("default")
+        val chats = graph.chats
+        val row = SessionRow("S", "Global", null, 1.0, "chat", false)
+        chats.sessions += row
+        emit("session.info", """{"stored_session_id":"S"}""")
+        emit("message.start", """{"turn_id":"A"}""")
+        val anonymous = """{"text":"same","status":"complete"}"""
+        emit("message.complete", anonymous)
+        val first = requireNotNull(chats.reception(row))
+        assertFalse(chat.running)
+        if (voice) {
+            sendDictation("B")
+            reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":false}""")
+        } else {
+            chat.draft = "B"; chat.send(); looper.idle()
+        }
+        val submit = finalCalls().single()
+        assertEquals("B", submit.getValue("params").jsonObject.str("text"))
+        emit("message.start", """{"turn_id":"B"}""")
+        val active = requireNotNull(chats.currentTurn(row))
+        val before = chat.messages.toList()
+        emit("message.complete", anonymous)
+        assertSame(active, chats.currentTurn(row))
+        assertTrue(chat.running)
+        assertEquals(before, chat.messages.toList())
+        assertEquals(first, chats.reception(row))
+        assertEquals(Stage.Waiting, chats.indicators.get(graph.profile, "S").send)
+        reply(submit, """{"status":"streaming"}""")
+        emit("message.complete", """{"turn_id":"A","status":"complete"}""")
+        emit("message.done", "{}")
+        assertEquals(Stage.Ack, chats.indicators.get(graph.profile, "S").send)
+        fun stage() = chats.conversation(row, graph.profile, emptySet(), emptySet()).stage
+        assertEquals("Esito non confermato", app.getString(stage().label))
+        assertEquals("Esito non confermato", chat.statusText)
+        assertTrue(chat.running)
+        assertEquals(first, chats.reception(row))
+        val real = """{"text":"same","status":"complete","turn_id":"B"}"""
+        emit("message.complete", real)
+        assertNull(chats.indicators.get(graph.profile, "S").send)
+        assertEquals(Stage.Done, stage()); assertFalse(chat.running)
+        assertNotEquals("Esito non confermato", chat.statusText)
+        val last = requireNotNull(chats.reception(row))
+        emit("message.complete", real); emit("message.complete", anonymous)
+        assertEquals(2, chat.messages.count { it.role == Role.Assistant && it.text == "same" })
+        assertEquals(last, chats.reception(row))
+        assertEquals(listOf(submit), finalCalls())
     }
 
     @Test fun drawerTracksCaptureSttAndReceiptOnlyAtTheOriginalAddress() {

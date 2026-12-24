@@ -199,6 +199,7 @@ internal fun ChatsState.conversation(row: SessionRow, profile: String, waiting: 
     val local = indicators.summary(owner, row.id)
     val phase = phase(row)
     val stage = when {
+        owner == profile && currentTurn(row)?.uncertain?.value == true -> Stage.Lost
         phase.isWorking() && isStreaming(row) && indicators.ownsOutput(owner, row.id, currentTurn(row)) -> Stage.Stream
         local.send != null -> local.send
         phase.isWorking() || phase == "starting" -> Stage.Busy

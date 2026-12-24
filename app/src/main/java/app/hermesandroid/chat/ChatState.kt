@@ -272,8 +272,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         private set
     var contextPercent by mutableStateOf<Int?>(null)
         private set
-    var statusText by mutableStateOf<String?>(null)
-        private set
+    private var normalStatus by mutableStateOf<String?>(null)
+    var statusText: String?
+        get() = if (replyCursor.uncertain) tr(R.string.v3_lost) else normalStatus
+        private set(value) { normalStatus = value }
     var offline by mutableStateOf(false)
         private set
 
@@ -1752,7 +1754,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (e.sessionId.isEmpty() || e.sessionId != runtimeId) return
         when (e.type) {
             "message.start" -> {
-                if (!replyCursor.start(p.str("turn_id"))) return
+                if (!replyCursor.start(p.str("turn_id"), p.str("submission_id"))) return
                 livePlan = contextBinding()?.takeIf {
                     !p.str("turn_id").isNullOrBlank() && p.str("display_kind").isNullOrBlank() &&
                         it.stored != null && planBaseline == (it.epoch to it.stored)
@@ -1837,8 +1839,11 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     refreshTail()
                 }
             }
-            "message.complete" -> {
-                if (!replyCursor.complete(p.str("turn_id"))) return
+            "message.complete", "message.done" -> {
+                if (e.type == "message.done" && !replyCursor.uncertain) return
+                if (listOf("profile_name", "profile").any { it in p && p.str(it) != pickerProfile } ||
+                    "stored_session_id" in p && p.str("stored_session_id") != storedId) return
+                if (!replyCursor.acceptTerminal(e.sessionId, p, running)) return
                 val hadGap = replyCursor.gap
                 livePlan?.accepting = false
                 if (contextBinding() != null) acceptUsage(p["usage"].obj())

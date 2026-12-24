@@ -9,6 +9,22 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 
+/** No transcript content in replay fences. Idle is not an identity and an ACK is not a terminal. */
+internal class LegacyTerminals {
+    private val seen = mutableSetOf<Pair<String, String>>()
+    fun clear() = seen.clear()
+    fun ambiguous(runtime: String, payload: kotlinx.serialization.json.JsonObject): Boolean {
+        if (payload.wireText("turn_id") != null || payload.wireText("submission_id") != null ||
+            payload.wireText("completion_id") != null) return false
+        val kind = when (payload.wireText("status")) {
+            "error", "failed" -> "failed"
+            "interrupted", "cancelled", "canceled", "stopped" -> "stopped"
+            else -> "finished"
+        }
+        return !seen.add(runtime to kind)
+    }
+}
+
 /** Transient evidence only. No conversation rows, history or alternate catalog. */
 internal class SessionListLive(
     private val finished: (String, String, String?) -> Unit,
@@ -21,8 +37,12 @@ internal class SessionListLive(
     val streaming = mutableStateMapOf<String, Boolean>()
     val receipts = mutableStateMapOf<String, Double>()
     // A row can outlive several runtimes and many turns. Check identity before *any* write.
-    class Turn(val runtime: String, var id: String?, var submission: String?)
-    private val turns = mutableMapOf<String, Turn>()
+    class Turn(val runtime: String, var id: String?, var submission: String?) {
+        val uncertain = androidx.compose.runtime.mutableStateOf(false)
+        fun matches(turn: String?, send: String?) = turn != null && id == turn || send != null && submission == send
+    }
+    private val legacy = LegacyTerminals()
+    private val turns = mutableStateMapOf<String, Turn>()
     fun turn(id: String) = turns[id]
     private val retired = mutableMapOf<String, LinkedHashSet<String>>()
     var onTurn: (String, Turn, Boolean) -> Unit = { _, _, _ -> }
@@ -46,7 +66,7 @@ internal class SessionListLive(
         retired[old]?.forEach { remember(new, it) }
         if (turn != null) { turns.remove(old); streaming.remove(old) }
     }
-    fun resetOwner() { retired.clear() }
+    fun resetOwner() { retired.clear(); legacy.clear() }
     fun stored(runtime: String) = runtimes[runtime]
     private val runtimes = mutableStateMapOf<String, String>()
     var generation = 0L; private set
@@ -182,6 +202,13 @@ internal class SessionListLive(
                     }
                 }
                 if (terminal && previous == null && !phases[id].isWorking() && (completion == null || e.type == "message.done")) return
+                if (terminal) {
+                    if (previous?.uncertain?.value == true && !previous.matches(turnId, submission)) return
+                    if (legacy.ambiguous(runtime, p)) {
+                        previous?.uncertain?.value = true
+                        return
+                    }
+                }
                 if (output && !phases[id].isWorking() && turnId == null && submission == null) return
                 val turn = turns[id] ?: Turn(runtime, turnId, submission).also {
                     turns[id] = it; version++
@@ -196,6 +223,7 @@ internal class SessionListLive(
                     outcome != null -> {
                         completion?.let { remember(id, "c:$it") }
                         if (outcome == "finished") receipts[id] = System.currentTimeMillis() / 1000.0
+                        turn.uncertain.value = false
                         end(id); finished(id, outcome, completion); phase("idle"); events[id] = e.type
                     }
                     output -> if (streaming[id] != true || !phases[id].isWorking() || phases[id] == "waiting") {

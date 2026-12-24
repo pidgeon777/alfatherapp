@@ -58,7 +58,7 @@
     <string name="v3_ctx">Contesto</string>
     <string name="v3_ready">Pronta</string>
     <string name="v3_sending">Attesa ACK</string>
-    <string name="v3_lost">Non confermato</string>
+    <string name="v3_lost">Esito non confermato</string>
     <string name="v3_ack">Ricevuto</string>
     <string name="v3_stream">Risposta</string>
     <string name="v3_done">Conclusa</string>

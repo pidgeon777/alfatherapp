@@ -1,5 +1,8 @@
 package app.hermesandroid.chat
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+
 import app.hermesandroid.net.num
 import app.hermesandroid.net.str
 import kotlinx.serialization.json.JsonObject
@@ -9,6 +12,10 @@ internal data class DeltaSlice(val text: String, val newSegment: Boolean = false
 /** View-local replay cursor. No body text is stored; unstamped legacy events keep their semantics. */
 internal class ReplyCursor {
     private var turn: String? = null
+    private var submission: String? = null
+    private val legacy = app.hermesandroid.sessions.LegacyTerminals()
+    var uncertain by androidx.compose.runtime.mutableStateOf(false)
+        private set
     private var segment = -1
     private var end = 0
     private var sealed = -1
@@ -19,17 +26,29 @@ internal class ReplyCursor {
     private fun intField(p: JsonObject, key: String): Int? =
         p.str(key)?.toIntOrNull() ?: p.num(key)?.takeIf { it == it.toInt().toDouble() }?.toInt()
 
-    fun reset() { finish(); retired.clear() }
+    fun reset() { finish(); retired.clear(); legacy.clear() }
     fun finish() {
         turn?.let {
             if (it !in retired) retired.addLast(it)
             if (retired.size > 32) retired.removeFirst()
         }
         turn = null; segment = -1; end = 0; sealed = -1; gap = false
+        submission = null; uncertain = false
     }
-    fun start(id: String?): Boolean {
+    fun start(id: String?, send: String? = null): Boolean {
         if (id != null && (id == turn || id in retired)) return false
-        finish(); turn = id; return true
+        finish(); turn = id; submission = send; return true
+    }
+    fun acceptTerminal(runtime: String, p: JsonObject, running: Boolean): Boolean {
+        val id = p.str("turn_id")?.takeIf(String::isNotBlank)
+        val send = p.str("submission_id")?.takeIf(String::isNotBlank)
+        if (id != null && turn != null && id != turn || send != null && submission != null && send != submission) return false
+        if (uncertain && !(id != null && id == turn || send != null && send == submission)) return false
+        if (legacy.ambiguous(runtime, p)) {
+            if (running || turn != null || submission != null) uncertain = true
+            return false
+        }
+        return complete(id)
     }
     fun complete(id: String?): Boolean {
         if (id != null && id in retired) return false
