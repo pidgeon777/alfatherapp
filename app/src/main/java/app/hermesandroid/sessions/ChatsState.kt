@@ -414,6 +414,12 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 seedSeen(rows, initial = !catalogInitialized)
                 catalogInitialized = true
                 error = null
+                // Undo was acknowledged during this read. An older page can omit the
+                // row entirely, so withPending had no row on which to apply the ACK.
+                if (pageFlags.any { (key, ack) ->
+                        key.field == Flag.Archive && !ack.value && key.address !in deletedDuringPage &&
+                            key !in pending && expectsUnarchived(ack.target) && rows.none { it.address() == key.address }
+                    } && canMutate()) refresh()
             } catch (e: Exception) {
                 if (valid() && request == pageRequest) error = e.message
             } finally {
@@ -696,7 +702,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     private fun hiddenArchive(address: Pair<String, String>): Patch? =
         (pending[FlagKey(address, Flag.Archive)] ?: undoArchive?.takeIf { it.key.address == address })
             ?.takeIf { it.hidden && it.valid }
-    private fun metadataRow(address: Pair<String, String>) = mutationRow(address) ?: hiddenArchive(address)?.target
+    private fun metadataRow(address: Pair<String, String>) = catalogRow(address) ?: hiddenArchive(address)?.target ?: projectRow(address)
 
     // These are overlays for exactly the read already in flight, not a second catalog.
     private class PageFlag(val target: SessionRow, val value: Boolean)
@@ -745,7 +751,15 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             (createdAt != null || localRename != null && localRename === original.localRename)))
 
     private fun Patch.owns(row: SessionRow?) = valid && (if (row == null) hidden else row.continues(target))
-    private fun Patch.current() = if (key.field == Flag.Pin) metadataRow(key.address) else mutationRow(key.address)
+    private fun Patch.current() = when {
+        key.field == Flag.Pin -> metadataRow(key.address)
+        // A retained project lane is not membership in the catalog we removed the row from.
+        index >= 0 -> catalogRow(key.address)
+        else -> mutationRow(key.address)
+    }
+
+    private fun expectsUnarchived(row: SessionRow) = filter != Filter.Archived &&
+        (row.source == "cron") == (filter == Filter.Scheduled)
 
     private fun Patch.project() {
         val address = key.address
@@ -761,7 +775,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             hidden = true
         } else if (current != null) {
             replace(address) { next }
-        } else if (hidden && index >= 0) {
+        } else if (hidden && index >= 0 && (value || expectsUnarchived(target))) {
             sessions.add(index.coerceAtMost(sessions.size), next)
             advanceMetadata(address, target, next)
             target = next
@@ -790,7 +804,15 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         act(failure) {
             try {
                 mutate(row, buildJsonObject { put(field.wire, value) }, patch = patch, serial = serial)
-                if (!valid() || !canMutate() || pending[key] !== patch || !patch.owns(patch.current())) return@act
+                if (!valid() || !canMutate() || pending[key] !== patch || !patch.valid) return@act
+                val current = patch.current()
+                if (!patch.owns(current)) {
+                    // Opposite ordering: the page removed the optimistic row before the
+                    // ACK. Never insert from stale metadata or retry the mutation.
+                    if (current == null && field == Flag.Archive && !value && patch.index >= 0 &&
+                        serial == patch.serial && expectsUnarchived(patch.target)) refresh()
+                    return@act
+                }
                 if (serial > patch.accepted) {
                     patch.confirmed = value
                     patch.accepted = serial
@@ -900,6 +922,8 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             mutate(row, null, ticket)
             if (!valid() || !ticket.validTarget()) return@act
             if (refreshing) deletedDuringPage += ticket.key
+            pending[FlagKey(ticket.key, Flag.Archive)]?.valid = false
+            undoArchive?.takeIf { it.key.address == ticket.key }?.valid = false
             sessions.removeAll { it === ticket.current }
             if (graph.chat.storedId == row.id && (graph.chat.chatProfile ?: owner.profile) == ticket.key.first) graph.chat.close()
         } finally {
@@ -1018,8 +1042,9 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         }
     }
 
-    private fun mutationRow(key: Pair<String, String>) = sessions.firstOrNull { it.address() == key }
-        ?: lanes.firstNotNullOfOrNull { lane -> lane.sessions.firstOrNull { it.address() == key } }
+    private fun catalogRow(key: Pair<String, String>) = sessions.firstOrNull { it.address() == key }
+    private fun projectRow(key: Pair<String, String>) = lanes.firstNotNullOfOrNull { lane -> lane.sessions.firstOrNull { it.address() == key } }
+    private fun mutationRow(key: Pair<String, String>) = catalogRow(key) ?: projectRow(key)
 
     private suspend fun mutateOnce(endpoint: String, body: JsonObject?, owner: String, stamp: MutationStamp?) {
         val identity = stamp?.let {

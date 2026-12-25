@@ -823,6 +823,106 @@ class DrawerSurfaceTest {
         assertEquals(listOf(untouched, expected), chats.sessions.toList())
     }
 
+    @Test fun archiveWithProjectCopyRejected() {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val target = other.copy(createdAt = 10.0)
+        val projectCopy = target.copy(title = "Earlier project title")
+        val patch = HeldResponse()
+        val writes = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        intercept(status = { if (it.method == "PATCH") 403 else 200 }) { req ->
+            when {
+                req.url.encodedPath.endsWith("mutation-snapshot") ->
+                    """{"runtime_revision":1,"runtime_generation":7,"profile":"helper","stored_session_id":"S"}"""
+                req.method == "PATCH" -> { writes += req; patch.hold(); "{}" }
+                else -> "{}"
+            }
+        }
+        chats.sessions.addAll(listOf(stored, target))
+        chats.showProjects = true
+        chats.openProject = Project("p", "Project", null, 1, false, listOf(projectCopy))
+        chats.lanes += Lane("lane", "Recent", null, listOf(projectCopy)); settle()
+        chats.openProject = null; chats.toggleProjects(); settle()
+        assertFalse(chats.showProjects); assertSame(projectCopy, chats.lanes.single().sessions.single())
+        try {
+            chats.setArchived(target, true); awaitUi { patch.waiting }
+            assertEquals(listOf(stored), chats.sessions.toList())
+        } finally { patch.resume() }
+        awaitPatchSettled("archived")
+        assertEquals(JsonPrimitive(true), checkedPatch(writes.single(), 1)["archived"])
+        assertEquals("restore catalog metadata and position, not the lane copy", listOf(stored, target), chats.sessions.toList())
+    }
+
+    @Test fun archiveUndoPageFirst() = undoWithOmission(pageFirst = true)
+    @Test fun archiveUndoAckFirst() = undoWithOmission(pageFirst = false)
+    @Test fun archiveUndoDeleted() = undoWithOmission(pageFirst = true, deleted = true)
+    @Test fun archiveUndoReplacement() = undoWithOmission(pageFirst = true, replaced = true)
+    @Test fun archiveUndoLocalDeleteWins() = undoWithOmission(pageFirst = true, localDelete = true)
+    @Test fun archiveUndoRevokedOwner() = undoWithOmission(pageFirst = true, revoke = true)
+
+    private fun undoWithOmission(pageFirst: Boolean, deleted: Boolean = false, replaced: Boolean = false,
+                                 localDelete: Boolean = false, revoke: Boolean = false) {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val page = HeldResponse(); val undo = HeldResponse()
+        val writes = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val sibling = """{"id":"S","title":"Shared","source":"chat","created_at":10}"""
+        val incoming = """{"id":"S","profile":"helper","source":"chat","created_at":10,"title":"Fresh"}"""
+        val replacement = incoming.replace(":10", ":20").replace("Fresh", "Replacement")
+        fun row(value: String) = requireNotNull(ChatsState.rowOf(Json.parseToJsonElement(value).jsonObject))
+        val target = row(incoming).copy(title = "Before")
+        intercept { req ->
+            when {
+                req.url.encodedPath.endsWith("/profiles/sessions") -> {
+                    val stale = reads.incrementAndGet() == 1
+                    if (stale) page.hold()
+                    val extra = when { replaced -> ",$replacement"; stale || deleted -> ""; else -> ",$incoming" }
+                    """{"sessions":[$sibling$extra]}"""
+                }
+                req.url.encodedPath.endsWith("mutation-snapshot") ->
+                    """{"runtime_revision":${writes.size + 1},"runtime_generation":7,"profile":"helper","stored_session_id":"S"}"""
+                req.method == "PATCH" -> { writes += req; if (writes.size == 2) undo.hold(); "{}" }
+                else -> "{}"
+            }
+        }
+        chats.sessions.addAll(listOf(row(sibling), target))
+        chats.setArchived(target, true); awaitUi { writes.size == 1 }; awaitPatchSettled("archived")
+        assertEquals(listOf(row(sibling)), chats.sessions.toList())
+        try {
+            chats.refresh(); awaitUi { page.waiting }
+            graph.notices.undo(requireNotNull(graph.notices.current)); awaitUi { undo.waiting }
+            assertEquals(listOf(row(sibling), target), chats.sessions.toList())
+            if (localDelete) {
+                chats.delete(chats.sessions.last()); awaitDeleteSettled()
+                assertEquals(listOf(row(sibling)), chats.sessions.toList())
+            }
+            if (pageFirst) {
+                page.resume(); awaitUi { !chats.refreshing }; assertTrue(undo.waiting)
+                if (revoke) {
+                    graph.store.username = "replacement-owner"
+                    chats.boundDrawer()
+                    assertTrue(chats.sessions.isEmpty())
+                }
+            } else {
+                undo.resume(); awaitPatchSettled("archived"); assertTrue(page.waiting)
+            }
+        } finally { page.resume(); undo.resume() }
+        awaitPatchSettled("archived"); awaitUi { !chats.refreshing }
+        if (revoke) {
+            awaitUi { undo.returned }; settle()
+            assertEquals(1, reads.get()); assertTrue(chats.sessions.isEmpty()); assertEquals(2, writes.size)
+            return
+        }
+        assertTrue(page.returned && undo.returned); assertNull(chats.error)
+        assertEquals(2, writes.size)
+        assertEquals(JsonPrimitive(true), checkedPatch(writes[0], 1)["archived"])
+        assertEquals(JsonPrimitive(false), checkedPatch(writes[1], 2)["archived"])
+        val expected = when { replaced -> row(replacement); deleted || localDelete -> null; else -> row(incoming) }
+        assertEquals("successful Undo must reconcile with current catalog", listOfNotNull(row(sibling), expected), chats.sessions.toList())
+        assertEquals(if (replaced || localDelete) 1 else 2, reads.get())
+    }
+
     @Test fun v3ArchiveAckFencesOlderPageUntilUndo() {
         show(true) { Sidebar(graph) {} }
         val chats = graph.chats
