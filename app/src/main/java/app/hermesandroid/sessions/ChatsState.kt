@@ -93,7 +93,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     // Applies only to reads already in flight at DELETE success, never to the next catalog.
     private val deletedDuringPage = mutableSetOf<Pair<String, String>>()
     private fun beginPage(): Int {
-        pageTitles.clear(); deletedDuringPage.clear()
+        pageTitles.clear(); pageFlags.clear(); deletedDuringPage.clear()
         refreshing = true
         return ++pageRequest
     }
@@ -267,7 +267,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                     val key = profile to id
                     if (attached != null) open.receiveTitle(title)
                     val name = Name(readablePreview(title), true)
-                    val target = mutationRow(key)
+                    val target = metadataRow(key)
                     if (refreshing && target != null) pageTitles[key] = PageTitle(target, name)
                     val edit = renames[key]?.takeIf { it.owns(target) }
                     if (edit == null) showName(key, name) else edit.confirmed = name
@@ -318,6 +318,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
 
     private fun afterPage() {
         refreshing = false
+        pageTitles.clear(); pageFlags.clear()
         deletedDuringPage.clear()
         if (catalogDirty) scheduleCatalog()
     }
@@ -344,7 +345,8 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         projectsError = null
         projectsLoaded = false
         lanes.clear()
-        pending.clear(); renames.clear(); pageTitles.clear(); deletedDuringPage.clear(); deletes.clear()
+        pending.clear(); renames.clear(); pageTitles.clear(); pageFlags.clear(); deletedDuringPage.clear(); deletes.clear()
+        undoArchive = null
         delegateCatalogHost = null
         loadLocal()
         sessions.clear()
@@ -667,20 +669,42 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
 
     // ---- mutations (PATCH / DELETE /api/sessions/{id} with the mutation identity) ----
 
-    /**
-     * Changes shown before the host has them (row id → how the row looks meanwhile, null = gone from this list). A refresh
-     * that lands while one is in flight (sessions.changed fires mid-request) re-applies them instead of undoing them.
-     */
-    private class Patch(var baseline: SessionRow, val shown: (SessionRow) -> SessionRow?, var target: SessionRow?) {
+    private enum class Flag(val wire: String) {
+        Pin("pinned"), Archive("archived");
+        fun read(row: SessionRow) = if (this == Pin) row.pinned else row.archived
+        fun apply(row: SessionRow, value: Boolean) = if (this == Pin) row.copy(pinned = value) else row.copy(archived = value)
+    }
+    private data class FlagKey(val address: Pair<String, String>, val field: Flag)
+
+    // One lane per incarnation and field. Only a published page or an accepted PATCH can
+    // change the rollback value. A newer intent supersedes a snapshot, not a write on the wire.
+    private class Patch(val key: FlagKey, var target: SessionRow, val index: Int) {
+        var confirmed = key.field.read(target)
+        var requested: Boolean? = null
+        var serial = 0L
+        var accepted = 0L
+        var issued = 0
+        var hidden = false
         var valid = true
     }
-    private val pending = mutableMapOf<Pair<String, String>, Patch>()
+    private val pending = mutableMapOf<FlagKey, Patch>()
+    private var undoArchive: Patch? = null
 
+    // Hidden rows may receive metadata but never confer permission for another PATCH or DELETE.
+    private fun hiddenArchive(address: Pair<String, String>): Patch? =
+        (pending[FlagKey(address, Flag.Archive)] ?: undoArchive?.takeIf { it.key.address == address })
+            ?.takeIf { it.hidden && it.valid }
+    private fun metadataRow(address: Pair<String, String>) = mutationRow(address) ?: hiddenArchive(address)?.target
+
+    // These are overlays for exactly the read already in flight, not a second catalog.
+    private class PageFlag(val target: SessionRow, val value: Boolean)
+    private val pageFlags = mutableMapOf<FlagKey, PageFlag>()
     private class PageTitle(val target: SessionRow, val name: Name)
     private val pageTitles = mutableMapOf<Pair<String, String>, PageTitle>()
     private fun List<SessionRow>.withPending() = mapNotNull { original ->
         val key = original.address()
         // Check the unmodified page, before any optimistic field can mask a replacement.
+        undoArchive?.takeIf { it.key.address == key && !original.continues(it.target) }?.valid = false
         val pushed = pageTitles[key]?.takeIf { original.continues(it.target) }?.name
         val rename = renames[key]?.takeIf { it.valid }
         val name = if (rename != null && original.continues(rename.target)) {
@@ -690,68 +714,108 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             rename?.valid = false
             pushed
         }
-        val row = if (name == null) original else original.copy(title = name.title, hasStoredTitle = name.stored)
-        val patch = pending[key]?.takeIf { it.valid } ?: return@mapNotNull row
-        if (!original.continues(patch.baseline)) {
-            patch.valid = false
-            return@mapNotNull row
+        var row = if (name == null) original else original.copy(title = name.title, hasStoredTitle = name.stored)
+        for (field in Flag.entries) {
+            val slot = FlagKey(key, field)
+            val ack = pageFlags[slot]?.takeIf { original.continues(it.target) }
+            val patch = pending[slot]?.takeIf { it.valid }?.also {
+                if (!original.continues(it.target)) it.valid = false
+            }?.takeIf { it.valid }
+            if (ack == null && patch == null) continue
+            val confirmed = ack?.value ?: field.read(original)
+            patch?.confirmed = confirmed
+            val value = patch?.requested ?: confirmed
+            row = field.apply(row, value)
+            if (field == Flag.Archive) {
+                val hidden = value != (filter == Filter.Archived)
+                patch?.hidden = hidden
+                if (hidden) {
+                    (patch ?: hiddenArchive(key))?.target = row
+                    return@mapNotNull null
+                }
+            }
         }
-        patch.baseline = row
-        patch.shown(row)
-    }
-
-    private suspend fun held(id: Pair<String, String>, patch: Patch, block: suspend () -> Unit) {
-        pending.put(id, patch)?.valid = false
-        try { block() } finally { if (pending[id] === patch) pending.remove(id) }
+        row
     }
 
     private fun SessionRow.continues(original: SessionRow) = !treeHistoryOnly && (this === original ||
         (createdAt == original.createdAt && source == original.source && address() == original.address() &&
             (createdAt != null || localRename != null && localRename === original.localRename)))
 
-    private fun Patch.owns(row: SessionRow) = valid && target?.let { row.continues(it) } == true
+    private fun Patch.owns(row: SessionRow?) = valid && (if (row == null) hidden else row.continues(target))
+    private fun Patch.current() = if (key.field == Flag.Pin) metadataRow(key.address) else mutationRow(key.address)
+
+    private fun Patch.project() {
+        val address = key.address
+        val current = current()
+        if (!owns(current)) return
+        val value = requested ?: confirmed
+        val next = key.field.apply(current ?: target, value)
+        if (key.field == Flag.Archive && value != (filter == Filter.Archived)) {
+            if (current != null) {
+                target = current
+                replace(address) { null }
+            }
+            hidden = true
+        } else if (current != null) {
+            replace(address) { next }
+        } else if (hidden && index >= 0) {
+            sessions.add(index.coerceAtMost(sessions.size), next)
+            advanceMetadata(address, target, next)
+            target = next
+            hidden = false
+        }
+    }
+
+    private fun changeFlag(row: SessionRow, field: Flag, value: Boolean) {
+        val key = FlagKey(row.address(), field)
+        val patch = pending[key]?.takeIf { it.owns(row) } ?: Patch(key, row,
+            sessions.indexOfFirst { it.address() == key.address }).also { pending[key] = it }
+        val serial = ++patch.serial
+        patch.requested = value
+        patch.project()
+        val binding = revision
+        if (field == Flag.Archive) undoArchive = patch.takeIf { value }
+        if (field == Flag.Archive && value) graph.notify(tr(R.string.chatsstate_archived), undo = {
+            if (undoArchive === patch && revision == binding && canMutate() && patch.serial == serial && patch.owns(mutationRow(key.address)) &&
+                (pending[key] == null || pending[key] === patch)) {
+                // Reuse the same lifetime and confirmation, including an archive ACK during Undo.
+                pending[key] = patch
+                changeFlag(patch.target, field, false)
+            }
+        })
+        val failure = if (field == Flag.Pin) R.string.chatsstate_pin_failed else R.string.chatsstate_archive_failed
+        act(failure) {
+            try {
+                mutate(row, buildJsonObject { put(field.wire, value) }, patch = patch, serial = serial)
+                if (!valid() || !canMutate() || pending[key] !== patch || !patch.owns(patch.current())) return@act
+                if (serial > patch.accepted) {
+                    patch.confirmed = value
+                    patch.accepted = serial
+                    if (refreshing) pageFlags[key] = PageFlag(patch.target, value)
+                }
+            } catch (e: Exception) {
+                // A superseded snapshot is deliberately not sent; it is not a failed user action.
+                if (patch.serial == serial && pending[key] === patch && patch.valid) throw e
+            } finally {
+                if (pending[key] === patch) {
+                    if (patch.serial == serial) patch.requested = null
+                    if (valid() && canMutate()) patch.project()
+                    if (patch.requested == null && patch.issued == 0) pending.remove(key)
+                }
+            }
+        }
+    }
 
     fun setPinned(row: SessionRow, pinned: Boolean) {
         if (!accepts(row)) return
-        val shown = { r: SessionRow -> r.copy(pinned = pinned) }
-        replace(row.address(), shown)
-        val patch = Patch(row, shown, mutationRow(row.address()) ?: return)
-        act(R.string.chatsstate_pin_failed, revert = {
-            replace(row.address()) {
-                if (patch.owns(it) && it.pinned == pinned) it.copy(pinned = patch.baseline.pinned) else it
-            }
-        }) {
-            held(row.address(), patch) { mutate(row, buildJsonObject { put("pinned", pinned) }) }
-        }
+        changeFlag(row, Flag.Pin, pinned)
     }
 
     /** Leaves (or changes in) the list at once; archiving offers Undo, which puts the row back where it was. */
     fun setArchived(row: SessionRow, archived: Boolean) {
         if (!accepts(row) || row.source == "cron") return
-        val binding = revision
-        val at = sessions.indexOfFirst { it.address() == row.address() }
-        // Leaves the list only if it no longer belongs to what's shown.
-        val leaves = archived != (filter == Filter.Archived)
-        val shown = { r: SessionRow -> if (leaves) null else r.copy(archived = archived) }
-        replace(row.address(), shown)
-        val patch = Patch(row, shown, mutationRow(row.address()))
-        val restore: () -> Unit = restore@{
-            if (!patch.valid) return@restore
-            if (leaves && at >= 0 && sessions.none { it.address() == row.address() }) sessions.add(at.coerceAtMost(sessions.size), patch.baseline)
-            else if (!leaves) replace(row.address()) {
-                if (patch.owns(it)) it.copy(archived = patch.baseline.archived) else it
-            }
-        }
-        if (archived) graph.notify(tr(R.string.chatsstate_archived), undo = {
-            if (revision == binding && canMutate() && patch.valid) {
-                restore()
-                mutationRow(row.address())?.takeIf { it.continues(patch.baseline) }?.let { setArchived(it, false) }
-            }
-        })
-        act(R.string.chatsstate_archive_failed, revert = restore) {
-            held(row.address(), patch) { mutate(row, buildJsonObject { put("archived", archived) }) }
-            if (patch.valid && valid() && !archived && filter != Filter.Archived && sessions.none { it.address() == row.address() }) refresh()
-        }
+        changeFlag(row, Flag.Archive, archived)
     }
 
     private fun SessionRow.address() = (profile ?: owner.profile) to id
@@ -788,15 +852,15 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                     if (runtime != null) client.call("session.title", buildJsonObject {
                         put("session_id", runtime); put("profile", key.first); put("title", desired.title)
                     }) else mutate(row, buildJsonObject { put("title", desired.title) })
-                    if (!valid()) return@act
+                    if (!valid() || !canMutate() || renames[key] !== edit || !edit.owns(metadataRow(key))) return@act
                     edit.confirmed = desired
+                    if (refreshing) pageTitles[key] = PageTitle(edit.target, desired)
                 } while (edit.confirmed != edit.requested)
             } finally {
                 if (renames[key] === edit && canMutate()) {
                     renames.remove(key)
-                    if (edit.owns(mutationRow(key))) {
+                    if (edit.owns(metadataRow(key))) {
                         showName(key, edit.confirmed)
-                        if (refreshing) pageTitles[key] = PageTitle(edit.target, edit.confirmed)
                     }
                 }
             }
@@ -870,14 +934,28 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     /** A null result takes the row out of the list. */
     private fun replace(id: Pair<String, String>, f: (SessionRow) -> SessionRow?) {
         val i = sessions.indexOfFirst { it.address() == id }
-        if (i < 0) return
+        if (i < 0) {
+            val archive = hiddenArchive(id) ?: return
+            val before = archive.target
+            val after = f(before) ?: return
+            archive.target = after
+            advanceMetadata(id, before, after)
+            return
+        }
         val before = sessions[i]
         val r = f(before)
         if (r == null) sessions.removeAt(i) else sessions[i] = r
         // Only this path knows the exact predecessor of a local immutable metadata copy.
         val after = if (r == null) null else sessions[i]
         deletes[id]?.takeIf { it.current === before }?.advance(after)
-        pending[id]?.takeIf { it.target === before }?.target = after
+        if (after != null) advanceMetadata(id, before, after)
+    }
+
+    private fun advanceMetadata(id: Pair<String, String>, before: SessionRow, after: SessionRow) {
+        for (field in Flag.entries) {
+            pending[FlagKey(id, field)]?.takeIf { it.target === before }?.target = after
+        }
+        renames[id]?.takeIf { it.target === before }?.target = after
     }
 
     /** The helper bot a chat belongs to, when it isn't the active profile (its row says so). */
@@ -893,20 +971,19 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     }
 
     /** In the chat's own profile: a bot's chat lives in that bot's state.db. */
-    private suspend fun mutate(row: SessionRow, body: JsonObject?, deletion: DeleteTicket? = null) {
+    private suspend fun mutate(row: SessionRow, body: JsonObject?, deletion: DeleteTicket? = null,
+                               patch: Patch? = null, serial: Long = 0) {
         val id = row.id
         val owner = row.address().first
         val key = owner to id
         val rename = if (body != null && "title" in body) renames[key] else null
-        val patch = if (rename == null) pending[key] else null
-        val removed = body?.bool("archived") != null && patch != null && patch.shown(row) == null && patch.target == null
+
         fun permitted(): Boolean {
             if (body == null) return deletion?.validTarget() == true
             if (!canMutate()) return false
             val current = mutationRow(key)
             if (rename != null) return renames[key] === rename && rename.owns(current)
-            if (patch == null || !patch.valid || pending[key] !== patch) return false
-            return if (current == null) removed else patch.owns(current)
+            return patch != null && pending[patch.key] === patch && patch.serial == serial && patch.owns(current)
         }
         val path = "/api/sessions/${URLEncoder.encode(id, "UTF-8")}"
         suspend fun snapshot(): MutationStamp? {
@@ -924,6 +1001,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             return MutationStamp(revision, generation)
         }
         val first = snapshot()
+        if (patch != null) patch.issued++
         try {
             mutateOnce(path, body, owner, first)
         } catch (e: HttpError) {
@@ -933,6 +1011,8 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             val next = snapshot() ?: throw e
             if (next.generation != first.generation || next.revision <= first.revision) throw e
             mutateOnce(path, body, owner, next)
+        } finally {
+            if (patch != null) patch.issued--
         }
     }
 

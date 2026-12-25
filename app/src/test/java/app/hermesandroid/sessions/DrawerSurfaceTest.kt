@@ -595,6 +595,300 @@ class DrawerSurfaceTest {
         assertEquals(listOf(stored), chats.sessions.toList())
     }
 
+    private class HeldResponse {
+        private val entered = java.util.concurrent.CountDownLatch(1)
+        private val release = java.util.concurrent.CountDownLatch(1)
+        val waiting get() = entered.count == 0L && release.count == 1L
+        @Volatile var returned = false
+            private set
+        fun hold() {
+            entered.countDown()
+            check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            returned = true
+        }
+        fun resume() = release.countDown()
+    }
+
+    private fun checkedPatch(request: okhttp3.Request, revision: Int): kotlinx.serialization.json.JsonObject {
+        assertEquals("PATCH", request.method)
+        assertEquals("/api/sessions/S", request.url.encodedPath)
+        assertEquals("helper", request.url.queryParameter("profile"))
+        val buffer = okio.Buffer(); request.body!!.writeTo(buffer)
+        val body = Json.parseToJsonElement(buffer.readUtf8()).jsonObject
+        assertEquals(JsonPrimitive("helper"), body["profile"])
+        assertEquals(JsonPrimitive(revision), body["expected_revision"])
+        assertEquals(JsonPrimitive(7), body["expected_generation"])
+        assertTrue((body.getValue("request_id") as JsonPrimitive).content.isNotBlank())
+        return body
+    }
+
+    private fun checkSnapshot(request: okhttp3.Request) {
+        assertEquals("GET", request.method)
+        assertEquals("/api/sessions/S/mutation-snapshot", request.url.encodedPath)
+        assertEquals("helper", request.url.queryParameter("profile"))
+    }
+
+    @Test fun v3OverlappingPinRejectedUnpin() = overlappingPin(reject = true)
+    @Test fun v3OverlappingPinAcceptedUnpin() = overlappingPin(reject = false)
+
+    private fun overlappingPin(reject: Boolean) {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val first = HeldResponse()
+        val calls = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        intercept(status = { if (reject && it.method == "PATCH") 403 else 200 }) { req ->
+            when {
+                req.url.encodedPath.endsWith("mutation-snapshot") -> {
+                    calls += req
+                    if (calls.size == 1) first.hold()
+                    """{"runtime_revision":1,"runtime_generation":7,"profile":"helper","stored_session_id":"S"}"""
+                }
+                req.method == "PATCH" -> { calls += req; "{}" }
+                else -> "{}"
+            }
+        }
+        val target = other.copy(createdAt = 10.0)
+        chats.sessions.addAll(listOf(stored, target))
+        // The second operation removes itself from pending before the first GET resumes.
+        // Wait for the actual first action to finish too, not just for an empty pending map.
+        val jobs = ChatsState::class.java.getDeclaredField("jobs").apply { isAccessible = true }
+            .get(chats) as kotlinx.coroutines.Job
+        val before = jobs.children.toSet()
+        val pin: kotlinx.coroutines.Job
+        val afterUnpin: Boolean
+        try {
+            assertFalse(target.pinned)
+            chats.setPinned(target, true)
+            awaitUi { first.waiting }
+            pin = jobs.children.single { it !in before }
+            assertEquals(target.copy(pinned = true), chats.sessions[1])
+            chats.setPinned(chats.sessions[1], false)
+            assertFalse(chats.sessions[1].pinned)
+            awaitUi { calls.size == 3 }
+            awaitPatchSettled("pinned")
+            assertTrue(first.waiting); assertTrue(pin.isActive)
+            afterUnpin = chats.sessions[1].pinned
+        } finally { first.resume() }
+        awaitUi { pin.isCompleted }
+        assertTrue(first.returned); assertEquals(3, calls.size)
+        checkSnapshot(calls[0]); checkSnapshot(calls[1])
+        assertEquals(JsonPrimitive(false), checkedPatch(calls[2], 1)["pinned"])
+        assertEquals(stored, chats.sessions[0])
+        assertEquals("only unpin sent: pinned after unpin / after late snapshot",
+            false to false, afterUnpin to chats.sessions[1].pinned)
+        assertEquals(listOf(stored, target), chats.sessions.toList())
+    }
+
+    @Test fun v3RenameOldPageAfterFirstAck() = renameDuringOldPage(afterAck = true)
+    @Test fun v3RenameOldPageBeforeFirstAck() = renameDuringOldPage(afterAck = false)
+
+    private fun renameDuringOldPage(afterAck: Boolean) {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val page = HeldResponse()
+        val first = HeldResponse()
+        val second = HeldResponse()
+        val calls = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        val patches = java.util.concurrent.atomic.AtomicInteger()
+        val sibling = """{"id":"S","title":"Shared","source":"chat","created_at":10}"""
+        val old = """{"id":"S","profile":"helper","title":"Old","source":"chat","created_at":10,"model":"from-page"}"""
+        val untouched = requireNotNull(ChatsState.rowOf(Json.parseToJsonElement(sibling).jsonObject))
+        val incoming = requireNotNull(ChatsState.rowOf(Json.parseToJsonElement(old).jsonObject))
+        val target = incoming.copy(model = null)
+        assertEquals(10.0, target.createdAt)
+        intercept(status = { req ->
+            if (req.method == "PATCH" && patches.incrementAndGet() == 2) 403 else 200
+        }) { req ->
+            when {
+                req.url.encodedPath.endsWith("/profiles/sessions") -> {
+                    calls += req; page.hold()
+                    """{"sessions":[$sibling,$old]}"""
+                }
+                req.url.encodedPath.endsWith("mutation-snapshot") -> {
+                    calls += req
+                    val revision = patches.get() + 1
+                    """{"runtime_revision":$revision,"runtime_generation":7,"profile":"helper","stored_session_id":"S"}"""
+                }
+                req.method == "PATCH" -> {
+                    calls += req
+                    if (patches.get() == 1) first.hold() else second.hold()
+                    "{}"
+                }
+                else -> "{}"
+            }
+        }
+        chats.sessions.addAll(listOf(untouched, target))
+        fun publishPage() {
+            assertTrue(chats.refreshing); assertTrue(page.waiting)
+            page.resume(); awaitUi { !chats.refreshing }
+            assertNull(chats.error); assertTrue(page.returned)
+            assertEquals(listOf(untouched, incoming.copy(title = "Second")), chats.sessions.toList())
+        }
+        try {
+            chats.refresh(); awaitUi { page.waiting }
+            chats.rename(target, "First"); awaitUi { first.waiting }
+            assertEquals("First", chats.sessions[1].title)
+            chats.rename(chats.sessions[1], "Second")
+            assertEquals("Second", chats.sessions[1].title); assertEquals(3, calls.size)
+            if (!afterAck) publishPage()
+            first.resume(); awaitUi { second.waiting }
+            assertTrue(first.returned); assertEquals(2, patches.get())
+            if (afterAck) publishPage()
+            assertTrue(second.waiting)
+        } finally { page.resume(); first.resume(); second.resume() }
+        awaitPatchSettled("title")
+        assertTrue(second.returned); assertEquals(5, calls.size)
+        assertEquals("GET", calls[0].method); assertEquals("/api/profiles/sessions", calls[0].url.encodedPath)
+        assertEquals("0", calls[0].url.queryParameter("offset"))
+        checkSnapshot(calls[1]); checkSnapshot(calls[3])
+        val accepted = checkedPatch(calls[2], 1)
+        val rejected = checkedPatch(calls[4], 2)
+        assertEquals(JsonPrimitive("First"), accepted["title"]); assertEquals(JsonPrimitive("Second"), rejected["title"])
+        assertNotEquals(accepted["request_id"], rejected["request_id"])
+        assertEquals(untouched, chats.sessions[0]); assertEquals("from-page", chats.sessions[1].model)
+        assertEquals("rollback after Second refused", "First", chats.sessions[1].title)
+        assertEquals(listOf(untouched, incoming.copy(title = "First")), chats.sessions.toList())
+    }
+
+    @Test fun v3IssuedPinBothRefused() = issuedPin(false, false)
+    @Test fun v3IssuedPinAckDuringUnpin() = issuedPin(true, false)
+    @Test fun v3IssuedPinAckAfterUnpinRefused() = issuedPin(true, false, reverse = true)
+    @Test fun v3IssuedPinLateAckCannotUndoUnpin() = issuedPin(true, true, reverse = true)
+    @Test fun v3IssuedPinOldPageAfterAck() = issuedPin(true, false, oldPage = true)
+    @Test fun v3IssuedPinReplacementDuringUnpin() = issuedPin(true, false, oldPage = true, replacement = true)
+
+    private fun issuedPin(pinOk: Boolean, unpinOk: Boolean, reverse: Boolean = false,
+                          oldPage: Boolean = false, replacement: Boolean = false) {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val first = HeldResponse(); val second = HeldResponse(); val page = HeldResponse()
+        val writes = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        val reads = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        val sibling = """{"id":"S","title":"Shared","source":"chat","created_at":10}"""
+        val stamp = if (replacement) 20 else 10
+        val incoming = """{"id":"S","profile":"helper","title":"Old","source":"chat","created_at":$stamp,"model":"fresh"}"""
+        val untouched = requireNotNull(ChatsState.rowOf(Json.parseToJsonElement(sibling).jsonObject))
+        val fresh = requireNotNull(ChatsState.rowOf(Json.parseToJsonElement(incoming).jsonObject))
+        val target = fresh.copy(createdAt = 10.0, model = null)
+        intercept(status = { req ->
+            if (req.method != "PATCH" || (if (writes.isEmpty()) pinOk else unpinOk)) 200 else 403
+        }) { req ->
+            when {
+                req.url.encodedPath.endsWith("/profiles/sessions") -> {
+                    page.hold(); """{"sessions":[$sibling,$incoming]}"""
+                }
+                req.url.encodedPath.endsWith("mutation-snapshot") -> {
+                    reads += req
+                    """{"runtime_revision":${reads.size},"runtime_generation":7,"profile":"helper","stored_session_id":"S"}"""
+                }
+                req.method == "PATCH" -> {
+                    writes += req
+                    if (writes.size == 1) first.hold() else second.hold()
+                    "{}"
+                }
+                else -> "{}"
+            }
+        }
+        chats.sessions.addAll(listOf(untouched, target))
+        val jobs = ChatsState::class.java.getDeclaredField("jobs").apply { isAccessible = true }
+            .get(chats) as kotlinx.coroutines.Job
+        try {
+            if (oldPage) { chats.refresh(); awaitUi { page.waiting } }
+            val before = jobs.children.toSet()
+            chats.setPinned(target, true); awaitUi { first.waiting }
+            val pin = jobs.children.single { it !in before }
+            assertTrue(chats.sessions[1].pinned)
+            chats.setPinned(chats.sessions[1], false); awaitUi { second.waiting }
+            val unpin = jobs.children.single { it !in before && it !== pin }
+            assertFalse(chats.sessions[1].pinned)
+            if (reverse) {
+                second.resume(); awaitUi { unpin.isCompleted }
+                assertFalse("no confirmed pin yet", chats.sessions[1].pinned)
+            }
+            first.resume(); awaitUi { pin.isCompleted }
+            if (!reverse) assertFalse("pending unpin must stay visible", chats.sessions[1].pinned)
+            if (oldPage) {
+                page.resume(); awaitUi { !chats.refreshing }
+                assertEquals(listOf(untouched, fresh), chats.sessions.toList())
+            }
+            if (!replacement) push("session.title", """{"session_id":"S","profile":"helper","title":"Local"}""")
+            second.resume(); awaitUi { unpin.isCompleted }
+        } finally { first.resume(); second.resume(); page.resume() }
+        awaitPatchSettled("pinned")
+        assertEquals(2, reads.size); reads.forEach(::checkSnapshot); assertEquals(2, writes.size)
+        assertEquals(JsonPrimitive(true), checkedPatch(writes[0], 1)["pinned"])
+        assertEquals(JsonPrimitive(false), checkedPatch(writes[1], 2)["pinned"])
+        val expected = if (replacement) fresh else (if (oldPage) fresh else target).copy(
+            pinned = pinOk && !unpinOk, title = "Local")
+        assertEquals(listOf(untouched, expected), chats.sessions.toList())
+    }
+
+    @Test fun v3ArchiveAckFencesOlderPageUntilUndo() {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val page = HeldResponse()
+        val incoming = """{"id":"S","profile":"helper","source":"chat","created_at":10,"title":"Old"}"""
+        val target = requireNotNull(ChatsState.rowOf(Json.parseToJsonElement(incoming).jsonObject))
+        val writes = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        intercept { req ->
+            when {
+                req.url.encodedPath.endsWith("/profiles/sessions") -> { page.hold(); """{"sessions":[$incoming]}""" }
+                req.url.encodedPath.endsWith("mutation-snapshot") ->
+                    """{"runtime_revision":${writes.size + 1},"runtime_generation":7,"profile":"helper","stored_session_id":"S"}"""
+                else -> { if (req.method == "PATCH") writes += req; "{}" }
+            }
+        }
+        chats.sessions.add(target)
+        try {
+            chats.refresh(); awaitUi { page.waiting }
+            chats.setArchived(target, true); awaitUi { writes.size == 1 }; awaitPatchSettled("archived")
+            assertTrue(chats.sessions.isEmpty())
+        } finally { page.resume() }
+        awaitUi { !chats.refreshing }; assertTrue(chats.sessions.isEmpty())
+        graph.notices.undo(requireNotNull(graph.notices.current))
+        awaitUi { writes.size == 2 }; awaitPatchSettled("archived")
+        assertEquals(JsonPrimitive(true), checkedPatch(writes[0], 1)["archived"])
+        assertEquals(JsonPrimitive(false), checkedPatch(writes[1], 2)["archived"])
+        assertEquals(listOf(target), chats.sessions.toList())
+    }
+
+    @Test fun v3HiddenArchiveRollbackKeepsConfirmedFieldsOnly() {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val pin = HeldResponse(); val archive = HeldResponse()
+        val writes = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        intercept(status = { if (it.method == "PATCH") 403 else 200 }) { req ->
+            when {
+                req.url.encodedPath.endsWith("mutation-snapshot") ->
+                    """{"runtime_revision":${writes.size + 1},"runtime_generation":7,"profile":"helper","stored_session_id":"S"}"""
+                req.method == "PATCH" -> {
+                    writes += req
+                    if (writes.size == 1) pin.hold() else archive.hold()
+                    "{}"
+                }
+                else -> "{}"
+            }
+        }
+        val target = other.copy(createdAt = 10.0)
+        chats.sessions.addAll(listOf(stored, target))
+        val jobs = ChatsState::class.java.getDeclaredField("jobs").apply { isAccessible = true }
+            .get(chats) as kotlinx.coroutines.Job
+        val before = jobs.children.toSet()
+        try {
+            chats.setPinned(target, true); awaitUi { pin.waiting }
+            val action = jobs.children.single { it !in before }
+            chats.setArchived(chats.sessions[1], true); awaitUi { archive.waiting }
+            push("session.title", """{"session_id":"S","profile":"helper","title":"Local"}""")
+            pin.resume(); awaitUi { action.isCompleted }
+            assertEquals(listOf(stored), chats.sessions.toList())
+        } finally { pin.resume(); archive.resume() }
+        awaitPatchSettled("archived")
+        assertEquals(2, writes.size)
+        assertEquals(JsonPrimitive(true), checkedPatch(writes[0], 1)["pinned"])
+        assertEquals(JsonPrimitive(true), checkedPatch(writes[1], 2)["archived"])
+        assertEquals(listOf(stored, target.copy(title = "Local")), chats.sessions.toList())
+    }
+
     @Test fun v3PatchRenameCoalescesLocalEditsWithoutCreationTime() {
         show(true) { Sidebar(graph) {} }
         val titles = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -766,6 +1060,9 @@ class DrawerSurfaceTest {
                 "owner" -> graph.store.username = "different"
             }
         } finally { release.countDown() }
+        // The HTTP dispatcher can be idle between GET and DELETE while the snapshot
+        // continuation is still queued on Main. Also require the actual ticket to settle.
+        awaitDeleteSettled()
         val http = graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.get(graph.client) as okhttp3.OkHttpClient
         awaitUi { http.dispatcher.runningCallsCount() == 0 }
         settle()
