@@ -187,6 +187,87 @@ class TranscriptAutoScrollTest {
         assertTrue(listNode().config[SemanticsActions.ScrollBy].action!!.invoke(0f, px)); settle(40)
     }
 
+    @Test fun loadedScrollTranscript() {
+        mount()
+        val history = List(600) { i ->
+            val key = -1L - i
+            when (i % 12) {
+                1 -> ChatMsg(key, Role.Assistant, "**Result** $i\n\n`ok`")
+                3 -> ChatMsg(key, Role.Tool, "Inspect $i", toolName = "inspect", toolId = "t$i", result = "done")
+                else -> ChatMsg(key, Role.User, "History $i")
+            }
+        }
+        chat.messages.addAll(history); settle(); ask()
+        event("message.delta") { put("text", "Start") }
+        assertTrue(atEnd())
+        val initial = chat.transcript
+        var reads = 0
+        fun observe(block: () -> Unit) = Snapshot.observe(readObserver = { if (it === chat.messages) reads++ }, block = block)
+        observe { chat.messages.forEach { check(it.key != Long.MIN_VALUE) } }
+        val control = reads
+        assertTrue(control >= history.size)
+        reads = 0
+        fun position() = listNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        val bottom = position()
+        scrollBy(-1800f); assertFalse(atEnd())
+        val up = position(); assertTrue(up < bottom)
+        scrollBy(600f)
+        val reading = position(); assertTrue(reading > up && reading < bottom)
+        observe { assertSame(initial, chat.transcript) }
+        val steady = reads
+        val anchor = nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty().asSequence() }
+            .first { it.text.startsWith("History ") }.text
+        val top = textTop(anchor)
+        reads = 0
+        // Count complete, freshly materialized flat projections, not the number of times
+        // Compose reads the derived value (its nested observer can hide raw list reads).
+        var copied = 0
+        var previous = initial
+        repeat(12) {
+            receive("""{"method":"event","params":{"type":"message.delta","session_id":"runtime","payload":{"text":"x"}}}""")
+            looper.idle()
+            observe { assertEquals("Start" + "x".repeat(it + 1), chat.transcript.last().text) }
+            val rows = chat.transcript
+            assertNotSame(previous, rows)
+            if (rows is ArrayList<*>) copied += rows.size
+            assertSame("no hidden receipts: use the immutable source directly", chat.messages.toList(), rows)
+            previous = rows
+            settle(3); assertEquals(top, textTop(anchor), 0f); assertFalse(atEnd())
+        }
+        val delta = reads
+        assertEquals("Start", initial.last().text)
+        assertEquals(history, chat.transcript.take(history.size))
+        clickArrow(R.string.chatscreen_scroll_end); assertTrue(atEnd())
+        println("SCROLL chat positions=$bottom,$up,$reading control=$control steady=$steady delta=$delta flatEntries=$copied")
+        assertTrue("flat projections during 12 deltas: $copied", copied < history.size)
+        assertTrue("cached query: $steady", steady < history.size)
+        assertTrue("12 deltas should not reread the entire history: $delta", delta < history.size)
+    }
+
+    @Test fun loadedScrollReceiptVisibilityFollowsExactSnapshot() {
+        mount()
+        val receipt = ChatMsg(-1, Role.Tool, "plan", toolName = "todo_list", toolId = "plan",
+            args = """{"todos":[]}""", result = """{"todos":[],"revision":1}""")
+        chat.messages.addAll(listOf(receipt, ChatMsg(-2, Role.User, "before")))
+        ask(); event("message.delta") { put("text", "a") }
+        val first = chat.transcript
+        assertEquals(listOf(-2L), first.filter { it.key < 0 }.map { it.key })
+        event("message.delta") { put("text", "b") }
+        assertEquals("a", first.last().text); assertEquals("ab", chat.transcript.last().text)
+        assertEquals(receipt, chat.messages.first()); assertFalse(receipt in chat.transcript)
+        // Same size, same key, different visibility. Exercise both directions while streaming.
+        val error = receipt.copy(result = """{"error":"rejected"}""")
+        chat.messages[0] = error
+        event("message.delta") { put("text", "c") }
+        assertEquals(error, chat.transcript.first()); assertEquals("abc", chat.transcript.last().text)
+        chat.messages[0] = receipt
+        event("message.delta") { put("text", "d") }
+        assertFalse(receipt in chat.transcript); assertEquals("abcd", chat.transcript.last().text)
+        chat.messages.add(0, ChatMsg(-3, Role.User, "older")); settle()
+        assertEquals(listOf(-3L, -2L), chat.transcript.filter { it.key < 0 }.map { it.key })
+        chat.openNew(); settle(); assertTrue(chat.transcript.isEmpty())
+    }
+
     @Test fun offAllowsBothArrowsButDoesNotFollowEvenAfterJumpingDown() {
         mount(); history(); graph.changeChatAutoScroll(false); settle()
         val lastTop = textTop("History 23")

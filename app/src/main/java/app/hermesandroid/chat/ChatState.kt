@@ -358,7 +358,36 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private val loadedTaskPlan = LoadedTaskPlan()
     internal val loadedPlan get() = if (currentSearchOwner()) loadedTaskPlan.history else LoadedPlan()
     // Keep the raw model/indexes for reconciliation. UI and search scroll against the same display projection.
-    internal val transcript by derivedStateOf { messages.filterNot(ChatMsg::isTodoWriteReceipt) }
+    // SnapshotStateList.toList() returns an immutable snapshot in O(1). Record the
+    // visible indices once per uninterrupted run of assistant-only replacements.
+    // No parsing or indexing until a consumer actually asks for the transcript.
+    private class StreamRows(val source: List<ChatMsg>, previous: StreamRows? = null) {
+        private val indices: Lazy<IntArray?> = previous?.indices ?: lazy {
+            val first = source.indexOfFirst(ChatMsg::isTodoWriteReceipt)
+            if (first < 0) null else {
+                val visible = IntArray(source.size - 1)
+                for (i in 0 until first) visible[i] = i
+                var size = first
+                for (i in first + 1 until source.size) {
+                    if (!source[i].isTodoWriteReceipt()) visible[size++] = i
+                }
+                visible.copyOf(size)
+            }
+        }
+
+        fun visible(): List<ChatMsg> {
+            val positions = indices.value ?: return source
+            return object : AbstractList<ChatMsg>() {
+                override val size get() = positions.size
+                override fun get(index: Int) = source[positions[index]]
+            }
+        }
+    }
+    private var streamRows: StreamRows? = null
+    internal val transcript by derivedStateOf {
+        val source = messages.toList()
+        streamRows?.takeIf { it.source === source }?.visible() ?: source.filterNot(ChatMsg::isTodoWriteReceipt)
+    }
     private fun resetLivePanels() {
         pendingChild.clear(); childReceipts.clear(); plan.reset(); loadedTaskPlan.reset()
         livePlan = null; planBaseline = null
@@ -791,7 +820,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         historyOwner = null
         draftCwd = null; draftPick = null
         opened++
-        resetLivePanels(); replyCursor.reset(); interruptedBubble = null
+        resetLivePanels(); replyCursor.reset(); interruptedBubble = null; streamRows = null
         viewJob.cancel()
         viewJob = SupervisorJob(graph.scope.coroutineContext[Job])
         creating = false
@@ -1950,7 +1979,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     }
                 }
                 messages.replaceAll { if (it.role == Role.Tool && !it.done) it.copy(done = true) else it }
-                current = -1; replyCursor.finish(); interruptedBubble = null
+                current = -1; replyCursor.finish(); interruptedBubble = null; streamRows = null
                 refreshTail()
                 storedId?.let(::writeCache)
             }
@@ -2007,8 +2036,13 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (m == null || m.role != Role.Assistant) {
             messages += msg(Role.Assistant, text).copy(reasoning = reasoning, time = System.currentTimeMillis())
             current = messages.lastIndex
+            streamRows = StreamRows(messages.toList())
         } else {
+            // Same length/key alone would miss a tool completion, reaction or a history
+            // replacement. Reuse only from the exact predecessor of this one known edit.
+            val previous = streamRows?.takeIf { it.source === messages.toList() }
             messages[current] = m.copy(text = m.text + text, reasoning = m.reasoning + reasoning)
+            streamRows = StreamRows(messages.toList(), previous)
         }
     }
 

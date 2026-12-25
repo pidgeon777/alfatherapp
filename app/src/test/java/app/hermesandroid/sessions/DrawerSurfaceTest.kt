@@ -1289,6 +1289,48 @@ class DrawerSurfaceTest {
         } finally { cold.scope.cancel() }
     }
 
+    @Test fun loadedScrollCatalog() {
+        show(true) { Sidebar(graph) {} }
+        intercept { """{"messages":[],"results":[]}""" }
+        val chats = graph.chats
+        val drawer = chats.drawer
+        val list = drawer.list
+        var filters = 0; var counts = 0; var orders = 0; var scans = 0
+        drawer.onFilterScan = { filters++ }; drawer.onCountScan = { counts++ }
+        drawer.onOrder = { orders++ }; drawer.onHistoryScan = { scans++ }
+        fun work() = listOf(filters, counts, orders, scans)
+        chats.sessions.addAll(List(600) { stored.copy(id = "id$it", title = "Item $it", updated = 1000.0 - it) })
+        graph.store.drawerAppearance = DrawerAppearance(DrawerLayout.Original)
+        choose(ConversationView.Classic)
+        graph.chat.open("id0", "Item 0")
+        graph.chat.messages.add(app.hermesandroid.chat.ChatMsg(1, app.hermesandroid.chat.Role.Assistant, "Item", rowId = 1))
+        settle()
+        chats.onQueryChange("Item"); settle()
+        assertTrue(scans > 0)
+        chats.onQueryChange(""); settle()
+        // Quick also renders the badges, so count scans have a real positive control.
+        for (view in listOf(ConversationView.Classic, ConversationView.Quick)) {
+            choose(view); list.requestScrollToItem(60, 7); settle()
+            assertTrue(list.layoutInfo.totalItemsCount >= 600)
+            if (view == ConversationView.Quick) assertTrue(work().toString(), orders > 0 && filters > 0 && counts > 0)
+            val start = list.firstVisibleItemIndex
+            val anchor = list.layoutInfo.visibleItemsInfo.first().key
+            val baseline = work()
+            fun move(px: Float) = repeat(24) {
+                assertEquals(px, list.dispatchRawDelta(px), 0.1f); settle(2)
+            }
+            move(64f)
+            val far = list.firstVisibleItemIndex
+            assertTrue(far > start); assertNotEquals(anchor, list.layoutInfo.visibleItemsInfo.first().key)
+            move(-64f)
+            assertEquals(start, list.firstVisibleItemIndex); assertEquals(7, list.firstVisibleItemScrollOffset)
+            assertEquals(anchor, list.layoutInfo.visibleItemsInfo.first().key)
+            val extra = work().zip(baseline) { now, before -> now - before }
+            println("SCROLL $view positions=$start,$far,${list.firstVisibleItemIndex} control=$baseline extra=$extra")
+            assertEquals(listOf(0, 0, 0, 0), extra)
+        }
+    }
+
     @Test fun v3TextEditsRepaintPreviewWithoutOrderingCatalogAgain() {
         show { Sidebar(graph) {} }
         val chats = graph.chats
