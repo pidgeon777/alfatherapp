@@ -325,6 +325,7 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
             lanes[target] = lane
         } else chat.attachDictationRuntime(job.address, sid)
         ready()
+        chat.graph.chats.confirmedRuntime(profile, resolved, sid, requireNotNull(origin.epoch), busy)
         val steer = busy && origin.busy == BusyAction.Steer
         val redirect = busy && origin.busy == BusyAction.Interrupt
         val control = steer || redirect

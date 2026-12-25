@@ -1,6 +1,8 @@
 package app.hermesandroid.chat
 
 import app.hermesandroid.sessions.Stage
+import app.hermesandroid.sessions.wireText
+import app.hermesandroid.sessions.TurnRelation
 
 import android.content.Context
 import android.net.Uri
@@ -861,10 +863,11 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 .filter(String::isNotBlank)
             require(r.str("stored_session_id")?.let { it==stored } != false && info?.str("profile_name")?.let { it==pickerProfile } != false)
             val confirmed = identities.isNotEmpty() && identities.all { it == stored } &&
+                ("info" !in r || info != null) &&
                 listOfNotNull(r, info).all { data ->
-                    listOf("profile", "profile_name").all { it !in data || data.str(it) == pickerProfile } &&
-                        listOf("session_key", "resumed", "stored_session_id").all { it !in data || data.str(it) == stored } &&
-                        ("session_id" !in data || data.str("session_id") == resumedRuntime)
+                    listOf("profile", "profile_name").all { it !in data || data.wireText(it) == pickerProfile } &&
+                        listOf("session_key", "resumed", "stored_session_id").all { it !in data || data.wireText(it) == stored } &&
+                        ("session_id" !in data || data.wireText("session_id") == resumedRuntime)
                 }
             attachedPickTarget = if (confirmed && r.str("stored_session_id")==stored && (!client.sessionAuthority || info?.str("desktop_protocol")=="hermes-gateway-v1" && resumedRuntime==stored)) targetFor(r,resumedRuntime,stored,pickerProfile) else null
             val nextGeneration=r["execution_generation"]?.let { (it as? JsonPrimitive)?.contentOrNull?.toLongOrNull() }
@@ -884,10 +887,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 replyCursor.reset(); turnHadText = false; current = -1
             }
             if (confirmed) requestBinding()?.let { binding ->
+                graph.chats.confirmedRuntime(binding.profile, stored, resumedRuntime, epoch, running)
                 if (running) graph.chats.attachedTurn(binding)?.let { turn ->
                     // A push on this socket can precede the resume response.
-                    resumeSegment(turn.id, turn.submission)
-                    replyCursor.restore(turn.id, turn.submission, turn.uncertain.value)
+                    if (resumeSegment(turn.id, turn.submission)) {
+                        replyCursor.restore(turn.id, turn.submission, turn.uncertain.value)
+                    }
                 }
                 graph.adoptOpenRequests(r["open_requests"] as? JsonArray, binding)
             }
@@ -1758,10 +1763,13 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     // ---- events ----
 
-    private fun resumeSegment(id: String?, send: String?) {
-        if (!replyCursor.resumeSegment(id, send)) {
-            interruptedBubble = null; current = -1; turnHadText = false
+    private fun resumeSegment(id: String?, send: String?): Boolean {
+        when (replyCursor.resumeSegment(id, send)) {
+            TurnRelation.Conflict -> return false
+            TurnRelation.Different -> { interruptedBubble = null; current = -1; turnHadText = false }
+            else -> Unit
         }
+        return true
     }
 
     private fun startTurn() {
@@ -1794,16 +1802,17 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (attachedEpoch != graph.connectedEpoch || runtimeId == null) return
         if (e.type == "sessions.changed" && e.sessionId.isEmpty()) { refreshTail(); return }
         if (e.sessionId.isEmpty() || e.sessionId != runtimeId) return
-        if (replyCursor.hasPartial && (e.type == "message.start" || e.type == "message.delta" ||
-                e.type == "message.token" || e.type == "message.interim" || e.type == "message.complete")) {
-            if ("profile_name" in p && p.str("profile_name") != pickerProfile ||
-                "profile" in p && p.str("profile") != pickerProfile ||
-                "stored_session_id" in p && p.str("stored_session_id") != storedId) return
-            resumeSegment(p.str("turn_id")?.takeIf(String::isNotBlank), p.str("submission_id")?.takeIf(String::isNotBlank))
+        if (e.type.startsWith("message.") || e.type.startsWith("tool") || e.type.startsWith("reasoning.")) {
+            if (!graph.chats.admitsReply(e, pickerProfile, storedId)) return
+            if (e.type == "message.done" && !replyCursor.uncertain) return
+            if (replyCursor.hasPartial) when (e.type) {
+                "message.start", "message.delta", "message.token", "message.interim", "message.complete", "message.done" ->
+                    if (!resumeSegment(p.wireText("turn_id"), p.wireText("submission_id"))) return
+            }
         }
         when (e.type) {
             "message.start" -> {
-                if (!replyCursor.start(p.str("turn_id"), p.str("submission_id"))) return
+                if (!replyCursor.start(p.wireText("turn_id"), p.wireText("submission_id"))) return
                 interruptedBubble = null
                 livePlan = contextBinding()?.takeIf {
                     !p.str("turn_id").isNullOrBlank() && p.str("display_kind").isNullOrBlank() &&
@@ -1890,9 +1899,6 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 }
             }
             "message.complete", "message.done" -> {
-                if (e.type == "message.done" && !replyCursor.uncertain) return
-                if (listOf("profile_name", "profile").any { it in p && p.str(it) != pickerProfile } ||
-                    "stored_session_id" in p && p.str("stored_session_id") != storedId) return
                 if (!replyCursor.acceptTerminal(p, running) { graph.chats.ambiguousTerminal(e, pickerProfile, storedId) }) return
                 val hadGap = replyCursor.gap
                 livePlan?.accepting = false

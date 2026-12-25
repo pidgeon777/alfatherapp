@@ -136,12 +136,24 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     internal fun reception(row: SessionRow): Double? = listOfNotNull(row.lastReceived,
         live.receipts[row.id].takeIf { row.address().first == owner.profile }).maxOrNull()
     internal fun currentTurn(row: SessionRow) = live.turn(row.id)
+    private fun currentSocket(epoch: Int) = drawerOwner != null && bound() && client.connected.value &&
+        epoch == graph.connectedEpoch && client.authenticatedOrigin?.let { client.matchesOrigin(it) } == true
+
+    /** Called only after validating the resume/create echoes and the requesting view or voice lane. */
+    internal fun confirmedRuntime(profile: String, stored: String, runtime: String, epoch: Int, running: Boolean?) {
+        if (!currentSocket(epoch)) return
+        // A foreign attachment revokes the active profile's route, never lends it the foreign SID.
+        live.confirm(runtime, stored.takeIf { profile == owner.profile }, running)
+    }
+
+    internal fun admitsReply(event: app.hermesandroid.net.HermesEvent, profile: String, stored: String?) =
+        event.payload.matchesReplyScope(profile, stored) &&
+            (profile != owner.profile || stored == null || live.admits(stored, event))
+
     internal fun attachedTurn(binding: app.hermesandroid.net.ServerRequest.Binding): SessionListLive.Turn? {
         val stored = binding.stored ?: return null
         val runtime = binding.runtime ?: return null
-        if (drawerOwner == null || !bound() || owner.profile != binding.profile || !client.connected.value ||
-            binding.epoch != graph.connectedEpoch || live.stored(runtime) != stored ||
-            client.authenticatedOrigin?.let { client.matchesOrigin(it) } != true) return null
+        if (!currentSocket(binding.epoch) || owner.profile != binding.profile || live.stored(runtime) != stored) return null
         return live.turn(stored)?.takeIf { it.runtime == runtime && it.epoch == binding.epoch }
     }
 
@@ -222,7 +234,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 if (index === indicators && binding == graph.drawerOwner() && valid()) index.seed(missing, batch)
             }
         }
-        live.onTurn = { id, turn, terminal -> indicators.observe(owner.profile, id, turn, terminal) }
+        live.onTurn = { id, turn, change -> indicators.observe(owner.profile, id, turn, change) }
         loadLocal()
         // Account/endpoint edits (also from another Store) can keep the active slot and profile.
         // Credential renewal for the same principal is not a catalog change. Never refresh just to restore UI.

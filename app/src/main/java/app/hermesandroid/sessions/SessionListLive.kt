@@ -6,6 +6,7 @@ import app.hermesandroid.net.bool
 import app.hermesandroid.net.obj
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 
@@ -30,14 +31,25 @@ internal class LegacyTerminals {
     }
 }
 
-internal enum class TurnStart { New, Repeat, Conflict }
+internal fun JsonObject.matchesReplyScope(profile: String, stored: String?) =
+    ("profile" !in this || wireText("profile") == profile) &&
+        ("profile_name" !in this || wireText("profile_name") == profile) &&
+        ("stored_session_id" !in this || stored != null && wireText("stored_session_id") == stored) &&
+        ("session_key" !in this || stored != null && wireText("session_key") == stored)
+
+internal enum class TurnRelation { Different, Same, Conflict, Unknown }
+internal enum class TurnChange { Began, Enriched, Ended }
 
 /** One shared identifier proves continuity only if the other does not contradict it. */
-internal fun classifyStart(turn: String?, submission: String?, id: String?, send: String?): TurnStart {
-    if ((id == null || id != turn) && (send == null || send != submission)) return TurnStart.New
-    if (turn != null && id != null && turn != id || submission != null && send != null && submission != send)
-        return TurnStart.Conflict
-    return TurnStart.Repeat
+internal fun compareTurn(turn: String?, submission: String?, id: String?, send: String?): TurnRelation {
+    val shared = id != null && id == turn || send != null && send == submission
+    val different = turn != null && id != null && turn != id || submission != null && send != null && submission != send
+    return when {
+        shared && different -> TurnRelation.Conflict
+        shared -> TurnRelation.Same
+        different -> TurnRelation.Different
+        else -> TurnRelation.Unknown
+    }
 }
 
 /** Transient evidence only. No conversation rows, history or alternate catalog. */
@@ -54,43 +66,79 @@ internal class SessionListLive(
     // A row can outlive several runtimes and many turns. Check identity before *any* write.
     class Turn(val runtime: String, var id: String?, var submission: String?, val epoch: Int = 0) {
         val uncertain = androidx.compose.runtime.mutableStateOf(false)
-        fun matches(turn: String?, send: String?) = turn != null && id == turn || send != null && submission == send
     }
     val legacy = LegacyTerminals()
     private val turns = mutableStateMapOf<String, Turn>()
     fun turn(id: String) = turns[id]
-    private val retired = mutableMapOf<String, LinkedHashSet<String>>()
-    var onTurn: (String, Turn, Boolean) -> Unit = { _, _, _ -> }
-    private fun remember(id: String, key: String) {
-        val history = retired.getOrPut(id) { linkedSetOf() }
-        history.add(key)
-        if (history.size > 256) history.remove(history.first())
+    private val retired = mutableMapOf<String, LinkedHashMap<String, Any?>>()
+    var onTurn: (String, Turn, TurnChange) -> Unit = { _, _, _ -> }
+    private fun remember(id: String, key: String, delivery: Any? = null) {
+        val history = retired.getOrPut(id) { linkedMapOf() }
+        history[key] = delivery
+        if (history.size > 256) history.remove(history.keys.first())
     }
-    private fun end(id: String) {
+    // Both listeners see the very same delivery, in either order. Never store event bodies.
+    fun admits(id: String, e: HermesEvent): Boolean {
+        if (runtimes[e.sessionId]?.let { it != id } == true) return false
+        val history = retired[id] ?: return true
+        fun replay(key: String) = key in history && (e.terminalDelivery == null || history[key] !== e.terminalDelivery)
+        val p = e.payload
+        return p.wireText("turn_id")?.let { replay("t:$it") } != true &&
+            p.wireText("submission_id")?.let { replay("s:$it") } != true &&
+            p.wireText("completion_id")?.let { replay("c:$it") } != true
+    }
+    private fun end(id: String, delivery: Any?) {
         val turn = turns.remove(id) ?: return
-        turn.id?.let { remember(id, "t:$it") }
-        turn.submission?.let { remember(id, "s:$it") }
-        onTurn(id, turn, true)
+        turn.id?.let { remember(id, "t:$it", delivery) }
+        turn.submission?.let { remember(id, "s:$it", delivery) }
+        onTurn(id, turn, TurnChange.Ended)
     }
     private fun rebind(runtime: String, old: String, new: String) {
         // A runtime can be reused for a different stored chat. Carry replay fences, not its state.
         if (old == new) return
         val turn = turns[old]?.takeIf { it.runtime == runtime }
+        retired[old]?.keys?.forEach { remember(new, it) }
         turn?.id?.let { remember(new, "t:$it") }
         turn?.submission?.let { remember(new, "s:$it") }
-        retired[old]?.forEach { remember(new, it) }
         if (turn != null) { turns.remove(old); streaming.remove(old) }
     }
     fun resetOwner() { retired.clear(); legacy.clear() }
     fun stored(runtime: String) = runtimes[runtime]
     private val runtimes = mutableStateMapOf<String, String>()
+    // A verified attachment is routing evidence even when the activity list is unavailable.
+    private val attached = mutableSetOf<String>()
+    fun confirm(runtime: String, stored: String?, running: Boolean?) {
+        bind(runtime, stored)
+        if (stored == null) return
+        if (attached.add(runtime)) version++
+        // A running resume can be followed directly by legacy output. Do not invent a
+        // start (or claim an attempt); a push already observed on this socket wins.
+        if (running == true && stored !in turns && !phases[stored].isWorking()) {
+            phases[stored] = "working"; version++
+            started(stored)
+        }
+    }
+    private fun bind(runtime: String, stored: String?) {
+        val previous = runtimes[runtime]
+        if (previous == stored) return
+        version++
+        if (stored == null) {
+            runtimes.remove(runtime); attached.remove(runtime)
+        } else {
+            runtimes[runtime] = stored
+            if (previous != null) rebind(runtime, previous, stored)
+        }
+        if (previous == null) return
+        if (turns[previous]?.runtime == runtime) { turns.remove(previous); streaming.remove(previous) }
+        if (previous !in runtimes.values) { phases.remove(previous); streaming.remove(previous) }
+    }
     var generation = 0L; private set
     // A snapshot requested before a transition must not erase a newer push.
     var version = 0L; private set
 
     fun disconnect() {
         generation++; version++
-        phases.clear(); runtimes.clear(); delegates.clear(); events.clear(); models.clear()
+        phases.clear(); runtimes.clear(); attached.clear(); delegates.clear(); events.clear(); models.clear()
         streaming.clear(); receipts.clear(); turns.clear(); legacy.clear()
     }
 
@@ -102,7 +150,8 @@ internal class SessionListLive(
     private fun unavailable(foreignRuntime: String?) {
         phases.clear(); streaming.clear()
         turns.keys.retainAll(turns.filter { (id, turn) -> turn.keepBinding(id, foreignRuntime) }.keys)
-        runtimes.keys.retainAll(turns.values.map { it.runtime }.toSet())
+        if (foreignRuntime != null) attached.remove(foreignRuntime)
+        runtimes.keys.retainAll(turns.values.mapTo(attached.toMutableSet()) { it.runtime })
     }
 
     fun active(reply: JsonElement?, at: Long, profile: String = "default", foreignRuntime: String? = null) {
@@ -125,6 +174,9 @@ internal class SessionListLive(
             val status = row.wireText("status") ?: "unknown"
             if (!next[stored].isWorking()) next[stored] = status
         }
+        attached.removeAll { runtime -> runtime == foreignRuntime || runtime in foreign ||
+            mapped[runtime]?.let { id -> id != runtimes[runtime] } == true }
+        for (runtime in attached) runtimes[runtime]?.let { mapped[runtime] = it }
         mapped.forEach { (runtime, id) -> runtimes[runtime]?.let { rebind(runtime, it, id) } }
         for ((id, turn) in turns.toMap()) {
             // Absence is not a correlated terminal. Keep routing a late reply on the original
@@ -162,25 +214,17 @@ internal class SessionListLive(
 
     fun event(e: HermesEvent, profile: String, foreignRuntime: String? = null, epoch: Int = 0) {
         val p = e.payload
-        if (("profile_name" in p && p.wireText("profile_name") != profile) || ("profile" in p && p.wireText("profile") != profile)) return
         val runtime = if (e.type == "session.info" || e.type == "session.reclaimed")
             p.wireText("session_id") ?: e.sessionId else e.sessionId
         if (runtime.isBlank() || runtime == foreignRuntime) return
         if (e.type == "session.info" && e.sessionId.isNotBlank() && runtime != e.sessionId) return
-        if (e.type == "session.info") p.wireText("stored_session_id")?.let { stored ->
-            val previous = runtimes.put(runtime, stored)
-            if (previous != stored) {
-                version++
-                if (previous != null) rebind(runtime, previous, stored)
-                if (previous != null && previous !in runtimes.values) {
-                    turns.remove(previous)
-                    phases.remove(previous)
-                    streaming.remove(previous)
-                }
-            }
+        val infoId = if (e.type == "session.info") p.wireText("stored_session_id") else null
+        val id = infoId ?: runtimes[runtime] ?: return
+        if (!p.matchesReplyScope(profile, id)) return
+        if (infoId != null) {
+            if (runtime in attached && runtimes[runtime] != id) return
+            bind(runtime, id)
         }
-        val id = runtimes[runtime] ?: return
-        if (p.wireText("stored_session_id")?.let { it != id } == true) return
         fun phase(value: String) {
             if (phases[id] != value) { version++; phases[id] = value }
             if (value.isWorking()) started(id) else streaming.remove(id)
@@ -196,12 +240,7 @@ internal class SessionListLive(
                 }
             }
             "session.reclaimed" -> {
-                runtimes.remove(runtime); version++
-                if (turns[id]?.runtime == runtime) { turns.remove(id); streaming.remove(id) }
-                if (id !in runtimes.values) {
-                    phases.remove(id) // lost runtime, not proof of turn success
-                    streaming.remove(id)
-                }
+                bind(runtime, null) // lost runtime, not proof of turn success
             }
             "model.update" -> p.wireText("model")?.let { models[id] = it }
             "message.start", "message.delta", "message.token", "tool.start", "message.complete", "message.done" -> {
@@ -212,10 +251,7 @@ internal class SessionListLive(
                 val turnId = p.wireText("turn_id")
                 val submission = p.wireText("submission_id")
                 val completion = p.wireText("completion_id")
-                val history = retired[id]
-                if (history != null && ((turnId != null && "t:$turnId" in history) ||
-                        (submission != null && "s:$submission" in history) ||
-                        (completion != null && "c:$completion" in history))) return
+                if (!admits(id, e)) return
                 val previous = turns[id]
                 // Legacy message.complete may omit every ID even after a stamped start.
                 // A bare message.done is also sent as an uncorrelated trailing marker.
@@ -226,33 +262,19 @@ internal class SessionListLive(
                     null, "ok", "success", "complete", "completed", "finished", "done" -> "finished"
                     else -> return
                 }
+                val relation = compareTurn(previous?.id, previous?.submission, turnId, submission)
                 if (previous != null) {
-                    val mismatch = previous.runtime != runtime ||
-                        (turnId != null && previous.id != null && previous.id != turnId) ||
-                        (submission != null && previous.submission != null && previous.submission != submission)
-                    if (mismatch && !start) return
-                    if (start) {
-                        when (classifyStart(previous.id, previous.submission, turnId, submission)) {
-                            TurnStart.Conflict -> return
-                            TurnStart.Repeat -> {
-                                if (previous.runtime != runtime) return
-                                if (previous.id == null) previous.id = turnId
-                                if (previous.submission == null && submission != null) {
-                                    previous.submission = submission
-                                    onTurn(id, previous, false)
-                                }
-                                return
-                            }
-                            TurnStart.New -> Unit
-                        }
+                    if (relation == TurnRelation.Conflict || previous.epoch != epoch) return
+                    if (start && relation == TurnRelation.Different) {
                         previous.id?.let { remember(id, "t:$it") }
                         previous.submission?.let { remember(id, "s:$it") }
                         turns.remove(id)
-                    }
+                    } else if (previous.runtime != runtime || relation == TurnRelation.Different) return
+                    else if (start && relation == TurnRelation.Unknown && (previous.id != null || previous.submission != null)) return
                 }
                 if (terminal && previous == null && !phases[id].isWorking() && (completion == null || e.type == "message.done")) return
                 if (terminal) {
-                    if (previous?.uncertain?.value == true && !previous.matches(turnId, submission)) return
+                    if (previous?.uncertain?.value == true && relation != TurnRelation.Same) return
                     if (legacy.ambiguous(e, profile, id, epoch)) {
                         previous?.uncertain?.value = true
                         return
@@ -261,19 +283,20 @@ internal class SessionListLive(
                 if (output && !phases[id].isWorking() && turnId == null && submission == null) return
                 val turn = turns[id] ?: Turn(runtime, turnId, submission, epoch).also {
                     turns[id] = it; version++
-                    if (!terminal) onTurn(id, it, false)
+                    if (!terminal) onTurn(id, it, TurnChange.Began)
                 }
                 if (turn.id == null) turn.id = turnId
                 if (turn.submission == null && submission != null) {
                     turn.submission = submission
-                    if (!terminal) onTurn(id, turn, false)
+                    if (!terminal) onTurn(id, turn, TurnChange.Enriched)
                 }
+                if (start && previous === turn) return
                 when {
                     outcome != null -> {
-                        completion?.let { remember(id, "c:$it") }
+                        completion?.let { remember(id, "c:$it", e.terminalDelivery) }
                         if (outcome == "finished") receipts[id] = System.currentTimeMillis() / 1000.0
                         turn.uncertain.value = false
-                        end(id); finished(id, outcome, completion); phase("idle"); events[id] = e.type
+                        end(id, e.terminalDelivery); finished(id, outcome, completion); phase("idle"); events[id] = e.type
                     }
                     output -> if (streaming[id] != true || !phases[id].isWorking() || phases[id] == "waiting") {
                         phase("working"); streaming[id] = true; version++

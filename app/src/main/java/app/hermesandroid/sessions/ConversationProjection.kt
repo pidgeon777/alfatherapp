@@ -147,16 +147,20 @@ internal class ConversationIndex {
             }
         }
     }
-    fun observe(profile: String, id: String, turn: SessionListLive.Turn, terminal: Boolean) {
+    fun observe(profile: String, id: String, turn: SessionListLive.Turn, change: TurnChange) {
         val key = profile to id
         val attempt = attempts[key] ?: return
         val identified = turn.submission != null && turn.submission == attempt.submission
         if (attempt.runtime != null && attempt.runtime != turn.runtime) return
         if (attempt.detached && !identified) return
         if (turn.submission != null && attempt.submission != null && !identified) return
-        if (terminal) {
-            if (attempt.turn === turn || identified) terminal(profile, id)
-        } else if (attempt.turn == null || identified) attempt.turn = turn
+        // Only a new turn may claim an untagged Dashboard send by order. Learning more
+        // about an existing turn cannot acquire a later composer or dictation attempt.
+        when (change) {
+            TurnChange.Began -> if (attempt.turn == null || identified) attempt.turn = turn
+            TurnChange.Enriched -> if (identified) attempt.turn = turn
+            TurnChange.Ended -> if (attempt.turn === turn || identified) terminal(profile, id)
+        }
     }
     fun ownsOutput(profile: String, id: String, turn: SessionListLive.Turn?): Boolean {
         val attempt = attempts[profile to id] ?: return true
