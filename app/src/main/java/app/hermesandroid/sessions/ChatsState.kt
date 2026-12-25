@@ -424,8 +424,11 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 // Undo was acknowledged during this read. An older page can omit the
                 // row entirely, so withPending had no row on which to apply the ACK.
                 if (pageFlags.any { (key, ack) ->
+                        // An older issued PATCH can keep the lane alive after the latest intent settled.
+                        val lane = pending[key]
                         key.field == Flag.Archive && !ack.value && key.address !in deletedDuringPage &&
-                            key !in pending && expectsUnarchived(ack.target) && rows.none { it.address() == key.address }
+                            (lane == null || lane.valid && lane.requested == null && lane.accepted == lane.serial && !lane.confirmed) &&
+                            expectsUnarchived(ack.target) && rows.none { it.address() == key.address }
                     } && canMutate()) refresh()
             } catch (e: Exception) {
                 if (valid() && request == pageRequest) error = e.message

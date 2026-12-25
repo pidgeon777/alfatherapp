@@ -859,12 +859,19 @@ class DrawerSurfaceTest {
     @Test fun archiveUndoReplacement() = undoWithOmission(pageFirst = true, replaced = true)
     @Test fun archiveUndoLocalDeleteWins() = undoWithOmission(pageFirst = true, localDelete = true)
     @Test fun archiveUndoRevokedOwner() = undoWithOmission(pageFirst = true, revoke = true)
+    @Test fun archiveLateAckAfterUndoPage() = undoWithOmission(false, lateArchive = true)
+    @Test fun archiveLateAckAfterUndoRemoteDelete() = undoWithOmission(false, deleted = true, lateArchive = true)
+    @Test fun archiveLateAckAfterUndoReplacement() = undoWithOmission(false, replaced = true, lateArchive = true)
+    @Test fun archiveLateAckAfterUndoLocalDelete() = undoWithOmission(false, localDelete = true, lateArchive = true)
+    @Test fun archiveLateAckAfterUndoRevocation() = undoWithOmission(false, revoke = true, lateArchive = true)
 
     private fun undoWithOmission(pageFirst: Boolean, deleted: Boolean = false, replaced: Boolean = false,
-                                 localDelete: Boolean = false, revoke: Boolean = false) {
+                                 localDelete: Boolean = false, revoke: Boolean = false, lateArchive: Boolean = false) {
         show(true) { Sidebar(graph) {} }
         val chats = graph.chats
-        val page = HeldResponse(); val undo = HeldResponse()
+        val archive = HeldResponse(); val page = HeldResponse(); val undo = HeldResponse()
+        val archived = java.util.concurrent.atomic.AtomicBoolean()
+        val snapshots = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
         val writes = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
         val reads = java.util.concurrent.atomic.AtomicInteger()
         val sibling = """{"id":"S","title":"Shared","source":"chat","created_at":10}"""
@@ -876,28 +883,55 @@ class DrawerSurfaceTest {
             when {
                 req.url.encodedPath.endsWith("/profiles/sessions") -> {
                     val stale = reads.incrementAndGet() == 1
+                    // Capture the catalog at request time, not when its response is delivered.
+                    val extra = when { replaced -> ",$replacement"; archived.get() || deleted -> ""; else -> ",$incoming" }
                     if (stale) page.hold()
-                    val extra = when { replaced -> ",$replacement"; stale || deleted -> ""; else -> ",$incoming" }
                     """{"sessions":[$sibling$extra]}"""
                 }
-                req.url.encodedPath.endsWith("mutation-snapshot") ->
+                req.url.encodedPath.endsWith("mutation-snapshot") -> {
+                    snapshots += req
                     """{"runtime_revision":${writes.size + 1},"runtime_generation":7,"profile":"helper","stored_session_id":"S"}"""
-                req.method == "PATCH" -> { writes += req; if (writes.size == 2) undo.hold(); "{}" }
+                }
+                req.method == "PATCH" -> {
+                    writes += req
+                    archived.set(writes.size == 1)
+                    if (writes.size == 2) undo.hold() else if (lateArchive) archive.hold()
+                    "{}"
+                }
                 else -> "{}"
             }
         }
         chats.sessions.addAll(listOf(row(sibling), target))
-        chats.setArchived(target, true); awaitUi { writes.size == 1 }; awaitPatchSettled("archived")
-        assertEquals(listOf(row(sibling)), chats.sessions.toList())
         try {
+            chats.setArchived(target, true); awaitUi { writes.size == 1 }
+            if (lateArchive) awaitUi { archive.waiting } else awaitPatchSettled("archived")
+            assertTrue(archived.get()); assertEquals(listOf(row(sibling)), chats.sessions.toList())
             chats.refresh(); awaitUi { page.waiting }
+            val jobs = ChatsState::class.java.getDeclaredField("jobs").apply { isAccessible = true }
+                .get(chats) as kotlinx.coroutines.Job
+            val beforeUndo = jobs.children.toSet()
             graph.notices.undo(requireNotNull(graph.notices.current)); awaitUi { undo.waiting }
             assertEquals(listOf(row(sibling), target), chats.sessions.toList())
+            assertFalse(archived.get())
+            if (lateArchive) {
+                // The PATCH lane cannot settle yet. Wait for Undo's Main continuation alone.
+                val unarchive = jobs.children.single { it !in beforeUndo }
+                undo.resume(); awaitUi { unarchive.isCompleted }
+                assertTrue(undo.returned && page.waiting && archive.waiting)
+                if (revoke) {
+                    graph.store.username = "replacement-owner"
+                    chats.boundDrawer()
+                    assertTrue(chats.sessions.isEmpty())
+                }
+            }
             if (localDelete) {
                 chats.delete(chats.sessions.last()); awaitDeleteSettled()
                 assertEquals(listOf(row(sibling)), chats.sessions.toList())
             }
-            if (pageFirst) {
+            if (lateArchive) {
+                page.resume(); awaitUi { page.returned && !chats.refreshing }
+                assertTrue(archive.waiting)
+            } else if (pageFirst) {
                 page.resume(); awaitUi { !chats.refreshing }; assertTrue(undo.waiting)
                 if (revoke) {
                     graph.store.username = "replacement-owner"
@@ -907,8 +941,10 @@ class DrawerSurfaceTest {
             } else {
                 undo.resume(); awaitPatchSettled("archived"); assertTrue(page.waiting)
             }
-        } finally { page.resume(); undo.resume() }
+        } finally { page.resume(); undo.resume(); archive.resume() }
         awaitPatchSettled("archived"); awaitUi { !chats.refreshing }
+        if (lateArchive) awaitUi { archive.returned }
+        assertEquals(if (localDelete) 3 else 2, snapshots.size); snapshots.forEach(::checkSnapshot)
         if (revoke) {
             awaitUi { undo.returned }; settle()
             assertEquals(1, reads.get()); assertTrue(chats.sessions.isEmpty()); assertEquals(2, writes.size)
