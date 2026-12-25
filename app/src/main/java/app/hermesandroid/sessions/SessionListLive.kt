@@ -42,7 +42,7 @@ internal class SessionListLive(
     val streaming = mutableStateMapOf<String, Boolean>()
     val receipts = mutableStateMapOf<String, Double>()
     // A row can outlive several runtimes and many turns. Check identity before *any* write.
-    class Turn(val runtime: String, var id: String?, var submission: String?) {
+    class Turn(val runtime: String, var id: String?, var submission: String?, val epoch: Int = 0) {
         val uncertain = androidx.compose.runtime.mutableStateOf(false)
         fun matches(turn: String?, send: String?) = turn != null && id == turn || send != null && submission == send
     }
@@ -228,7 +228,7 @@ internal class SessionListLive(
                     }
                 }
                 if (output && !phases[id].isWorking() && turnId == null && submission == null) return
-                val turn = turns[id] ?: Turn(runtime, turnId, submission).also {
+                val turn = turns[id] ?: Turn(runtime, turnId, submission, epoch).also {
                     turns[id] = it; version++
                     if (!terminal) onTurn(id, it, false)
                 }

@@ -405,6 +405,101 @@ class DictationDeliveryTest {
     @Test @Config(qualifiers = "it") fun replayDuringEmptyRefresh() = replayAfterStart(true, reopen = true, refresh = "empty")
     @Test @Config(qualifiers = "it") fun replayDuringIdleRefresh() = replayAfterStart(false, refresh = "idle")
 
+    @Test @Config(qualifiers = "it") fun reopenRunningTextBeforeReplay() = reopenRunning(voice = false)
+    @Test @Config(qualifiers = "it") fun reopenRunningVoiceBeforeReplay() = reopenRunning(voice = true)
+    @Test @Config(qualifiers = "it") fun reopenRunningAfterReplayBySubmission() = reopenRunning(voice = false, alreadyLost = true)
+
+    private fun reopenRunning(voice: Boolean, alreadyLost: Boolean = false) {
+        connect(); attachShared("default")
+        val chats = graph.chats
+        val row = SessionRow("S", "Global", null, 1.0, "chat", false)
+        chats.sessions += row
+        fun stage() = chats.conversation(row, graph.profile, emptySet(), emptySet()).stage
+        val anonymous = """{"text":"same","status":"complete"}"""
+        emit("session.info", """{"stored_session_id":"S"}""")
+        emit("message.start", """{"turn_id":"A"}""")
+        emit("message.complete", anonymous)
+        val first = requireNotNull(chats.reception(row))
+        assertEquals(1, chat.messages.count { it.role == Role.Assistant && it.text == "same" })
+        if (voice) {
+            sendDictation("B")
+            reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":false}""")
+        } else {
+            chat.draft = "B"; chat.send(); looper.idle()
+        }
+        val submit = finalCalls().single()
+        assertEquals("B", submit.getValue("params").jsonObject.str("text"))
+        reply(submit, """{"status":"streaming"}""")
+        emit("message.start", """{"turn_id":"B","submission_id":"send-B"}""")
+        val active = requireNotNull(chats.currentTurn(row))
+        assertTrue(chats.indicators.ownsOutput(graph.profile, "S", active))
+        assertEquals(Stage.Ack, chats.indicators.get(graph.profile, "S").send)
+        if (alreadyLost) emit("message.complete", anonymous)
+        chat.open("T", "Other"); looper.idle()
+        reply(calls("session.resume").last(), """{"session_id":"other","resumed":"T","running":false}""")
+        assertEquals("other", chat.runtimeId)
+        chat.open("S", "Global"); looper.idle()
+        reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":true}""")
+        assertEquals("R", chat.runtimeId)
+        assertTrue(chat.running)
+        val before = chat.messages.toList()
+        if (alreadyLost) assertEquals("Esito non confermato", chat.statusText)
+        emit("message.complete", anonymous)
+        emit("message.complete", """{"turn_id":"B","submission_id":"wrong","text":"wrong"}""")
+        emit("message.complete", """{"turn_id":"A","submission_id":"send-B","text":"wrong"}""")
+        emit("message.complete", """{"turn_id":"B","profile":"helper","text":"wrong"}""")
+        emit("message.complete", """{"turn_id":"B","stored_session_id":"T","text":"wrong"}""")
+        assertSame(active, chats.currentTurn(row))
+        assertTrue(chats.indicators.ownsOutput(graph.profile, "S", active))
+        assertEquals(Stage.Ack, chats.indicators.get(graph.profile, "S").send)
+        assertEquals(Stage.Lost, stage())
+        assertEquals("Esito non confermato", chat.statusText)
+        assertTrue(chat.running)
+        assertEquals(first, chats.reception(row))
+        assertEquals(before, chat.messages.toList())
+        val real = if (alreadyLost) """{"submission_id":"send-B","text":"same","status":"complete"}"""
+            else """{"turn_id":"B","text":"same","status":"complete"}"""
+        emit("message.complete", real)
+        assertNull(chats.currentTurn(row))
+        assertNull(chats.indicators.get(graph.profile, "S").send)
+        assertEquals(Stage.Done, stage())
+        assertFalse(chat.running)
+        assertNotEquals("Esito non confermato", chat.statusText)
+        val last = requireNotNull(chats.reception(row))
+        assertTrue(last > first)
+        val settled = chat.messages.toList()
+        assertEquals(before.size + 1, settled.size)
+        assertEquals(Role.Assistant, settled.last().role)
+        assertEquals("same", settled.last().text)
+        emit("message.complete", real); emit("message.complete", anonymous)
+        emit("message.complete", """{"submission_id":"send-B","status":"complete","text":"alternate rendering"}""")
+        assertEquals(settled, chat.messages.toList())
+        assertEquals(last, chats.reception(row))
+        assertEquals(listOf(submit), finalCalls())
+    }
+
+    @Test @Config(qualifiers = "it") fun reopenRunningCannotBorrowUncertaintyFromAnotherBinding() {
+        connect(); attachShared("default")
+        emit("session.info", """{"stored_session_id":"S"}""")
+        repeat(2) { n ->
+            emit("message.start", """{"turn_id":"turn-$n"}""")
+            emit("message.complete", """{"status":"complete","text":"same"}""")
+        }
+        assertEquals("Esito non confermato", chat.statusText)
+        fun checkFresh(profile: String, stored: String, runtime: String) {
+            chat.open(stored, stored, profile); looper.idle()
+            reply(calls("session.resume").last(), """{"session_id":"$runtime","resumed":"$stored","running":true,"profile":"$profile"}""")
+            assertEquals(runtime, chat.runtimeId)
+            assertTrue(chat.running)
+            assertNotEquals("Esito non confermato", chat.statusText)
+        }
+        checkFresh("helper", "S", "R")
+        checkFresh("default", "T", "R")
+        checkFresh("default", "S", "other")
+        connect(epoch = 2)
+        checkFresh("default", "S", "R")
+    }
+
     private fun replayAfterStart(voice: Boolean, reopen: Boolean = false, background: Boolean = false, refresh: String? = null) {
         if (refresh != null) {
             val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->

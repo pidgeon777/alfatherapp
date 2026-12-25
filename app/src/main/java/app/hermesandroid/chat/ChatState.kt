@@ -875,7 +875,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             attestDelegation(r)
             running = r.bool("running") ?: false
             applyInfo(info, acceptInfoUsage = confirmed)
-            if (confirmed) requestBinding()?.let { graph.adoptOpenRequests(r["open_requests"] as? JsonArray, it) }
+            replyCursor.reset()
+            turnHadText = false
+            if (confirmed) requestBinding()?.let { binding ->
+                if (running) graph.chats.attachedTurn(binding)?.let { turn ->
+                    replyCursor.restore(turn.id, turn.submission, turn.uncertain.value)
+                }
+                graph.adoptOpenRequests(r["open_requests"] as? JsonArray, binding)
+            }
             afterAttach()
         } catch (e: CancellationException) {
             throw e

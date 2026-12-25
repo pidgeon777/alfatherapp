@@ -22,26 +22,39 @@ internal class ReplyCursor {
     var gap = false
         private set
     private val retired = ArrayDeque<String>()
+    private val retiredSubmissions = ArrayDeque<String>()
 
     private fun intField(p: JsonObject, key: String): Int? =
         p.str(key)?.toIntOrNull() ?: p.num(key)?.takeIf { it == it.toInt().toDouble() }?.toInt()
 
-    fun reset() { finish(); retired.clear() }
+    fun reset() { finish(); retired.clear(); retiredSubmissions.clear() }
+    /** Resume only the identity and uncertainty, never segment offsets from a different view. */
+    fun restore(id: String?, send: String?, unconfirmed: Boolean) {
+        turn = id
+        submission = send
+        uncertain = unconfirmed
+    }
+
+    private fun ArrayDeque<String>.remember(id: String?) {
+        if (id != null && id !in this) addLast(id)
+        if (size > 32) removeFirst()
+    }
+
     fun finish() {
-        turn?.let {
-            if (it !in retired) retired.addLast(it)
-            if (retired.size > 32) retired.removeFirst()
-        }
+        retired.remember(turn)
+        retiredSubmissions.remember(submission)
         turn = null; segment = -1; end = 0; sealed = -1; gap = false
         submission = null; uncertain = false
     }
     fun start(id: String?, send: String? = null): Boolean {
+        if (send != null && send in retiredSubmissions) return false
         if (id != null && (id == turn || id in retired)) return false
         finish(); turn = id; submission = send; return true
     }
     fun acceptTerminal(p: JsonObject, running: Boolean, ambiguous: () -> Boolean): Boolean {
         val id = p.str("turn_id")?.takeIf(String::isNotBlank)
         val send = p.str("submission_id")?.takeIf(String::isNotBlank)
+        if (send != null && send in retiredSubmissions) return false
         if (id != null && turn != null && id != turn || send != null && submission != null && send != submission) return false
         if (uncertain && !(id != null && id == turn || send != null && send == submission)) return false
         if (ambiguous()) {

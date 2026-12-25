@@ -134,6 +134,15 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     internal fun reception(row: SessionRow): Double? = listOfNotNull(row.lastReceived,
         live.receipts[row.id].takeIf { row.address().first == owner.profile }).maxOrNull()
     internal fun currentTurn(row: SessionRow) = live.turn(row.id)
+    internal fun attachedTurn(binding: app.hermesandroid.net.ServerRequest.Binding): SessionListLive.Turn? {
+        val stored = binding.stored ?: return null
+        val runtime = binding.runtime ?: return null
+        if (drawerOwner == null || !bound() || owner.profile != binding.profile || !client.connected.value ||
+            binding.epoch != graph.connectedEpoch || live.stored(runtime) != stored ||
+            client.authenticatedOrigin?.let { client.matchesOrigin(it) } != true) return null
+        return live.turn(stored)?.takeIf { it.runtime == runtime && it.epoch == binding.epoch }
+    }
+
     internal fun ambiguousTerminal(event: app.hermesandroid.net.HermesEvent, profile: String, stored: String?): Boolean {
         ensureOwner()
         return live.legacy.ambiguous(event, profile, stored, graph.connectedEpoch)
