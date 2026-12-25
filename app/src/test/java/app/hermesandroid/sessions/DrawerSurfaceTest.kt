@@ -959,6 +959,193 @@ class DrawerSurfaceTest {
         assertEquals(if (replaced || localDelete) 1 else 2, reads.get())
     }
 
+    // Apply each write at the peer independently of delivering its acknowledgement.
+    private inner class UndoPeer {
+        val archive = HeldResponse()
+        val undo = HeldResponse()
+        val omission = HeldResponse()
+        val archived = java.util.concurrent.atomic.AtomicBoolean()
+        val offsets = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val deletes = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        private val snapshots = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        private val patches = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+
+        fun install(reject: Boolean = false, onDelete: () -> Unit = {}, page: (Int) -> String) {
+            intercept(status = { if (reject && it.method == "DELETE") 403 else 200 }) { req ->
+                when {
+                    req.url.encodedPath == "/api/profiles/sessions" -> {
+                        val offset = requireNotNull(req.url.queryParameter("offset")).toInt()
+                        offsets += offset
+                        page(offset)
+                    }
+                    req.url.encodedPath.endsWith("mutation-snapshot") -> {
+                        snapshots += req
+                        """{"runtime_revision":${snapshots.size},"runtime_generation":7,"profile":"helper","stored_session_id":"S"}"""
+                    }
+                    req.method == "PATCH" -> {
+                        patches += req
+                        archived.set(patches.size == 1)
+                        if (patches.size == 1) archive.hold() else undo.hold()
+                        "{}"
+                    }
+                    req.method == "DELETE" -> { deletes += req; onDelete(); "{}" }
+                    else -> "{}"
+                }
+            }
+        }
+
+        fun startUndo(target: SessionRow, invalidate: Boolean = false): kotlinx.coroutines.Job {
+            val chats = graph.chats
+            chats.setArchived(target, true); awaitUi { archive.waiting }
+            assertTrue(archived.get()); assertFalse(chats.sessions.contains(target))
+            if (invalidate) push("sessions.changed", "{}") else chats.refresh()
+            awaitUi { omission.waiting }
+            val jobs = ChatsState::class.java.getDeclaredField("jobs").apply { isAccessible = true }
+                .get(chats) as kotlinx.coroutines.Job
+            val before = jobs.children.toSet()
+            graph.notices.undo(requireNotNull(graph.notices.current)); awaitUi { undo.waiting }
+            assertFalse(archived.get()); assertTrue(chats.sessions.contains(target))
+            return jobs.children.single { it !in before }
+        }
+
+        fun release() { omission.resume(); undo.resume(); archive.resume() }
+
+        fun verify(deleteCount: Int) {
+            awaitPatchSettled("archived"); awaitUi { !graph.chats.refreshing }
+            assertTrue(archive.returned && omission.returned && undo.returned)
+            assertNull(graph.chats.error)
+            assertEquals(2 + deleteCount, snapshots.size); snapshots.forEach(::checkSnapshot)
+            assertEquals(2, patches.size)
+            assertEquals(JsonPrimitive(true), checkedPatch(patches[0], 1)["archived"])
+            assertEquals(JsonPrimitive(false), checkedPatch(patches[1], 2)["archived"])
+            assertEquals(deleteCount, deletes.size)
+            deletes.forEach { req ->
+                assertEquals("/api/sessions/S", req.url.encodedPath)
+                assertEquals("helper", req.url.queryParameter("profile"))
+                assertEquals("3", req.url.queryParameter("expected_revision"))
+                assertEquals("7", req.url.queryParameter("expected_generation"))
+                assertFalse(req.url.queryParameter("request_id").isNullOrBlank())
+            }
+        }
+    }
+
+    @Test fun catalogUndoDeleteBeforeRecovery() = deleteAcrossUndo(true)
+    @Test fun catalogUndoDeleteAfterRecovery() = deleteAcrossUndo(false)
+    @Test fun catalogUndoRejectedDeleteBeforeRecovery() = deleteAcrossUndo(true, reject = true)
+    @Test fun catalogUndoRejectedDeleteAfterRecovery() = deleteAcrossUndo(false, reject = true)
+    @Test fun catalogUndoReplacementBeforeDeleteAck() = deleteAcrossUndo(false, replace = true)
+    @Test fun catalogUndoReplacementAfterDeleteAck() = deleteAcrossUndo(true, replace = true)
+
+    private fun deleteAcrossUndo(deleteFirst: Boolean, reject: Boolean = false, replace: Boolean = false) {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val peer = UndoPeer()
+        val applyDelete = HeldResponse(); val deleteAck = HeldResponse(); val recovery = HeldResponse()
+        val sibling = """{"id":"S","title":"Sibling","created_at":10}"""
+        val original = """{"id":"S","profile":"helper","title":"Fresh","created_at":10}"""
+        val replacement = """{"id":"S","profile":"helper","title":"New","created_at":20}"""
+        fun row(value: String) = requireNotNull(ChatsState.rowOf(Json.parseToJsonElement(value).jsonObject))
+        val target = row(original).copy(title = "Before")
+        val survivor = row(sibling)
+        val present = java.util.concurrent.atomic.AtomicReference<String?>(original)
+        peer.install(reject, onDelete = {
+            applyDelete.hold()
+            if (!reject) present.set(if (replace) replacement else null)
+            deleteAck.hold()
+        }) {
+            val captured = if (peer.archived.get()) null else present.get()
+            if (peer.offsets.size == 1) peer.omission.hold() else recovery.hold()
+            """{"sessions":[${listOfNotNull(sibling, captured).joinToString()}]}"""
+        }
+        chats.sessions.addAll(listOf(survivor, target))
+        val settled: List<SessionRow>
+        try {
+            val undo = peer.startUndo(target)
+            peer.undo.resume(); awaitUi { undo.isCompleted }
+            assertTrue(peer.omission.waiting && peer.archive.waiting)
+            chats.delete(chats.sessions.last()); awaitUi { applyDelete.waiting }
+            // A replacement is created after application but before the original DELETE ACK.
+            if (replace) { applyDelete.resume(); awaitUi { deleteAck.waiting } }
+            peer.omission.resume(); awaitUi { recovery.waiting }
+            assertEquals(listOf(survivor), chats.sessions.toList())
+            assertEquals(if (replace) replacement else original, present.get())
+            if (!deleteFirst) {
+                recovery.resume(); awaitUi { !chats.refreshing }
+                assertEquals(listOf(survivor, row(requireNotNull(present.get()))), chats.sessions.toList())
+            }
+            applyDelete.resume(); awaitUi { deleteAck.waiting }
+            deleteAck.resume(); awaitDeleteSettled()
+            assertTrue(deleteAck.returned && peer.archive.waiting)
+            if (deleteFirst) { assertTrue(recovery.waiting); recovery.resume(); awaitUi { !chats.refreshing } }
+            settled = chats.sessions.toList()
+            assertTrue(recovery.returned && peer.archive.waiting)
+        } finally { applyDelete.resume(); deleteAck.resume(); recovery.resume(); peer.release() }
+        peer.verify(1)
+        assertEquals(listOf(0, 0), peer.offsets.toList())
+        val expected = listOfNotNull(survivor, when { replace -> row(replacement); reject -> row(original); else -> null })
+        assertEquals("DELETE outcome must survive the old archive ACK", expected, chats.sessions.toList())
+        assertEquals("DELETE outcome before the old archive ACK", expected, settled)
+    }
+
+    @Test fun catalogUndoKeepsLoadedTail() = undoAcrossPages(250)
+    @Test fun catalogUndoKeepsLastRow() = undoAcrossPages(201)
+    @Test fun catalogUndoKeepsDisplacedSibling() = undoAcrossPages(201, position = 100)
+    @Test fun catalogUndoExactlyOnePage() = undoAcrossPages(200)
+    @Test fun catalogUndoTailBeforeAck() = undoAcrossPages(250, pageFirst = true)
+    @Test fun catalogUndoLastRowBeforeAck() = undoAcrossPages(201, pageFirst = true)
+
+    private fun undoAcrossPages(count: Int, pageFirst: Boolean = false, position: Int = minOf(230, count)) {
+        show(true) { Sidebar(graph) {} }
+        val peer = UndoPeer()
+        val chats = graph.chats
+        val initial = (1..count).map { i ->
+            if (i == position) """{"id":"S","profile":"helper","title":"Before","created_at":10}"""
+            else """{"id":"s$i","title":"Row $i","created_at":${1000 - i}}"""
+        }
+        val updated = initial.map { it.replace("Before", "Fresh") }
+        peer.install { offset ->
+            val omitted = peer.archived.get()
+            val rows = when {
+                omitted -> initial.filterIndexed { i, _ -> i != position - 1 }
+                peer.undo.returned -> updated
+                else -> initial
+            }
+            val chunk = rows.drop(offset).take(200).joinToString()
+            if (omitted && (offset == 200 || count <= 201)) peer.omission.hold()
+            """{"sessions":[$chunk]}"""
+        }
+        chats.refresh(); awaitUi { !chats.refreshing }
+        assertTrue(chats.hasMore); assertEquals(200, chats.sessions.size)
+        if (count > 200) { chats.loadMore(); awaitUi { !chats.refreshing } }
+        val before = chats.sessions.toList()
+        assertEquals(count, before.size)
+        val target = before[position - 1]
+        assertEquals("helper" to "S", target.profile to target.id)
+        val pages = if (count > 200) listOf(0, 200) else listOf(0)
+        assertEquals(pages, peer.offsets.toList())
+        val recovered: List<SessionRow>
+        try {
+            val undo = peer.startUndo(target, invalidate = true)
+            assertEquals(before, chats.sessions.toList())
+            if (pageFirst) {
+                peer.omission.resume(); awaitUi { !chats.refreshing }
+                assertEquals(before - target, chats.sessions.toList()); assertTrue(peer.undo.waiting)
+            }
+            peer.undo.resume(); awaitUi { undo.isCompleted }
+            if (!pageFirst) { assertTrue(peer.omission.waiting); peer.omission.resume() }
+            awaitUi { !chats.refreshing }
+            assertTrue(peer.archive.waiting)
+            recovered = chats.sessions.toList()
+        } finally { peer.release() }
+        peer.verify(0)
+        val expected = before.toMutableList().apply { set(position - 1, target.copy(title = "Fresh")) }
+        assertEquals("loaded extent after Undo; offsets=${peer.offsets}", count, recovered.size)
+        assertEquals(expected, recovered); assertEquals(expected, chats.visible())
+        assertEquals(count == 200, chats.hasMore)
+        val stalePages = if (count > 201) listOf(0, 200) else listOf(0)
+        assertEquals(pages + stalePages + pages, peer.offsets.toList())
+    }
+
     @Test fun v3ArchiveAckFencesOlderPageUntilUndo() {
         show(true) { Sidebar(graph) {} }
         val chats = graph.chats

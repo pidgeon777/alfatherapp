@@ -91,7 +91,12 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     private var revision = 0
     private var pageRequest = 0
     // Applies only to reads already in flight at DELETE success, never to the next catalog.
-    private val deletedDuringPage = mutableSetOf<Pair<String, String>>()
+    private val deletedDuringPage = mutableMapOf<Pair<String, String>, SessionRow>()
+    private fun SessionRow.deletedByPageAck(): Boolean {
+        val deleted = deletedDuringPage[address()] ?: return false
+        // A read captured after DELETE was applied may already contain a new incarnation.
+        return !treeHistoryOnly && source == deleted.source && createdAt == deleted.createdAt
+    }
     private fun beginPage(): Int {
         pageTitles.clear(); pageFlags.clear(); deletedDuringPage.clear()
         refreshing = true
@@ -374,12 +379,15 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         if (reload) refresh()
     }
 
-    fun refresh() {
+    fun refresh() { refreshCatalog() }
+
+    private fun refreshCatalog(undoExtent: Int = 0) {
         ensureOwner()
         if (!graph.signedIn) { catalogDirty = false; return }
         val host = graph.delegateHost()
-        val keep = if (catalogDirty) sessions.size.coerceAtLeast(PAGE) else PAGE
-        val preservePage = catalogDirty && delegateCatalogHost == host
+        val preserve = catalogDirty || undoExtent > 0
+        val keep = if (preserve) maxOf(PAGE, sessions.size, undoExtent) else PAGE
+        val preservePage = preserve && delegateCatalogHost == host
         catalogDirty = false
         requestLive()
         val request = beginPage()
@@ -395,9 +403,12 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 } while (more && rows.size < keep)
                 if (!valid() || request != pageRequest || host != graph.delegateHost()) return@launch
                 delegateCatalogHost = host
-                rows.removeAll { it.address() in deletedDuringPage }
+                rows.removeAll { it.deletedByPageAck() }
                 val next = rows.distinctBy { it.address() }.withPending()
-                val continuing = deletes.values.filter { ticket -> sessions.any { it === ticket.current } }
+                val continuing = deletes.values.filter { it.followsCatalog() }
+                // Undo can have put row 201 back since this read started. The omitted
+                // page about to replace it no longer tells us how far to recover.
+                val previousExtent = sessions.size
                 // A timestamp/title edit in a stable ordering touches just the affected slot.
                 if (sessions.size == next.size) next.forEachIndexed { index, row ->
                     if (sessions[index] != row) sessions[index] = row
@@ -429,7 +440,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                         key.field == Flag.Archive && !ack.value && key.address !in deletedDuringPage &&
                             (lane == null || lane.valid && lane.requested == null && lane.accepted == lane.serial && !lane.confirmed) &&
                             expectsUnarchived(ack.target) && rows.none { it.address() == key.address }
-                    } && canMutate()) refresh()
+                    } && canMutate()) refreshCatalog(undoExtent = maxOf(keep, previousExtent))
             } catch (e: Exception) {
                 if (valid() && request == pageRequest) error = e.message
             } finally {
@@ -447,7 +458,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 val page = page(sessions.size)
                 if (!valid() || request != pageRequest) return@launch
                 if (delegateCatalogHost != graph.delegateHost()) return@launch
-                val rows = page.filterNot { it.address() in deletedDuringPage }
+                val rows = page.filterNot { it.deletedByPageAck() }
                 val known = sessions.mapTo(mutableSetOf()) { it.address() }
                 sessions.addAll(rows.filter { known.add(it.address()) }.withPending())
                 hasMore = page.size >= PAGE
@@ -800,6 +811,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         val serial = ++patch.serial
         patch.requested = value
         patch.project()
+        val projectedExtent = sessions.size
         val binding = revision
         if (field == Flag.Archive) undoArchive = patch.takeIf { value }
         if (field == Flag.Archive && value) graph.notify(tr(R.string.chatsstate_archived), undo = {
@@ -816,17 +828,16 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 mutate(row, buildJsonObject { put(field.wire, value) }, patch = patch, serial = serial)
                 if (!valid() || !canMutate() || pending[key] !== patch || !patch.valid) return@act
                 val current = patch.current()
-                if (!patch.owns(current)) {
-                    // Opposite ordering: the page removed the optimistic row before the
-                    // ACK. Never insert from stale metadata or retry the mutation.
-                    if (current == null && field == Flag.Archive && !value && patch.index >= 0 &&
-                        serial == patch.serial && expectsUnarchived(patch.target)) refresh()
-                    return@act
-                }
+                // If the page removed the optimistic row first, record Undo before
+                // rereading. Otherwise the older archive ACK can hide the recovered row.
+                val recover = current == null && !patch.hidden && field == Flag.Archive && !value &&
+                    patch.index >= 0 && serial == patch.serial && expectsUnarchived(patch.target)
+                if (!recover && !patch.owns(current)) return@act
                 if (serial > patch.accepted) {
                     patch.confirmed = value
                     patch.accepted = serial
-                    if (refreshing) pageFlags[key] = PageFlag(patch.target, value)
+                    if (recover) refreshCatalog(undoExtent = projectedExtent)
+                    else if (refreshing) pageFlags[key] = PageFlag(patch.target, value)
                 }
             } catch (e: Exception) {
                 // A superseded snapshot is deliberately not sent; it is not a failed user action.
@@ -901,24 +912,46 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         }
     }
 
-    // Transfer a pending deletion only along a continuous catalog publication or a local
-    // metadata edit. A later insertion with the same profile and SID gets no such transfer.
+    // Only uninterrupted membership can authorize sending (or retrying) DELETE.
+    // An Undo omission can preserve a dated identity for the response alone.
     private inner class DeleteTicket(row: SessionRow) {
         val key = row.address()
         val binding = revision
         var current: SessionRow? = row
             private set
+        private var omitted: SessionRow? = null
+        private var receiptOnly = false
+
+        fun followsCatalog() = if (omitted != null) catalogRow(key) == null else sessions.any { it === current }
+
+        private fun undoInFlight(old: SessionRow): Boolean {
+            val archive = FlagKey(key, Flag.Archive)
+            val intent = pending[archive]?.takeIf { it.valid && it.requested == false }?.target
+                ?: pageFlags[archive]?.takeIf { !it.value }?.target
+            return intent != null && old.continues(intent) && expectsUnarchived(old)
+        }
+
         fun advance(next: SessionRow?, fromCatalog: Boolean = false) {
-            val old = current ?: return
+            val old = current ?: omitted ?: return
+            if (fromCatalog && next == null && old.createdAt != null && (omitted != null || undoInFlight(old))) {
+                receiptOnly = true
+                omitted = old
+                current = null
+                return
+            }
+            omitted = null
             // A local edit has a known predecessor. Two missing timestamps in independent
             // catalog reads do not attest that a replacement is still the selected chat.
             current = next?.takeIf { it.address() == key && it.source == old.source &&
                 (!fromCatalog || old.createdAt != null) && it.createdAt == old.createdAt && !it.treeHistoryOnly }
         }
-        fun validTarget(): Boolean {
-            val target = current ?: return false
-            return revision == binding && deletes[key] === this && accepts(target) &&
-                sessions.none { it.address() == key && it !== target }
+
+        fun validTarget() = !receiptOnly && receiptTarget() != null
+
+        fun receiptTarget(): SessionRow? {
+            if (revision != binding || deletes[key] !== this) return null
+            val target = current ?: return omitted?.takeIf { canMutate() && catalogRow(key) == null }
+            return target.takeIf { accepts(it) && sessions.none { row -> row.address() == key && row !== it } }
         }
     }
     private val deletes = mutableMapOf<Pair<String, String>, DeleteTicket>()
@@ -930,11 +963,12 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         deletes[ticket.key] = ticket
         try {
             mutate(row, null, ticket)
-            if (!valid() || !ticket.validTarget()) return@act
-            if (refreshing) deletedDuringPage += ticket.key
+            if (!valid()) return@act
+            val deleted = ticket.receiptTarget() ?: return@act
+            if (refreshing) deletedDuringPage[ticket.key] = deleted
             pending[FlagKey(ticket.key, Flag.Archive)]?.valid = false
             undoArchive?.takeIf { it.key.address == ticket.key }?.valid = false
-            sessions.removeAll { it === ticket.current }
+            sessions.removeAll { it === deleted }
             if (graph.chat.storedId == row.id && (graph.chat.chatProfile ?: owner.profile) == ticket.key.first) graph.chat.close()
         } finally {
             if (deletes[ticket.key] === ticket) deletes.remove(ticket.key)
