@@ -31,6 +31,7 @@ internal class ReplyCursor {
     private class Partial(val id: String?, val send: String?, val segment: Int, var end: Int, val sealed: Int)
     private var partial: Partial? = null
     val hasPartial get() = partial != null
+    val interruptedIdentity get() = partial?.takeIf { it.id != null || it.send != null }?.let { it.id to it.send }
 
     fun reconnect() {
         val saved = partial ?: Partial(turn, submission, segment, end, sealed)

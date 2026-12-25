@@ -140,15 +140,17 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         epoch == graph.connectedEpoch && client.authenticatedOrigin?.let { client.matchesOrigin(it) } == true
 
     /** Called only after validating the resume/create echoes and the requesting view or voice lane. */
-    internal fun confirmedRuntime(profile: String, stored: String, runtime: String, epoch: Int, running: Boolean?) {
+    internal fun confirmedRuntime(profile: String, stored: String, runtime: String, epoch: Int, running: Boolean?,
+                                  interrupted: Pair<String?, String?>? = null) {
         if (!currentSocket(epoch)) return
         // A foreign attachment revokes the active profile's route, never lends it the foreign SID.
-        live.confirm(runtime, stored.takeIf { profile == owner.profile }, running)
+        live.confirm(runtime, stored.takeIf { profile == owner.profile }, running, interrupted)
     }
 
     internal fun admitsReply(event: app.hermesandroid.net.HermesEvent, profile: String, stored: String?) =
         event.payload.matchesReplyScope(profile, stored) &&
-            (profile != owner.profile || stored == null || live.admits(stored, event))
+            (stored == null || ((profile != owner.profile || live.admits(stored, event)) &&
+                live.admitsScope(profile, stored, event)))
 
     internal fun attachedTurn(binding: app.hermesandroid.net.ServerRequest.Binding): SessionListLive.Turn? {
         val stored = binding.stored ?: return null

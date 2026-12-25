@@ -71,6 +71,34 @@ internal class SessionListLive(
     private val turns = mutableStateMapOf<String, Turn>()
     fun turn(id: String) = turns[id]
     private val retired = mutableMapOf<String, LinkedHashMap<String, Any?>>()
+    // Unlike the drawer's SID index, a socket can also carry a foreign profile. Retain
+    // only wire identifiers, never payloads. Returning to the original owner is valid.
+    private class ReplyScope(val profile: String, val stored: String) {
+        fun matches(profile: String, stored: String) = this.profile == profile && this.stored == stored
+    }
+    private class RuntimeHistory {
+        private val owners = linkedMapOf<String, ReplyScope>()
+        private var last: ReplyScope? = null
+
+        fun admits(profile: String, stored: String, payload: JsonObject): Boolean {
+            val turn = payload.wireText("turn_id")?.let { "t:$it" }
+            val send = payload.wireText("submission_id")?.let { "s:$it" }
+            val completion = payload.wireText("completion_id")?.let { "c:$it" }
+            fun foreign(key: String?) = key != null && owners[key]?.matches(profile, stored) == false
+            if (foreign(turn) || foreign(send) || foreign(completion)) return false
+            fun record(key: String?) {
+                if (key == null || key in owners) return
+                owners[key] = last?.takeIf { it.matches(profile, stored) }
+                    ?: ReplyScope(profile, stored).also { last = it }
+                if (owners.size > 256) owners.remove(owners.keys.first())
+            }
+            record(turn); record(send); record(completion)
+            return true
+        }
+    }
+    private val byRuntime = mutableMapOf<String, RuntimeHistory>()
+    fun admitsScope(profile: String, stored: String, e: HermesEvent) =
+        byRuntime.getOrPut(e.sessionId) { RuntimeHistory() }.admits(profile, stored, e.payload)
     var onTurn: (String, Turn, TurnChange) -> Unit = { _, _, _ -> }
     private fun remember(id: String, key: String, delivery: Any? = null) {
         val history = retired.getOrPut(id) { linkedMapOf() }
@@ -102,15 +130,19 @@ internal class SessionListLive(
         turn?.submission?.let { remember(new, "s:$it") }
         if (turn != null) { turns.remove(old); streaming.remove(old) }
     }
-    fun resetOwner() { retired.clear(); legacy.clear() }
+    fun resetOwner() { retired.clear(); legacy.clear(); byRuntime.clear() }
     fun stored(runtime: String) = runtimes[runtime]
     private val runtimes = mutableStateMapOf<String, String>()
     // A verified attachment is routing evidence even when the activity list is unavailable.
     private val attached = mutableSetOf<String>()
-    fun confirm(runtime: String, stored: String?, running: Boolean?) {
+    // Not a live turn. Only a matching push on this attachment can establish continuity.
+    private val interrupted = mutableMapOf<String, Pair<String?, String?>>()
+    fun confirm(runtime: String, stored: String?, running: Boolean?, candidate: Pair<String?, String?>? = null) {
         bind(runtime, stored)
         if (stored == null) return
         if (attached.add(runtime)) version++
+        if (running == false) interrupted.remove(runtime)
+        if (running == true && candidate != null && stored !in turns) interrupted[runtime] = candidate
         // A running resume can be followed directly by legacy output. Do not invent a
         // start (or claim an attempt); a push already observed on this socket wins.
         if (running == true && stored !in turns && !phases[stored].isWorking()) {
@@ -121,6 +153,7 @@ internal class SessionListLive(
     private fun bind(runtime: String, stored: String?) {
         val previous = runtimes[runtime]
         if (previous == stored) return
+        interrupted.remove(runtime)
         version++
         if (stored == null) {
             runtimes.remove(runtime); attached.remove(runtime)
@@ -138,8 +171,8 @@ internal class SessionListLive(
 
     fun disconnect() {
         generation++; version++
-        phases.clear(); runtimes.clear(); attached.clear(); delegates.clear(); events.clear(); models.clear()
-        streaming.clear(); receipts.clear(); turns.clear(); legacy.clear()
+        phases.clear(); runtimes.clear(); attached.clear(); interrupted.clear(); delegates.clear(); events.clear(); models.clear()
+        streaming.clear(); receipts.clear(); turns.clear(); legacy.clear(); byRuntime.clear()
     }
 
     // The push and its binding belong to the socket, not to an activity snapshot.
@@ -152,6 +185,7 @@ internal class SessionListLive(
         turns.keys.retainAll(turns.filter { (id, turn) -> turn.keepBinding(id, foreignRuntime) }.keys)
         if (foreignRuntime != null) attached.remove(foreignRuntime)
         runtimes.keys.retainAll(turns.values.mapTo(attached.toMutableSet()) { it.runtime })
+        interrupted.keys.retainAll(attached)
     }
 
     fun active(reply: JsonElement?, at: Long, profile: String = "default", foreignRuntime: String? = null) {
@@ -176,6 +210,7 @@ internal class SessionListLive(
         }
         attached.removeAll { runtime -> runtime == foreignRuntime || runtime in foreign ||
             mapped[runtime]?.let { id -> id != runtimes[runtime] } == true }
+        interrupted.keys.retainAll(attached)
         for (runtime in attached) runtimes[runtime]?.let { mapped[runtime] = it }
         mapped.forEach { (runtime, id) -> runtimes[runtime]?.let { rebind(runtime, it, id) } }
         for ((id, turn) in turns.toMap()) {
@@ -251,7 +286,7 @@ internal class SessionListLive(
                 val turnId = p.wireText("turn_id")
                 val submission = p.wireText("submission_id")
                 val completion = p.wireText("completion_id")
-                if (!admits(id, e)) return
+                if (!admits(id, e) || !admitsScope(profile, id, e)) return
                 val previous = turns[id]
                 // Legacy message.complete may omit every ID even after a stamped start.
                 // A bare message.done is also sent as an uncorrelated trailing marker.
@@ -281,9 +316,21 @@ internal class SessionListLive(
                     }
                 }
                 if (output && !phases[id].isWorking() && turnId == null && submission == null) return
-                val turn = turns[id] ?: Turn(runtime, turnId, submission, epoch).also {
-                    turns[id] = it; version++
-                    if (!terminal) onTurn(id, it, TurnChange.Began)
+                val turn = turns[id] ?: run {
+                    val candidate = interrupted[runtime]
+                    val match = candidate?.let { compareTurn(it.first, it.second, turnId, submission) }
+                    if (match == TurnRelation.Conflict) return
+                    if (candidate != null && turnId == null && submission == null && !terminal) {
+                        // Anonymous output is not evidence that the next queued prompt began.
+                        if (output && streaming[id] != true) { phase("working"); streaming[id] = true; version++ }
+                        return
+                    }
+                    interrupted.remove(runtime)
+                    val resumed = candidate?.takeIf { match == TurnRelation.Same }
+                    Turn(runtime, turnId ?: resumed?.first, submission ?: resumed?.second, epoch).also {
+                        turns[id] = it; version++
+                        if (!terminal) onTurn(id, it, if (resumed == null) TurnChange.Began else TurnChange.Enriched)
+                    }
                 }
                 if (turn.id == null) turn.id = turnId
                 if (turn.submission == null && submission != null) {

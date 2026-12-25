@@ -379,7 +379,8 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         val empty = LocalComposer(cwd = job.expected.cwd)
         val cleared = chat.replaceDictation(job.address, job.expected, empty)
         if (cleared) job.index?.composer(job.address, empty)
-        chat.acceptedDictation(job.address, sid, text, job.councilChoice.takeIf { origin.council }, steer, queuedRedirect)
+        chat.acceptedDictation(job.address, sid, text, job.councilChoice.takeIf { origin.council }, steer,
+            queued = queuedRedirect || (busy && !control))
         return empty.takeIf { cleared }
     }
 }

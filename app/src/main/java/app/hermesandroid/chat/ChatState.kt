@@ -482,11 +482,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (showing(a)) { check(runtimeId == null || runtimeId == runtime); runtimeId = runtime; attachedEpoch = graph.connectedEpoch }
     }
     internal fun acceptedDictation(
-        a: DictationAddress, runtime: String, text: String, usedCouncil: CouncilChoice?, steer: Boolean, queuedRedirect: Boolean,
+        a: DictationAddress, runtime: String, text: String, usedCouncil: CouncilChoice?, steer: Boolean, queued: Boolean,
     ) {
         if (!showing(a) || runtimeId != runtime) return
         if (usedCouncil != null && usedCouncil === councilChoice) council = false
-        if (!queuedRedirect) current = -1
+        // A queued prompt, like a queued redirect, does not split the active assistant bubble.
+        if (!queued) current = -1
         asked = true
         messages += msg(Role.User, text).copy(time = System.currentTimeMillis(), toolName = if (steer) STEER_MARK else "")
     }
@@ -727,10 +728,13 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (creating || runtimeId != null) return
         if (!client.connected.value) { if (pendingSend == null) unsentCreate = params else cancelPendingSend(); return }
         val generation = opened
+        val epoch = graph.connectedEpoch
         creating = true
         unsentCreate = null
         try {
             val r = rpc("session.create", params).obj()
+            if (generation != opened) return
+            check(epoch == graph.connectedEpoch && currentSearchOwner()) { "Connection changed" }
             val runtime = requireNotNull(r?.str("session_id")) { "Missing runtime session id" }
             if (composerSlot == ComposerSlot.PendingBot) require(!r.str("stored_session_id").isNullOrBlank()) { "Missing bot session id" }
             val stored = r.str("stored_session_id")?.takeIf(String::isNotBlank)
@@ -758,6 +762,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 }
             }
             attestDelegation(r)
+            if (stored != null && runtime.isNotBlank() && r.confirmsAttachment(runtime, stored, pickerProfile)) {
+                requestBinding()?.let { graph.chats.confirmedRuntime(it.profile, stored, runtime, epoch, r.bool("running")) }
+            }
             remember(); saveComposer()
             applyInfo(r["info"].obj())
             afterAttach()
@@ -826,6 +833,15 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         draft = ""
     }
 
+    private fun JsonObject.confirmsAttachment(runtime: String, stored: String, profile: String): Boolean {
+        val info = this["info"].obj()
+        return ("info" !in this || info != null) && listOfNotNull(this, info).all { data ->
+            listOf("profile", "profile_name").all { it !in data || data.wireText(it) == profile } &&
+                listOf("session_key", "resumed", "stored_session_id").all { it !in data || data.wireText(it) == stored } &&
+                ("session_id" !in data || data.wireText("session_id") == runtime)
+        }
+    }
+
     private suspend fun resume(stored: String) {
         if (resumeEpoch==graph.connectedEpoch || storedId != stored || runtimeId!=null && attachedEpoch==graph.connectedEpoch) return
         val owner = graph.modelCatalog.owner(pickerProfile) ?: return
@@ -863,12 +879,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 .filter(String::isNotBlank)
             require(r.str("stored_session_id")?.let { it==stored } != false && info?.str("profile_name")?.let { it==pickerProfile } != false)
             val confirmed = identities.isNotEmpty() && identities.all { it == stored } &&
-                ("info" !in r || info != null) &&
-                listOfNotNull(r, info).all { data ->
-                    listOf("profile", "profile_name").all { it !in data || data.wireText(it) == pickerProfile } &&
-                        listOf("session_key", "resumed", "stored_session_id").all { it !in data || data.wireText(it) == stored } &&
-                        ("session_id" !in data || data.wireText("session_id") == resumedRuntime)
-                }
+                r.confirmsAttachment(resumedRuntime, stored, pickerProfile)
             attachedPickTarget = if (confirmed && r.str("stored_session_id")==stored && (!client.sessionAuthority || info?.str("desktop_protocol")=="hermes-gateway-v1" && resumedRuntime==stored)) targetFor(r,resumedRuntime,stored,pickerProfile) else null
             val nextGeneration=r["execution_generation"]?.let { (it as? JsonPrimitive)?.contentOrNull?.toLongOrNull() }
             if (indicatorGeneration != null && nextGeneration != indicatorGeneration || !confirmed) {
@@ -887,7 +898,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 replyCursor.reset(); turnHadText = false; current = -1
             }
             if (confirmed) requestBinding()?.let { binding ->
-                graph.chats.confirmedRuntime(binding.profile, stored, resumedRuntime, epoch, running)
+                graph.chats.confirmedRuntime(binding.profile, stored, resumedRuntime, epoch, running, replyCursor.interruptedIdentity)
                 if (running) graph.chats.attachedTurn(binding)?.let { turn ->
                     // A push on this socket can precede the resume response.
                     if (resumeSegment(turn.id, turn.submission)) {
