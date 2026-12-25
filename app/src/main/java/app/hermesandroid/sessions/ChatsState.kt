@@ -672,11 +672,18 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         try { block() } finally { if (pending[id] === shown) pending.remove(id) }
     }
 
+    private fun SessionRow.continues(original: SessionRow) = this === original ||
+        (createdAt != null && createdAt == original.createdAt && source == original.source &&
+            address() == original.address() && !treeHistoryOnly)
+
     fun setPinned(row: SessionRow, pinned: Boolean) {
         if (!accepts(row)) return
         val shown = { r: SessionRow -> r.copy(pinned = pinned) }
         replace(row.address(), shown)
-        act(R.string.chatsstate_pin_failed, revert = { replace(row.address()) { it.copy(pinned = row.pinned) } }) {
+        val optimistic = mutationRow(row.address()) ?: return
+        act(R.string.chatsstate_pin_failed, revert = {
+            replace(row.address()) { if (it.continues(optimistic) && it.pinned == pinned) it.copy(pinned = row.pinned) else it }
+        }) {
             held(row.address(), shown) { mutate(row, buildJsonObject { put("pinned", pinned) }) }
         }
     }
@@ -690,7 +697,13 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         val leaves = archived != (filter == Filter.Archived)
         val shown = { r: SessionRow -> if (leaves) null else r.copy(archived = archived) }
         replace(row.address(), shown)
-        val restore = { if (leaves && at >= 0 && sessions.none { it.address() == row.address() }) sessions.add(at.coerceAtMost(sessions.size), row) else replace(row.address()) { row } }
+        val optimistic = mutationRow(row.address())
+        val restore = {
+            if (leaves && at >= 0 && sessions.none { it.address() == row.address() }) sessions.add(at.coerceAtMost(sessions.size), row)
+            else if (!leaves && optimistic != null) replace(row.address()) {
+                if (it.continues(optimistic)) it.copy(archived = row.archived) else it
+            }
+        }
         if (archived) graph.notify(tr(R.string.chatsstate_archived), undo = { if (revision == binding && canMutate()) { restore(); setArchived(row, false) } })
         act(R.string.chatsstate_archive_failed, revert = restore) {
             held(row.address(), shown) { mutate(row, buildJsonObject { put("archived", archived) }) }
@@ -700,7 +713,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
 
     private fun SessionRow.address() = (profile ?: owner.profile) to id
     private data class Name(val title: String, val stored: Boolean)
-    private class Rename(var confirmed: Name, var requested: Name)
+    private class Rename(var confirmed: Name, var requested: Name, var target: SessionRow)
     private val renames = mutableMapOf<Pair<String, String>, Rename>()
 
     private fun showName(address: Pair<String, String>, name: Name) {
@@ -711,14 +724,17 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         if (!accepts(row)) return
         val name = Name(title.trim().takeIf { it.isNotEmpty() && it != row.title } ?: return, true)
         val key = row.address()
+        val previous = renames[key]?.takeIf { row.continues(it.target) }
         showName(key, name)
-        renames[key]?.let { it.requested = name; return }
-        val edit = Rename(Name(row.title, row.hasStoredTitle), name)
+        val target = mutationRow(key) ?: return
+        // A second local rename replaces the optimistic row, not the underlying session.
+        previous?.let { it.requested = name; it.target = target; return }
+        val edit = Rename(Name(row.title, row.hasStoredTitle), name, target)
         renames[key] = edit
         act(R.string.chatsstate_rename_failed) {
             try {
                 do {
-                    if (!valid() || !mayContinue(key)) return@act
+                    if (!valid() || !canMutate() || renames[key] !== edit || mutationRow(key)?.continues(edit.target) != true) return@act
                     val desired = edit.requested
                     val runtime = graph.chat.runtimeId?.takeIf { graph.chat.storedId == row.id &&
                         (graph.chat.chatProfile ?: owner.profile) == key.first }
@@ -731,8 +747,10 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             } finally {
                 if (renames[key] === edit && canMutate()) {
                     renames.remove(key)
-                    showName(key, edit.confirmed)
-                    if (refreshing) pageTitles[key] = edit.confirmed
+                    if (mutationRow(key)?.continues(edit.target) == true) {
+                        showName(key, edit.confirmed)
+                        if (refreshing) pageTitles[key] = edit.confirmed
+                    }
                 }
             }
         }
@@ -751,16 +769,6 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             // catalog reads do not attest that a replacement is still the selected chat.
             current = next?.takeIf { it.address() == key && it.source == old.source &&
                 (!fromCatalog || old.createdAt != null) && it.createdAt == old.createdAt && !it.treeHistoryOnly }
-        }
-        var generation: Long? = null
-            private set
-        fun verifySnapshot(snapshot: JsonObject?, retry: Boolean) {
-            if (snapshot != null) {
-                check(listOf("profile", "profile_name").all { it !in snapshot || snapshot.wireText(it) == key.first })
-                check("stored_session_id" !in snapshot || snapshot.wireText("stored_session_id") == key.second)
-            }
-            val next = (snapshot?.get("runtime_generation") as? JsonPrimitive)?.content?.toLongOrNull()?.takeIf { it >= 0 }
-            if (retry) check(generation != null && next == generation) else generation = next
         }
         fun validTarget(): Boolean {
             val target = current ?: return false
@@ -825,49 +833,71 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     /** The helper bot a chat belongs to, when it isn't the active profile (its row says so). */
     fun botOf(row: SessionRow): String? = row.profile?.takeIf { it != graph.profile }?.let { app.hermesandroid.ui.shell.profileTitle(it) }
 
+    private data class MutationStamp(val revision: Long, val generation: Long?)
+
+    private fun JsonObject.counter(name: String): Long? {
+        // Legacy snapshots can omit counters. Never silently drop a malformed guard.
+        val value = this[name] ?: return null
+        return checkNotNull((value as? JsonPrimitive)?.takeUnless { it.isString }
+            ?.content?.toLongOrNull()?.takeIf { it >= 0 })
+    }
+
     /** In the chat's own profile: a bot's chat lives in that bot's state.db. */
     private suspend fun mutate(row: SessionRow, body: JsonObject?, deletion: DeleteTicket? = null) {
         val id = row.id
         val owner = row.address().first
         val key = owner to id
-        val removal = pending[key]?.takeIf { body?.bool("archived") != null && it(row) == null }
-        fun permitted() = if (body == null) deletion?.validTarget() == true else mayContinue(key) || (removal != null && pending[key] === removal && canMutate() &&
-            sessions.none { it.address() == key } && lanes.none { lane -> lane.sessions.any { it.address() == key } })
+        val rename = if (body != null && "title" in body) renames[key] else null
+        val shown = if (rename == null) pending[key] else null
+        val selected = mutationRow(key)
+        val removed = body?.bool("archived") != null && shown != null && shown(row) == null
+        fun permitted(): Boolean {
+            if (body == null) return deletion?.validTarget() == true
+            if (!canMutate() || (shown != null && pending[key] !== shown)) return false
+            val current = mutationRow(key) ?: return removed && selected == null
+            if (rename != null) return renames[key] === rename && current.continues(rename.target)
+            return selected != null && current.continues(selected) && !current.treeHistoryOnly
+        }
+        val path = "/api/sessions/${URLEncoder.encode(id, "UTF-8")}"
+        suspend fun snapshot(): MutationStamp? {
+            check(valid() && permitted())
+            val data = runCatching {
+                client.rest("GET", client.withProfile("$path/mutation-snapshot", owner), dashboard = this.owner.dashboard).obj()
+            }.getOrNull()
+            currentCoroutineContext().ensureActive()
+            check(valid() && permitted())
+            if (data == null) return null
+            check(listOf("profile", "profile_name").all { it !in data || data.wireText(it) == owner })
+            check("stored_session_id" !in data || data.wireText("stored_session_id") == id)
+            val generation = data.counter("runtime_generation")
+            val revision = data.counter("runtime_revision") ?: return null
+            return MutationStamp(revision, generation)
+        }
+        val first = snapshot()
         try {
-            mutateOnce(id, body, owner, ::permitted, deletion)
+            mutateOnce(path, body, owner, first)
         } catch (e: HttpError) {
-            if (e.code != 409 || RETRYABLE.none { e.message?.contains(it, true) == true || e.word == it }) throw e
-            // A revision can advance within a lifetime. Never take a new generation as consent.
-            if (deletion != null && (deletion.generation == null || e.word == "stale_generation" ||
-                    e.message?.contains("stale_generation", true) == true)) throw e
-            mutateOnce(id, body, owner, ::permitted, deletion, retry = true)
+            // Older dashboards put the literal code in detail. Prose cannot override a machine code.
+            if (e.code != 409 || (e.word ?: e.message) != "revision_conflict" ||
+                e.message?.contains("stale_generation", true) == true || first?.generation == null) throw e
+            val next = snapshot() ?: throw e
+            if (next.generation != first.generation || next.revision <= first.revision) throw e
+            mutateOnce(path, body, owner, next)
         }
     }
 
-    private fun mayContinue(key: Pair<String, String>): Boolean {
-        if (!canMutate()) return false
-        val current = sessions.firstOrNull { it.address() == key }
-            ?: lanes.firstNotNullOfOrNull { lane -> lane.sessions.firstOrNull { it.address() == key } }
-        return current != null && !current.treeHistoryOnly
-    }
+    private fun mutationRow(key: Pair<String, String>) = sessions.firstOrNull { it.address() == key }
+        ?: lanes.firstNotNullOfOrNull { lane -> lane.sessions.firstOrNull { it.address() == key } }
 
-    private suspend fun mutateOnce(id: String, body: JsonObject?, owner: String, permitted: () -> Boolean,
-                                   deletion: DeleteTicket?, retry: Boolean = false) {
-        check(valid() && permitted())
-        val enc = URLEncoder.encode(id, "UTF-8")
-        val snapshot = runCatching { client.rest("GET", client.withProfile("/api/sessions/$enc/mutation-snapshot", owner), dashboard = this.owner.dashboard).obj() }.getOrNull()
-        currentCoroutineContext().ensureActive()
-        check(valid() && permitted())
-        deletion?.verifySnapshot(snapshot, retry)
-        val identity = snapshot?.num("runtime_revision")?.takeIf { it >= 0 }?.let { rev ->
+    private suspend fun mutateOnce(endpoint: String, body: JsonObject?, owner: String, stamp: MutationStamp?) {
+        val identity = stamp?.let {
             buildMap {
                 put("request_id", UUID.randomUUID().toString())
-                put("expected_revision", rev.toLong().toString())
-                val generation = if (deletion != null) deletion.generation else snapshot.num("runtime_generation")?.takeIf { it >= 0 }?.toLong()
-                generation?.let { put("expected_generation", it.toString()) }
+                put("expected_revision", stamp.revision.toString())
+                stamp.generation?.let { put("expected_generation", it.toString()) }
             }
         }
-        val path = client.withProfile("/api/sessions/$enc", owner)
+        val path = client.withProfile(endpoint, owner)
         if (body != null) {
             // PATCH reads the owning profile from the body, not the query (DashboardPath.bodyWithProfile).
             val full = buildJsonObject {
@@ -877,7 +907,6 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             }
             client.rest("PATCH", path, full, dashboard = this.owner.dashboard)
         } else {
-            check(!retry || identity?.get("expected_generation") != null)
             val q = identity?.entries?.sortedBy { it.key }?.joinToString("&") { "${it.key}=${URLEncoder.encode(it.value, "UTF-8")}" }
             client.rest("DELETE", if (q == null) path else path + (if ('?' in path) "&" else "?") + q, dashboard = this.owner.dashboard)
         }
@@ -976,7 +1005,6 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     companion object {
         const val PAGE = 200
         private val TOKEN_EVENTS = setOf("message.delta", "message.token", "thinking.delta", "reasoning.delta")
-        private val RETRYABLE = listOf("revision_conflict", "stale_generation", "mutation_identity_required")
 
         /** The watch, the assistant and phone control send their instructions before the user's words: name the source instead. */
         fun readablePreview(p: String): String = when {

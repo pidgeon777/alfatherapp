@@ -26,6 +26,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.SemanticsActions
@@ -423,6 +426,147 @@ class DrawerSurfaceTest {
     private fun awaitDeleteSettled() {
         val pending = ChatsState::class.java.getDeclaredField("deletes").apply { isAccessible = true }
         awaitUi { (pending.get(graph.chats) as Map<*, *>).isEmpty() }
+    }
+
+    @Test fun v3PatchPinStaleCodeStopsBeforeRefresh() = patchConflict(code = "stale_generation", next = "8", reads = 1)
+    @Test fun v3PatchArchiveStaleCodeOverridesDetail() = patchConflict("archived", code = "stale_generation", detail = "revision_conflict", reads = 1)
+    @Test fun v3PatchRejectsUnrelatedCodeDespiteDetail() = patchConflict(code = "other", detail = "revision_conflict", reads = 1)
+    @Test fun v3PatchRejectsChangedGeneration() = patchConflict(next = "8")
+    @Test fun v3PatchArchiveRejectsMissingGeneration() = patchConflict("archived", next = null)
+    @Test fun v3PatchRejectsFractionalGeneration() = patchConflict(next = "7.5")
+    @Test fun v3PatchRejectsMissingOriginalGeneration() = patchConflict(first = null, reads = 1)
+    @Test fun v3PatchRejectsForeignProfile() = patchConflict(scope = """"profile_name":"default"""")
+    @Test fun v3PatchRejectsForeignSession() = patchConflict(scope = """"stored_session_id":"T"""")
+    @Test fun v3PatchPinRetriesRevisionOnce() = patchConflict(retry = true)
+    @Test fun v3PatchArchiveRetriesRevisionOnce() = patchConflict("archived", retry = true)
+    @Test fun v3PatchRenameRetriesLegacyRevisionOnce() = patchConflict("title", code = null, detail = "revision_conflict", retry = true)
+    @Test fun v3PatchStopsAfterSecondConflict() = patchConflict(retry = true, conflictAgain = true)
+    @Test fun v3PatchPinDoesNotTouchReplacement() = patchConflict(replace = true)
+    @Test fun v3PatchArchiveDoesNotRestoreOverReplacement() = patchConflict("archived", replace = true)
+    @Test fun v3PatchRenameDoesNotRestoreOverReplacement() = patchConflict("title", replace = true)
+    @Test fun v3PatchStopsWhenOwnerChanges() = patchConflict(changeOwner = true)
+    @Test fun v3PatchRejectsStringGeneration() = patchConflict(next = "\"7\"")
+    @Test fun v3PatchRejectsStaleDetail() = patchConflict(code = null, detail = "stale_generation", reads = 1)
+
+    @Test fun v3PatchMalformedInitialStampCannotDowngradeToUnguardedWrite() {
+        show(true) { Sidebar(graph) {} }
+        val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+        intercept { req ->
+            requests += req.method
+            """{"runtime_revision":1,"runtime_generation":7.5}"""
+        }
+        val chats = graph.chats
+        chats.sessions += stored
+        chats.setPinned(stored, true)
+        val pending = ChatsState::class.java.getDeclaredField("pending").apply { isAccessible = true }
+        awaitUi { requests.isNotEmpty() && (pending.get(chats) as Map<*, *>).isEmpty() }
+        assertEquals(listOf("GET"), requests.toList())
+        assertEquals(listOf(stored), chats.sessions.toList())
+    }
+
+    @Test fun v3PatchRenameCoalescesLocalEditsWithoutCreationTime() {
+        show(true) { Sidebar(graph) {} }
+        val titles = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val release = java.util.concurrent.CountDownLatch(1)
+        intercept { req ->
+            when {
+                req.url.encodedPath.endsWith("mutation-snapshot") -> {
+                    val rev = reads.incrementAndGet()
+                    if (rev == 1) release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    """{"runtime_revision":$rev,"runtime_generation":7}"""
+                }
+                req.method == "PATCH" -> {
+                    val buffer = okio.Buffer(); req.body!!.writeTo(buffer)
+                    titles += (Json.parseToJsonElement(buffer.readUtf8()).jsonObject["title"] as JsonPrimitive).content
+                    "{}"
+                }
+                else -> "{}"
+            }
+        }
+        val chats = graph.chats
+        chats.sessions += stored
+        try {
+            chats.rename(stored, "First")
+            awaitUi { reads.get() == 1 }
+            chats.rename(chats.sessions.single(), "Middle")
+            chats.rename(chats.sessions.single(), "Last")
+        } finally { release.countDown() }
+        val edits = ChatsState::class.java.getDeclaredField("renames").apply { isAccessible = true }
+        awaitUi { (edits.get(chats) as Map<*, *>).isEmpty() }
+        assertEquals(listOf("First", "Last"), titles.toList())
+        assertEquals("Last", chats.sessions.single().title)
+    }
+
+    private fun patchConflict(
+        field: String = "pinned", code: String? = "revision_conflict", detail: String = "The session has changed",
+        first: String? = "7", next: String? = "7", reads: Int = 2, retry: Boolean = false, conflictAgain: Boolean = false,
+        scope: String? = null, replace: Boolean = false, changeOwner: Boolean = false,
+    ) {
+        show(true) { Sidebar(graph) {} }
+        val writes = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        val snapshots = java.util.concurrent.atomic.AtomicInteger()
+        val release = java.util.concurrent.CountDownLatch(if (replace || changeOwner) 1 else 0)
+        intercept(status = { req -> if (req.method == "PATCH" && (writes.isEmpty() || conflictAgain)) 409 else 200 }) { req ->
+            when {
+                req.url.encodedPath.endsWith("mutation-snapshot") -> {
+                    val rev = snapshots.incrementAndGet()
+                    if (rev == 2) release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    val generation = if (rev == 1) first else next
+                    val identity = if (rev == 2 && scope != null) scope else """"profile":"helper","stored_session_id":"S""""
+                    val stamp = generation?.let { ",\"runtime_generation\":$it" }.orEmpty()
+                    """{"runtime_revision":$rev,$identity$stamp}"""
+                }
+                req.method == "PATCH" -> {
+                    writes += req
+                    if (code == null) """{"detail":"$detail"}""" else """{"code":"$code","detail":"$detail"}"""
+                }
+                else -> "{}"
+            }
+        }
+        val chats = graph.chats
+        val target = other.copy(createdAt = 10.0)
+        val newer = target.copy(title = "Replacement", createdAt = 20.0, pinned = true)
+        chats.sessions.addAll(listOf(stored, target))
+        val inFlight = ChatsState::class.java.getDeclaredField(if (field == "title") "renames" else "pending").apply { isAccessible = true }
+        try {
+            when (field) {
+                "archived" -> chats.setArchived(target, true)
+                "pinned" -> chats.setPinned(target, true)
+                "title" -> chats.rename(target, "Changed")
+                else -> error("Unknown fixture mutation")
+            }
+            awaitUi { writes.isNotEmpty() }
+            if (replace || changeOwner) {
+                awaitUi { snapshots.get() == 2 }
+                if (changeOwner) graph.store.username = "different" else {
+                    chats.sessions.removeAll { it.profile == target.profile }
+                    chats.sessions.add(newer)
+                }
+            }
+        } finally { release.countDown() }
+        awaitUi { (inFlight.get(chats) as Map<*, *>).isEmpty() }
+        assertEquals(if (retry) 2 else 1, writes.size)
+        assertEquals(reads, snapshots.get())
+        writes.forEachIndexed { index, req ->
+            assertEquals("/api/sessions/S", req.url.encodedPath)
+            assertEquals("helper", req.url.queryParameter("profile"))
+            val buffer = okio.Buffer(); req.body!!.writeTo(buffer)
+            val body = Json.parseToJsonElement(buffer.readUtf8()).jsonObject
+            assertEquals(JsonPrimitive("helper"), body["profile"])
+            assertEquals(if (field == "title") JsonPrimitive("Changed") else JsonPrimitive(true), body[field])
+            assertEquals(JsonPrimitive(index + 1), body["expected_revision"])
+            if (first != null) assertEquals(JsonPrimitive(7), body["expected_generation"])
+        }
+        if (changeOwner) return
+        val result = when {
+            replace -> newer
+            !retry || conflictAgain -> target
+            field == "archived" -> null
+            field == "title" -> target.copy(title = "Changed")
+            else -> target.copy(pinned = true)
+        }
+        assertEquals(listOfNotNull(stored, result), chats.sessions.toList())
     }
 
     @Test fun v3DeleteRefusesStaleGeneration() = deleteConflict("stale_generation", 8, false)
