@@ -630,7 +630,13 @@ class DictationDeliveryTest {
     @Test fun resumedQueueVoiceDeltaEarlyAck() = queuedBehindActive(true, true, false, reconnect = true)
     @Test fun resumedQueueVoiceDeltaLateAck() = queuedBehindActive(true, true, true, reconnect = true)
 
-    private fun queuedBehindActive(voice: Boolean, delta: Boolean, lateAck: Boolean, enrich: Boolean = true, reconnect: Boolean = false) {
+    @Test fun resumedMarkerTextEarlyAck() = queuedBehindActive(false, false, false, reconnect = true, marker = true)
+    @Test fun resumedMarkerTextLateAck() = queuedBehindActive(false, false, true, reconnect = true, marker = true)
+    @Test fun resumedMarkerVoiceEarlyAck() = queuedBehindActive(true, false, false, reconnect = true, marker = true)
+    @Test fun resumedMarkerVoiceLateAck() = queuedBehindActive(true, false, true, reconnect = true, marker = true)
+
+    private fun queuedBehindActive(voice: Boolean, delta: Boolean, lateAck: Boolean, enrich: Boolean = true,
+                                   reconnect: Boolean = false, marker: Boolean = false) {
         stubCatalog(); connect(); attachShared("default"); drainOpeningCache()
         val chats = graph.chats
         val row = SessionRow("S", "Global", null, 1.0, "chat", false)
@@ -669,6 +675,16 @@ class DictationDeliveryTest {
         assertFalse(chats.indicators.ownsOutput(graph.profile, row.id, a))
         fun acknowledge() = reply(submit, """{"status":"queued"}""")
         if (!lateAck) acknowledge()
+        val pending = if (lateAck) Stage.Waiting else Stage.Ack
+        val partialKey = chat.messages.singleOrNull { it.role == Role.Assistant }?.key
+        if (marker) {
+            assertNotNull(partialKey); assertTrue(chat.running); assertNull(chats.reception(row))
+            assertEquals("working", chats.phase(row)); assertNull(chats.currentTurn(row))
+            emit("message.done", "{}")
+            assertTrue(chat.running); assertNull(chats.currentTurn(row))
+            assertEquals("al", chat.messages.single { it.key == partialKey }.text)
+        }
+        val afterMarker = listOf(chats.reception(row), chats.phase(row), send(), stage())
         when {
             !enrich -> emit("message.start", """{"turn_id":"A"}""")
             delta && reconnect -> emit("message.delta", """{"turn_id":"A","submission_id":"sa","segment":0,"offset":2,"text":"pha"}""")
@@ -679,7 +695,8 @@ class DictationDeliveryTest {
         if (!reconnect) assertSame(a, active)
         assertEquals("A", active.id); assertEquals(if (enrich) "sa" else null, active.submission)
         assertSame(active, chats.attachedTurn(requireNotNull(chat.requestBinding())))
-        assertNull(chats.reception(row)); assertTrue(chat.running)
+        val beforeTerminal = chats.reception(row)
+        assertTrue(chat.running)
         // Keep all three observations: a stolen attempt can appear healthy until A finishes.
         val borrowed = chats.indicators.ownsOutput(graph.profile, row.id, active)
         val enriched = stage()
@@ -703,7 +720,13 @@ class DictationDeliveryTest {
         assertEquals(listOf("alpha", "beta"), chat.messages.filter { it.role == Role.Assistant }.map { it.text })
         assertEquals(listOf("B"), chat.messages.filter { it.role == Role.User }.map { it.text })
         assertTrue(chat.dictationDelivery.recoveries.isEmpty()); assertEquals(listOf(submit), finalCalls())
-        val pending = if (lateAck) Stage.Waiting else Stage.Ack
+        if (marker) {
+            assertEquals(partialKey, chat.messages.single { it.role == Role.Assistant && it.text == "alpha" }.key)
+            assertEquals("marker (receipt, phase, send, stage) / receipt before A ends / B owns A / after A / after ACK",
+                listOf(listOf(null, "working", pending, pending), null, false, pending to pending, Stage.Ack to Stage.Ack),
+                listOf(afterMarker, beforeTerminal, borrowed, finished, acknowledged))
+        }
+        assertNull(beforeTerminal)
         assertEquals("B owns A / stage during A / send and stage after A / after B ACK",
             listOf(false, pending, pending to pending, Stage.Ack to Stage.Ack),
             listOf(borrowed, enriched, finished, acknowledged))

@@ -291,7 +291,8 @@ internal class SessionListLive(
                 val previous = turns[id]
                 // Legacy message.complete may omit every ID even after a stamped start.
                 // A bare message.done is also sent as an uncorrelated trailing marker.
-                if (e.type == "message.done" && previous?.id != null && turnId == null && submission == null && completion == null) return
+                if (e.type == "message.done" && turnId == null && submission == null && completion == null &&
+                    (previous?.id != null || runtime in interrupted)) return
                 val outcome = if (!terminal) null else when (p.wireText("status")) {
                     "error", "failed" -> "failed"
                     "interrupted", "cancelled", "canceled", "stopped" -> "stopped"
