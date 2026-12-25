@@ -401,7 +401,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     private var current by mutableStateOf(-1) // index of the assistant message receiving deltas
     internal val streamingProse get() = messages.getOrNull(current)?.text?.isNotEmpty() == true
-    private val replyCursor = ReplyCursor()
+    // A foreign-profile chat has no drawer turn. Fence its restored IDs here as well.
+    private val replyCursor = ReplyCursor { turn, submission ->
+        requestBinding()?.let { graph.chats.admitRestored(it, turn, submission) } == true
+    }
     private var turnHadText = false
     private var interruptedBubble: Long? = null
     private var nextKey = 0L

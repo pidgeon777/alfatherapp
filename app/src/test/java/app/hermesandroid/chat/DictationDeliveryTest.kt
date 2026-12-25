@@ -740,17 +740,42 @@ class DictationDeliveryTest {
 
     @Test fun reusedRuntimeDefaultToHelper() = profileReplay("default", "helper")
     @Test fun reusedRuntimeHelperToDefault() = profileReplay("helper", "default")
+    @Test fun resumedReplayBySubmission() = profileReplay("default", "helper", resumeBySubmission = true)
+    @Test fun resumedReplayByTurn() = profileReplay("default", "helper", resumeBySubmission = false)
+    @Test fun resumedReplayFromHelperBySubmission() = profileReplay("helper", "default", resumeBySubmission = true)
+    @Test fun resumedReplayFromHelperByTurn() = profileReplay("helper", "default", resumeBySubmission = false)
 
-    private fun profileReplay(from: String, to: String) {
+    private fun profileReplay(from: String, to: String, resumeBySubmission: Boolean? = null) {
         stubCatalog(failHistory = true); connect(); attachShared(from); drainOpeningCache()
         val row = SessionRow("S", "Global", null, 1.0, "chat", false)
-        emit("message.start", """{"turn_id":"old","submission_id":"previous"}""")
+        emit("message.start", """{"turn_id":"old","submission_id":"sa"}""")
         assertTrue(chat.running)
+        if (resumeBySubmission != null) {
+            emit("message.delta", """{"turn_id":"old","segment":0,"offset":0,"text":"part"}""")
+            val partial = chat.messages.single { it.role == Role.Assistant }
+            assertEquals("part", partial.text)
+            graph.client.connected.value = false; looper.idle()
+            connect(epoch = 2)
+            androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+            assertEquals(2, calls("session.resume").size)
+            reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","info":{"profile_name":"$from"},"running":true}""")
+            assertEquals(from, chat.pickerProfile); assertEquals("R", chat.runtimeId)
+            assertTrue(chat.running); assertNull(graph.chats.currentTurn(row))
+            emit("message.start", if (resumeBySubmission) """{"submission_id":"sa"}""" else """{"turn_id":"old"}""")
+            assertTrue(chat.running); assertEquals(partial, chat.messages.single { it.role == Role.Assistant })
+            if (from == "default") {
+                val restored = requireNotNull(graph.chats.currentTurn(row))
+                assertEquals("old", restored.id); assertEquals("sa", restored.submission)
+            }
+        }
         attachShared(to); drainOpeningCache()
         assertFalse(chat.running)
+        assertNull(graph.chats.currentTurn(row))
         fun answers() = chat.transcript.filter { it.role == Role.Assistant }.map { it.text }
         assertEquals(emptyList<String>(), answers())
-        emit("message.complete", """{"turn_id":"old","text":"previous profile"}""")
+        // Only the identifier absent from the repeated start crosses the new attachment.
+        emit("message.complete", if (resumeBySubmission == false) """{"submission_id":"sa","text":"previous profile"}"""
+            else """{"turn_id":"old","text":"previous profile"}""")
         val afterReplay = answers()
         val receipt = graph.chats.reception(row)
         emit("message.start", """{"turn_id":"new","profile":"$to"}""")

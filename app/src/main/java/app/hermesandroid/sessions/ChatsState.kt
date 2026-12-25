@@ -150,7 +150,14 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     internal fun admitsReply(event: app.hermesandroid.net.HermesEvent, profile: String, stored: String?) =
         event.payload.matchesReplyScope(profile, stored) &&
             (stored == null || ((profile != owner.profile || live.admits(stored, event)) &&
-                live.admitsScope(profile, stored, event)))
+                live.admitsScope(profile, stored, event.sessionId, event.payload.wireText("turn_id"),
+                    event.payload.wireText("submission_id"), event.payload.wireText("completion_id"))))
+
+    internal fun admitRestored(binding: app.hermesandroid.net.ServerRequest.Binding, turn: String?, submission: String?): Boolean {
+        val stored = binding.stored ?: return false
+        val runtime = binding.runtime ?: return false
+        return currentSocket(binding.epoch) && live.admitsScope(binding.profile, stored, runtime, turn, submission)
+    }
 
     internal fun attachedTurn(binding: app.hermesandroid.net.ServerRequest.Binding): SessionListLive.Turn? {
         val stored = binding.stored ?: return null

@@ -80,10 +80,10 @@ internal class SessionListLive(
         private val owners = linkedMapOf<String, ReplyScope>()
         private var last: ReplyScope? = null
 
-        fun admits(profile: String, stored: String, payload: JsonObject): Boolean {
-            val turn = payload.wireText("turn_id")?.let { "t:$it" }
-            val send = payload.wireText("submission_id")?.let { "s:$it" }
-            val completion = payload.wireText("completion_id")?.let { "c:$it" }
+        fun admits(profile: String, stored: String, turnId: String?, submission: String?, completionId: String?): Boolean {
+            val turn = turnId?.let { "t:$it" }
+            val send = submission?.let { "s:$it" }
+            val completion = completionId?.let { "c:$it" }
             fun foreign(key: String?) = key != null && owners[key]?.matches(profile, stored) == false
             if (foreign(turn) || foreign(send) || foreign(completion)) return false
             fun record(key: String?) {
@@ -97,8 +97,9 @@ internal class SessionListLive(
         }
     }
     private val byRuntime = mutableMapOf<String, RuntimeHistory>()
-    fun admitsScope(profile: String, stored: String, e: HermesEvent) =
-        byRuntime.getOrPut(e.sessionId) { RuntimeHistory() }.admits(profile, stored, e.payload)
+    fun admitsScope(profile: String, stored: String, runtime: String, turnId: String?, submission: String?,
+                    completion: String? = null) =
+        byRuntime.getOrPut(runtime) { RuntimeHistory() }.admits(profile, stored, turnId, submission, completion)
     var onTurn: (String, Turn, TurnChange) -> Unit = { _, _, _ -> }
     private fun remember(id: String, key: String, delivery: Any? = null) {
         val history = retired.getOrPut(id) { linkedMapOf() }
@@ -286,7 +287,7 @@ internal class SessionListLive(
                 val turnId = p.wireText("turn_id")
                 val submission = p.wireText("submission_id")
                 val completion = p.wireText("completion_id")
-                if (!admits(id, e) || !admitsScope(profile, id, e)) return
+                if (!admits(id, e) || !admitsScope(profile, id, runtime, turnId, submission, completion)) return
                 val previous = turns[id]
                 // Legacy message.complete may omit every ID even after a stamped start.
                 // A bare message.done is also sent as an uncorrelated trailing marker.
@@ -325,8 +326,10 @@ internal class SessionListLive(
                         if (output && streaming[id] != true) { phase("working"); streaming[id] = true; version++ }
                         return
                     }
-                    interrupted.remove(runtime)
                     val resumed = candidate?.takeIf { match == TurnRelation.Same }
+                    // A matching push attests both IDs on this socket, even if it echoed only one.
+                    if (resumed != null && !admitsScope(profile, id, runtime, resumed.first, resumed.second)) return
+                    interrupted.remove(runtime)
                     Turn(runtime, turnId ?: resumed?.first, submission ?: resumed?.second, epoch).also {
                         turns[id] = it; version++
                         if (!terminal) onTurn(id, it, if (resumed == null) TurnChange.Began else TurnChange.Enriched)

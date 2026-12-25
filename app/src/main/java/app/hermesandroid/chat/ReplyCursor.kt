@@ -13,7 +13,7 @@ import kotlinx.serialization.json.JsonObject
 internal data class DeltaSlice(val text: String, val newSegment: Boolean = false)
 
 /** View-local replay cursor. No body text is stored; unstamped legacy events keep their semantics. */
-internal class ReplyCursor {
+internal class ReplyCursor(private val admitRestored: (String?, String?) -> Boolean) {
     private var turn: String? = null
     private var submission: String? = null
 
@@ -54,6 +54,7 @@ internal class ReplyCursor {
                 }
             }
             TurnRelation.Same -> {
+                if (!admitRestored(saved.id, saved.send)) return TurnRelation.Conflict
                 turn = saved.id; submission = saved.send
                 segment = saved.segment; end = saved.end; sealed = saved.sealed
             }
