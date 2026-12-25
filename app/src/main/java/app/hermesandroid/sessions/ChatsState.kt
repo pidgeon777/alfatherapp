@@ -716,6 +716,13 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     private class Rename(var confirmed: Name, var requested: Name, var target: SessionRow)
     private val renames = mutableMapOf<Pair<String, String>, Rename>()
 
+    // Legacy rows may receive unrelated metadata while still displaying this optimistic title.
+    // This verifies the local edit only; retry authority still requires both generation stamps.
+    private fun Rename.owns(row: SessionRow?): Boolean = row != null && !row.treeHistoryOnly &&
+        (row.continues(target) || (row.createdAt == null && target.createdAt == null &&
+            row.address() == target.address() && row.source == target.source && row.delegateParentId == target.delegateParentId &&
+            row.title == requested.title && row.hasStoredTitle == requested.stored))
+
     private fun showName(address: Pair<String, String>, name: Name) {
         replace(address) { it.copy(title = name.title, hasStoredTitle = name.stored) }
     }
@@ -724,7 +731,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         if (!accepts(row)) return
         val name = Name(title.trim().takeIf { it.isNotEmpty() && it != row.title } ?: return, true)
         val key = row.address()
-        val previous = renames[key]?.takeIf { row.continues(it.target) }
+        val previous = renames[key]?.takeIf { it.owns(row) }
         showName(key, name)
         val target = mutationRow(key) ?: return
         // A second local rename replaces the optimistic row, not the underlying session.
@@ -734,7 +741,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         act(R.string.chatsstate_rename_failed) {
             try {
                 do {
-                    if (!valid() || !canMutate() || renames[key] !== edit || mutationRow(key)?.continues(edit.target) != true) return@act
+                    if (!valid() || !canMutate() || renames[key] !== edit || !edit.owns(mutationRow(key))) return@act
                     val desired = edit.requested
                     val runtime = graph.chat.runtimeId?.takeIf { graph.chat.storedId == row.id &&
                         (graph.chat.chatProfile ?: owner.profile) == key.first }
@@ -747,7 +754,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             } finally {
                 if (renames[key] === edit && canMutate()) {
                     renames.remove(key)
-                    if (mutationRow(key)?.continues(edit.target) == true) {
+                    if (edit.owns(mutationRow(key))) {
                         showName(key, edit.confirmed)
                         if (refreshing) pageTitles[key] = edit.confirmed
                     }
@@ -855,7 +862,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
             if (body == null) return deletion?.validTarget() == true
             if (!canMutate() || (shown != null && pending[key] !== shown)) return false
             val current = mutationRow(key) ?: return removed && selected == null
-            if (rename != null) return renames[key] === rename && current.continues(rename.target)
+            if (rename != null) return renames[key] === rename && rename.owns(current)
             return selected != null && current.continues(selected) && !current.treeHistoryOnly
         }
         val path = "/api/sessions/${URLEncoder.encode(id, "UTF-8")}"
