@@ -182,7 +182,10 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
     private data class JobOrigin(val call: String, val owner: AppGraph.DrawerOwner, val epoch: Int)
     private fun origin() = graph.drawerOwner()?.let { JobOrigin(callId, it, graph.connectedEpoch) }
     private val jobOrigins = mutableMapOf<Int, JobOrigin>()
-    private val announced = mutableMapOf<Int, ServerRequest>()
+    private class Announcement(val request: ServerRequest) {
+        val reference = java.util.UUID.randomUUID().toString()
+    }
+    private val announced = mutableMapOf<Int, Announcement>()
     /** Where the last call's transcript was saved (a chat), once it is. */
     var savedSession by mutableStateOf<String?>(null)
         private set
@@ -351,7 +354,7 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
         append("(their finances, calendar, email, files, tasks, purchases, scheduling something) use start_hermes_job, which does it in the background with all your tools, and tell them you're on it. ")
         if (PhoneAgent.available) append("Hermes can also operate their phone (open apps, read the screen, tap and type): ask it with start_hermes_job. ")
         append("When a job finishes you'll get its result: sum it up out loud in a few sentences. ")
-        append("If a job asks for approval, explain what it wants to do and ask; only use answer_approval after a clear yes or no from the user. ")
+        append("For each new approval announcement explain the action and ask again. Only use answer_approval with that exact announcement reference after a fresh, clear yes or no for it. Never read the reference aloud or transfer a decision. If unsure or the tool fails, ask the user to use the on-screen approval card instead. ")
         append("When the user says goodbye or says they need nothing else, say goodbye in one short sentence and call end_call. ")
         append("For news or anything from the internet use web_search if you have it; otherwise ask Hermes to look it up with start_hermes_job.")
         if (!persona.isNullOrBlank()) append("\n\nYour personality:\n").append(persona.take(6000))
@@ -368,7 +371,8 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
             mapOf("job" to "The job's number.")))
         add(LiveProtocol.function("list_hermes_jobs", "Lists this call's jobs and how they're going.", emptyMap()))
         add(LiveProtocol.function("answer_approval", "Answers the approval a job is waiting for, only after a clear yes or no from the user.",
-            mapOf("job" to "The job's number.", "choice" to "once to approve once, deny to refuse.")))
+            mapOf("job" to "The job's number.", "announcement" to "Copy the exact announcement reference the user just decided on.",
+                "choice" to "once to approve once, deny to refuse.")))
         if (recall) add(LiveProtocol.function("recall_memory", "Searches Hermes' memory for something specific about the user.", mapOf("query" to "What to search for.")))
     }
 
@@ -531,7 +535,11 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
             // Generation ends before playback now: "speaking" lasts until the queued speech has played.
             if (m.turnComplete && state == State.Speaking) graph.scope.launch { untilPlayed(); if (state == State.Speaking) state = State.Listening }
             if (m.turnComplete && endAfterTurn) hangUpWhenPlayed()
-            m.calls.forEach { runTool(it) }
+            for (call in m.calls) {
+                // A previous tool in this batch may have suspended across a hangup or handoff.
+                if (!active || from !== socket) return@launch
+                runTool(call)
+            }
             // Google ends each connection after a while: a new one resumes the conversation before this one goes.
             if (m.goAway && handoff == null && active) {
                 android.util.Log.i("LiveCall", "goAway: handing off, resume=${handle != null}")
@@ -601,17 +609,10 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
             }
             "list_hermes_jobs" -> respond(call, "jobs" to (jobs.joinToString("\n") { "${it.n}. ${it.request.take(80)} — ${it.status}" }.ifEmpty { "No jobs yet." }))
             "answer_approval" -> {
-                val job = jobs.singleOrNull { it.n.toString() == call.args["job"] }
                 val choice = call.args["choice"]
-                val req = job?.let { announced[it.n] }
-                if (job == null || choice == null || req == null || job.status != "awaiting approval" ||
-                    !ownsApproval(job, req) || graph.requests.singleOrNull {
-                        it.binding?.runtime == job.sessionId && graph.voiceRequest(it)
-                    } !== req || !graph.answerVoice(req, choice)) {
-                    respond(call, "error" to "No matching approval and choice for that job."); return
-                }
-                announced.remove(job.n)
-                respond(call, "status" to if (choice == "deny") "denied" else "approved")
+                if (choice != null && answerApproval(call, choice)) {
+                    respond(call, "status" to if (choice == "deny") "denied" else "approved")
+                } else respond(call, "error" to "Decision not sent. Do not retry. Ask the user to use the on-screen approval card.")
             }
             "web_search" -> {
                 val r = runCatching { graph.client.rest("POST", graph.client.withProfile("/api/plugins/conduit_push/web-search"), buildJsonObject { put("query", call.args["query"].orEmpty()); put("limit", 3) }, timeoutSec = 25).obj() }.getOrNull()
@@ -713,7 +714,16 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
         return true
     }
 
-    /** Called when a server request (approval) arrives for one of this call's jobs. */
+    private fun answerApproval(call: LiveProtocol.Call, choice: String): Boolean {
+        val job = jobs.singleOrNull { it.n.toString() == call.args["job"] } ?: return false
+        val notice = announced[job.n] ?: return false
+        if (call.args["announcement"] != notice.reference || job.status != "awaiting approval" ||
+            !ownsApproval(job, notice.request)) return false
+        val only = graph.requests.singleOrNull { it.binding?.runtime == job.sessionId && graph.voiceRequest(it) }
+        if (only !== notice.request) return false
+        return graph.answerVoice(notice.request, choice) { announced.remove(job.n) }
+    }
+
     private fun ownsApproval(job: VoiceJob, request: ServerRequest): Boolean {
         val issued = jobOrigins[job.n] ?: return false
         val b = request.binding ?: return false
@@ -724,9 +734,11 @@ class LiveCall(private val graph: AppGraph, private val context: Context) {
     internal fun approvalArrived(request: ServerRequest, description: String) {
         val i = jobs.indices.singleOrNull { ownsApproval(jobs[it], request) } ?: return
         if (jobs[i].status !in setOf("working", "awaiting approval")) return
-        announced[jobs[i].n] = request
+        if (!active) return
+        val notice = Announcement(request)
+        announced[jobs[i].n] = notice
         jobs[i] = jobs[i].copy(status = "awaiting approval")
-        if (active) send(LiveProtocol.text("[Job ${jobs[i].n} needs approval] $description\nExplain it to the user and ask whether they approve.", complete = true))
+        send(LiveProtocol.text("[Job ${jobs[i].n} needs approval; announcement=${notice.reference}] $description\nExplain it to the user and ask for a new decision for this announcement.", complete = true))
     }
 }
 

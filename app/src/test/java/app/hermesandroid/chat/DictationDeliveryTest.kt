@@ -128,7 +128,9 @@ class DictationDeliveryTest {
         assertTrue(graph.requests.isEmpty())
     }
 
-    private fun voiceTool(name: String, args: String) {
+    private fun voiceTool(name: String, args: String) = voiceBatch("""{"id":"tool","name":"$name","args":$args}""")
+
+    private fun voiceBatch(calls: String) {
         val live = graph.liveCall
         val socket = graph.client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.get(graph.client)
         live.javaClass.getDeclaredField("socket").apply { isAccessible = true }.set(live, socket)
@@ -137,14 +139,21 @@ class DictationDeliveryTest {
         live.javaClass.getDeclaredMethod("setState", state.javaClass).apply { isAccessible = true }.invoke(live, state)
         live.javaClass.getDeclaredMethod("handle", String::class.java, okhttp3.WebSocket::class.java)
             .apply { isAccessible = true }.invoke(live,
-                """{"toolCall":{"functionCalls":[{"id":"tool","name":"$name","args":$args}]}}""", socket)
+                """{"toolCall":{"functionCalls":[$calls]}}""", socket)
         looper.idle()
     }
 
-    private fun voiceAnswer(args: String, expected: String? = null) {
+    private fun announcement(): String {
+        val text = frames.last { "clientContent" in it }["clientContent"]!!.jsonObject["turns"]!!.jsonArray.single()
+            .jsonObject["parts"]!!.jsonArray.single().jsonObject.str("text")!!
+        return requireNotNull(Regex("announcement=([a-zA-Z0-9-]+)").find(text)) { "Missing announcement reference" }.groupValues[1]
+    }
+
+    private fun voiceAnswer(args: String, expected: String? = null, reference: String? = announcement()) {
         val before = graph.requests.toList()
         val offset = frames.size
-        voiceTool("answer_approval", args)
+        voiceTool("answer_approval", if (reference == null) args else JsonObject(
+            Json.parseToJsonElement(args).jsonObject + ("announcement" to JsonPrimitive(reference))).toString())
         val sent = frames.drop(offset)
         val replies = sent.filter { "result" in it }
         val outcome = sent.single { "toolResponse" in it }["toolResponse"]!!.jsonObject["functionResponses"]!!
@@ -153,6 +162,7 @@ class DictationDeliveryTest {
             assertTrue(args, replies.isEmpty())
             assertEquals(before, graph.requests.toList())
             assertTrue("error" in outcome && "status" !in outcome)
+            assertTrue(outcome.str("error")!!.contains("screen"))
         } else {
             assertEquals("local", replies.single().str("id"))
             assertEquals(expected, replies.single()["result"]!!.jsonObject.str("choice"))
@@ -169,6 +179,65 @@ class DictationDeliveryTest {
         attachShared("helper", approval("foreign", "X"))
         attachShared("default", approval("local", "Y", extra))
         assertEquals(2, graph.requests.size)
+    }
+
+    private fun replaceApproval() {
+        emit("approval.cancelled", """{"profile":"default","request_ids":["Y"]}""")
+        assertEquals("foreign", graph.requests.single().id)
+        incoming("""{"id":"local","method":"approval","params":{"session_id":"R","request_id":"replacement"}}""")
+        assertEquals("replacement", chat.requests.single().params.str("request_id"))
+    }
+
+    @Test fun voiceApprovalWithoutProofCannotAnswerReplacement() {
+        voiceJob()
+        replaceApproval()
+        voiceAnswer("""{"job":"1","choice":"once"}""", reference = null)
+        voiceAnswer("""{"job":"1","choice":"deny"}""", reference = null)
+        voiceAnswer("""{"job":"1","choice":"deny","announcement":1}""", reference = null)
+        voiceAnswer("""{"job":"1","choice":"once"}""", reference = "wrong")
+        chat.answerApproval(chat.requests.single(), "deny")
+        assertEquals("deny", frames.single { it.str("id") == "local" }["result"]!!.jsonObject.str("choice"))
+    }
+
+    @Test fun voiceApprovalRequiresFreshAnnouncementEvenWithReusedFrameId() {
+        voiceJob()
+        val old = announcement()
+        replaceApproval()
+        val current = announcement()
+        assertNotEquals(old, current)
+        for (choice in listOf("once", "deny")) voiceAnswer("""{"job":"1","choice":"$choice"}""", reference = old)
+        voiceAnswer("""{"job":"1","choice":"once"}""", "once", current)
+        voiceAnswer("""{"job":"1","choice":"once"}""", reference = current)
+    }
+
+    @Test fun voiceApprovalHeldBehindCreateCannotMoveToReplacement() {
+        voiceJob()
+        val old = announcement()
+        val offset = frames.size
+        voiceBatch("""{"id":"first","name":"start_hermes_job","args":{"request":"other"}},
+            {"id":"late","name":"answer_approval","args":{"job":"1","choice":"once","announcement":"$old"}}""")
+        val held = calls("session.create").last()
+        assertEquals(2, calls("session.create").size)
+        assertFalse(frames.drop(offset).any { "toolResponse" in it })
+        replaceApproval()
+        val replacement = chat.requests.single()
+        reply(held, """{"session_id":"other","stored_session_id":"T"}""")
+        assertFalse(frames.drop(offset).any { "result" in it })
+        assertSame(replacement, chat.requests.single())
+        val outcome = frames.drop(offset).mapNotNull { it["toolResponse"]?.jsonObject?.get("functionResponses")
+            ?.jsonArray?.single()?.jsonObject }.single { it.str("id") == "late" }["response"]!!.jsonObject
+        assertTrue("error" in outcome && "status" !in outcome)
+        voiceAnswer("""{"job":"1","choice":"deny"}""", "deny")
+    }
+
+    @Test fun voiceApprovalDeclaresRequiredStringReference() {
+        val live = graph.liveCall
+        val flag = Boolean::class.javaPrimitiveType
+        val tools = live.javaClass.getDeclaredMethod("tools", flag, flag).apply { isAccessible = true }
+            .invoke(live, false, false) as JsonArray
+        val params = tools.single { it.jsonObject.str("name") == "answer_approval" }.jsonObject["parameters"]!!.jsonObject
+        assertTrue(JsonPrimitive("announcement") in params["required"]!!.jsonArray)
+        assertEquals("STRING", params["properties"]!!.jsonObject["announcement"]!!.jsonObject.str("type"))
     }
 
     @Test fun voiceApprovalRequiresNamedJobAndExplicitChoice() {
@@ -193,6 +262,9 @@ class DictationDeliveryTest {
         voiceJob()
         refuseReply = true
         voiceAnswer("""{"job":"1","choice":"deny"}""")
+        refuseReply = false
+        voiceAnswer("""{"job":"1","choice":"deny"}""")
+        assertEquals("local", chat.requests.single().id)
     }
 
     @Test fun voiceApprovalHonoursChoicesIncludingExplicitDenial() {
@@ -203,7 +275,8 @@ class DictationDeliveryTest {
 
     @Test fun voiceApprovalCannotBorrowSameRuntimeFromAnotherStoredChat() {
         voiceJob(stored = "T")
-        voiceAnswer("""{"job":"1","choice":"once"}""")
+        assertFalse(frames.any { "clientContent" in it })
+        voiceAnswer("""{"job":"1","choice":"once"}""", reference = "unannounced")
     }
 
     @Test fun voiceApprovalCannotFollowAReplacementSocketOrAmbiguousRequest() {

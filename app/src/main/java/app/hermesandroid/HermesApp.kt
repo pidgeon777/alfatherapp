@@ -622,12 +622,14 @@ class AppGraph(private val context: Context, val store: Store = Store(context), 
     internal fun voiceRequest(r: ServerRequest) = r.method == "approval" && r.binding?.profile == profile &&
         currentRequest(r) && (r.binding.opened == null || chatRequest(r))
 
-    internal fun answerVoice(r: ServerRequest, choice: String): Boolean {
+    internal fun answerVoice(r: ServerRequest, choice: String, consume: () -> Unit): Boolean {
         if (!voiceRequest(r) || choice != "once" && choice != "deny") return false
         if ("choices" in r.params) {
             val options = r.params["choices"] as? JsonArray ?: return false
             if (options.any { it !is JsonPrimitive || !it.isString } || JsonPrimitive(choice) !in options) return false
         }
+        // Spend a valid voice decision once, even if the socket refuses it. Keep the card on failure.
+        consume()
         return sendAnswer(r, kotlinx.serialization.json.buildJsonObject { put("choice", JsonPrimitive(choice)) })
     }
 
