@@ -5,6 +5,8 @@ import androidx.compose.runtime.setValue
 
 import app.hermesandroid.net.num
 import app.hermesandroid.net.str
+import app.hermesandroid.sessions.TurnStart
+import app.hermesandroid.sessions.classifyStart
 import kotlinx.serialization.json.JsonObject
 
 internal data class DeltaSlice(val text: String, val newSegment: Boolean = false)
@@ -23,6 +25,30 @@ internal class ReplyCursor {
         private set
     private val retired = ArrayDeque<String>()
     private val retiredSubmissions = ArrayDeque<String>()
+
+    // View-only candidate: a new socket has no authority to inherit attempts or uncertainty.
+    private data class Partial(val id: String?, val send: String?, val segment: Int, val end: Int, val sealed: Int)
+    private var partial: Partial? = null
+    val hasPartial get() = partial != null
+
+    fun reconnect() {
+        val saved = partial ?: Partial(turn, submission, segment, end, sealed)
+        reset()
+        partial = saved
+    }
+
+    /** A different stamped reply needs a fresh bubble even if no start was delivered. */
+    fun resumeSegment(id: String?, send: String?): Boolean {
+        val saved = partial ?: return true
+        partial = null
+        if (id != null && saved.id != null && id != saved.id ||
+            send != null && saved.send != null && send != saved.send) return false
+        if (classifyStart(saved.id, saved.send, id, send) == TurnStart.Repeat) {
+            turn = saved.id; submission = saved.send
+            segment = saved.segment; end = saved.end; sealed = saved.sealed
+        }
+        return true
+    }
 
     private fun intField(p: JsonObject, key: String): Int? =
         p.str(key)?.toIntOrNull() ?: p.num(key)?.takeIf { it == it.toInt().toDouble() }?.toInt()
@@ -44,11 +70,20 @@ internal class ReplyCursor {
         retired.remember(turn)
         retiredSubmissions.remember(submission)
         turn = null; segment = -1; end = 0; sealed = -1; gap = false
-        submission = null; uncertain = false
+        submission = null; uncertain = false; partial = null
     }
     fun start(id: String?, send: String? = null): Boolean {
         if (send != null && send in retiredSubmissions) return false
-        if (id != null && (id == turn || id in retired)) return false
+        if (id != null && id in retired) return false
+        when (classifyStart(turn, submission, id, send)) {
+            TurnStart.Conflict -> return false
+            TurnStart.Repeat -> {
+                if (turn == null) turn = id
+                if (submission == null) submission = send
+                return false
+            }
+            TurnStart.New -> Unit
+        }
         finish(); turn = id; submission = send; return true
     }
     fun acceptTerminal(p: JsonObject, running: Boolean, ambiguous: () -> Boolean): Boolean {

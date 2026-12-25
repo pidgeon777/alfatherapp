@@ -52,6 +52,8 @@ data class SessionRow(
     val hasStoredTitle: Boolean = true,
     val lastReceived: Double? = null,
     val createdAt: Double? = null,
+    // Only while showing an undated optimistic rename. copy() retains it; a parsed row never has it.
+    internal val localRename: Any? = null,
 ) {
     fun matchesDrawerTitle(query: String) = hasStoredTitle && title.contains(query, ignoreCase = true)
 }
@@ -253,8 +255,9 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                     val key = profile to id
                     if (attached != null) open.receiveTitle(title)
                     val name = Name(readablePreview(title), true)
-                    if (refreshing) pageTitles[key] = name
-                    val edit = renames[key]
+                    val target = mutationRow(key)
+                    if (refreshing && target != null) pageTitles[key] = PageTitle(target, name)
+                    val edit = renames[key]?.takeIf { it.owns(target) }
                     if (edit == null) showName(key, name) else edit.confirmed = name
                 }
                 else -> {
@@ -656,35 +659,57 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
      * Changes shown before the host has them (row id → how the row looks meanwhile, null = gone from this list). A refresh
      * that lands while one is in flight (sessions.changed fires mid-request) re-applies them instead of undoing them.
      */
-    private val pending = mutableMapOf<Pair<String, String>, (SessionRow) -> SessionRow?>()
+    private class Patch(var baseline: SessionRow, val shown: (SessionRow) -> SessionRow?, var target: SessionRow?) {
+        var valid = true
+    }
+    private val pending = mutableMapOf<Pair<String, String>, Patch>()
 
-    private val pageTitles = mutableMapOf<Pair<String, String>, Name>()
+    private class PageTitle(val target: SessionRow, val name: Name)
+    private val pageTitles = mutableMapOf<Pair<String, String>, PageTitle>()
     private fun List<SessionRow>.withPending() = mapNotNull { original ->
         val key = original.address()
-        val name = renames[key]?.requested ?: pageTitles[key]
-        val r = if (name == null) original else original.copy(title = name.title, hasStoredTitle = name.stored)
-        val f = pending[key]; if (f == null) r else f(r)
+        // Check the unmodified page, before any optimistic field can mask a replacement.
+        val pushed = pageTitles[key]?.takeIf { original.continues(it.target) }?.name
+        val rename = renames[key]?.takeIf { it.valid }
+        val name = if (rename != null && original.continues(rename.target)) {
+            rename.confirmed = pushed ?: Name(original.title, original.hasStoredTitle)
+            rename.requested
+        } else {
+            rename?.valid = false
+            pushed
+        }
+        val row = if (name == null) original else original.copy(title = name.title, hasStoredTitle = name.stored)
+        val patch = pending[key]?.takeIf { it.valid } ?: return@mapNotNull row
+        if (!original.continues(patch.baseline)) {
+            patch.valid = false
+            return@mapNotNull row
+        }
+        patch.baseline = row
+        patch.shown(row)
     }
 
-    /** Holds [shown] over refreshes until [block] is done; a later change to the same row supersedes it. */
-    private suspend fun held(id: Pair<String, String>, shown: (SessionRow) -> SessionRow?, block: suspend () -> Unit) {
-        pending[id] = shown
-        try { block() } finally { if (pending[id] === shown) pending.remove(id) }
+    private suspend fun held(id: Pair<String, String>, patch: Patch, block: suspend () -> Unit) {
+        pending.put(id, patch)?.valid = false
+        try { block() } finally { if (pending[id] === patch) pending.remove(id) }
     }
 
-    private fun SessionRow.continues(original: SessionRow) = this === original ||
-        (createdAt != null && createdAt == original.createdAt && source == original.source &&
-            address() == original.address() && !treeHistoryOnly)
+    private fun SessionRow.continues(original: SessionRow) = !treeHistoryOnly && (this === original ||
+        (createdAt == original.createdAt && source == original.source && address() == original.address() &&
+            (createdAt != null || localRename != null && localRename === original.localRename)))
+
+    private fun Patch.owns(row: SessionRow) = valid && target?.let { row.continues(it) } == true
 
     fun setPinned(row: SessionRow, pinned: Boolean) {
         if (!accepts(row)) return
         val shown = { r: SessionRow -> r.copy(pinned = pinned) }
         replace(row.address(), shown)
-        val optimistic = mutationRow(row.address()) ?: return
+        val patch = Patch(row, shown, mutationRow(row.address()) ?: return)
         act(R.string.chatsstate_pin_failed, revert = {
-            replace(row.address()) { if (it.continues(optimistic) && it.pinned == pinned) it.copy(pinned = row.pinned) else it }
+            replace(row.address()) {
+                if (patch.owns(it) && it.pinned == pinned) it.copy(pinned = patch.baseline.pinned) else it
+            }
         }) {
-            held(row.address(), shown) { mutate(row, buildJsonObject { put("pinned", pinned) }) }
+            held(row.address(), patch) { mutate(row, buildJsonObject { put("pinned", pinned) }) }
         }
     }
 
@@ -697,34 +722,37 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         val leaves = archived != (filter == Filter.Archived)
         val shown = { r: SessionRow -> if (leaves) null else r.copy(archived = archived) }
         replace(row.address(), shown)
-        val optimistic = mutationRow(row.address())
-        val restore = {
-            if (leaves && at >= 0 && sessions.none { it.address() == row.address() }) sessions.add(at.coerceAtMost(sessions.size), row)
-            else if (!leaves && optimistic != null) replace(row.address()) {
-                if (it.continues(optimistic)) it.copy(archived = row.archived) else it
+        val patch = Patch(row, shown, mutationRow(row.address()))
+        val restore: () -> Unit = restore@{
+            if (!patch.valid) return@restore
+            if (leaves && at >= 0 && sessions.none { it.address() == row.address() }) sessions.add(at.coerceAtMost(sessions.size), patch.baseline)
+            else if (!leaves) replace(row.address()) {
+                if (patch.owns(it)) it.copy(archived = patch.baseline.archived) else it
             }
         }
-        if (archived) graph.notify(tr(R.string.chatsstate_archived), undo = { if (revision == binding && canMutate()) { restore(); setArchived(row, false) } })
+        if (archived) graph.notify(tr(R.string.chatsstate_archived), undo = {
+            if (revision == binding && canMutate() && patch.valid) {
+                restore()
+                mutationRow(row.address())?.takeIf { it.continues(patch.baseline) }?.let { setArchived(it, false) }
+            }
+        })
         act(R.string.chatsstate_archive_failed, revert = restore) {
-            held(row.address(), shown) { mutate(row, buildJsonObject { put("archived", archived) }) }
-            if (valid() && !archived && filter != Filter.Archived && sessions.none { it.address() == row.address() }) refresh()
+            held(row.address(), patch) { mutate(row, buildJsonObject { put("archived", archived) }) }
+            if (patch.valid && valid() && !archived && filter != Filter.Archived && sessions.none { it.address() == row.address() }) refresh()
         }
     }
 
     private fun SessionRow.address() = (profile ?: owner.profile) to id
     private data class Name(val title: String, val stored: Boolean)
-    private class Rename(var confirmed: Name, var requested: Name, var target: SessionRow)
+    private class Rename(var confirmed: Name, var requested: Name, var target: SessionRow) {
+        var valid = true
+    }
     private val renames = mutableMapOf<Pair<String, String>, Rename>()
 
-    // Legacy rows may receive unrelated metadata while still displaying this optimistic title.
-    // This verifies the local edit only; retry authority still requires both generation stamps.
-    private fun Rename.owns(row: SessionRow?): Boolean = row != null && !row.treeHistoryOnly &&
-        (row.continues(target) || (row.createdAt == null && target.createdAt == null &&
-            row.address() == target.address() && row.source == target.source && row.delegateParentId == target.delegateParentId &&
-            row.title == requested.title && row.hasStoredTitle == requested.stored))
+    private fun Rename.owns(row: SessionRow?): Boolean = valid && row != null && row.continues(target)
 
-    private fun showName(address: Pair<String, String>, name: Name) {
-        replace(address) { it.copy(title = name.title, hasStoredTitle = name.stored) }
+    private fun showName(address: Pair<String, String>, name: Name, localRename: Any? = null) {
+        replace(address) { it.copy(title = name.title, hasStoredTitle = name.stored, localRename = localRename) }
     }
 
     fun rename(row: SessionRow, title: String) {
@@ -732,7 +760,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         val name = Name(title.trim().takeIf { it.isNotEmpty() && it != row.title } ?: return, true)
         val key = row.address()
         val previous = renames[key]?.takeIf { it.owns(row) }
-        showName(key, name)
+        showName(key, name, if (row.createdAt == null) previous?.target?.localRename ?: Any() else null)
         val target = mutationRow(key) ?: return
         // A second local rename replaces the optimistic row, not the underlying session.
         previous?.let { it.requested = name; it.target = target; return }
@@ -756,7 +784,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                     renames.remove(key)
                     if (edit.owns(mutationRow(key))) {
                         showName(key, edit.confirmed)
-                        if (refreshing) pageTitles[key] = edit.confirmed
+                        if (refreshing) pageTitles[key] = PageTitle(edit.target, edit.confirmed)
                     }
                 }
             }
@@ -834,7 +862,10 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         val before = sessions[i]
         val r = f(before)
         if (r == null) sessions.removeAt(i) else sessions[i] = r
-        deletes[id]?.takeIf { it.current === before }?.advance(if (r == null) null else sessions[i])
+        // Only this path knows the exact predecessor of a local immutable metadata copy.
+        val after = if (r == null) null else sessions[i]
+        deletes[id]?.takeIf { it.current === before }?.advance(after)
+        pending[id]?.takeIf { it.target === before }?.target = after
     }
 
     /** The helper bot a chat belongs to, when it isn't the active profile (its row says so). */
@@ -855,15 +886,15 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         val owner = row.address().first
         val key = owner to id
         val rename = if (body != null && "title" in body) renames[key] else null
-        val shown = if (rename == null) pending[key] else null
-        val selected = mutationRow(key)
-        val removed = body?.bool("archived") != null && shown != null && shown(row) == null
+        val patch = if (rename == null) pending[key] else null
+        val removed = body?.bool("archived") != null && patch != null && patch.shown(row) == null && patch.target == null
         fun permitted(): Boolean {
             if (body == null) return deletion?.validTarget() == true
-            if (!canMutate() || (shown != null && pending[key] !== shown)) return false
-            val current = mutationRow(key) ?: return removed && selected == null
+            if (!canMutate()) return false
+            val current = mutationRow(key)
             if (rename != null) return renames[key] === rename && rename.owns(current)
-            return selected != null && current.continues(selected) && !current.treeHistoryOnly
+            if (patch == null || !patch.valid || pending[key] !== patch) return false
+            return if (current == null) removed else patch.owns(current)
         }
         val path = "/api/sessions/${URLEncoder.encode(id, "UTF-8")}"
         suspend fun snapshot(): MutationStamp? {

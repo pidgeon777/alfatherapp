@@ -428,6 +428,137 @@ class DrawerSurfaceTest {
         awaitUi { (pending.get(graph.chats) as Map<*, *>).isEmpty() }
     }
 
+    @Test fun v3LegacyPinFollowsTitleDuringSnapshot() = legacyEdit(success = true)
+    @Test fun v3LegacyPinRollbackPreservesTitle() = legacyEdit(success = false)
+    @Test fun v3LegacyPinRejectsPageAfterTitle() = legacyEdit(success = false, replacement = true)
+    @Test fun v3LegacyPinRollbackAfterResponseTitle() = legacyEdit(success = false, holdPatch = true)
+    @Test fun v3LegacyRenameCannotAdoptIdenticallyNamedReplacement() = legacyEdit(success = false, rename = true, replacement = true)
+
+    private fun legacyEdit(success: Boolean, replacement: Boolean = false, holdPatch: Boolean = false, rename: Boolean = false) {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val writes = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        intercept(status = { if (it.method == "PATCH" && !success) 403 else 200 }) { req ->
+            val snapshot = req.url.encodedPath.endsWith("mutation-snapshot")
+            if (snapshot) reads.incrementAndGet()
+            if (req.method == "PATCH") writes += req
+            if (if (holdPatch) req.method == "PATCH" else snapshot) {
+                entered.countDown(); check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            }
+            when {
+                snapshot -> """{"runtime_revision":1,"runtime_generation":7,"profile":"helper","stored_session_id":"S"}"""
+                req.url.encodedPath.endsWith("/profiles/sessions") ->
+                    """{"sessions":[{"id":"S","profile":"helper","title":"Changed","model":"replacement","pinned":true}]}"""
+                else -> "{}"
+            }
+        }
+        chats.sessions.addAll(listOf(stored, other))
+        try {
+            if (rename) chats.rename(other, "Changed") else chats.setPinned(other, true)
+            awaitUi { entered.count == 0L }
+            if (rename) {
+                chats.sessions.removeAt(1)
+                chats.sessions.add(other.copy(title = "Changed", model = "replacement"))
+            } else {
+                for (title in listOf("First", "Changed")) {
+                    push("session.title", """{"session_id":"S","profile":"helper","title":"$title"}""")
+                    assertEquals(listOf(stored, other.copy(title = title, pinned = true)), chats.sessions.toList())
+                }
+                if (replacement) {
+                    chats.refresh(); awaitUi { !chats.refreshing && chats.sessions.singleOrNull()?.model == "replacement" }
+                }
+            }
+        } finally { release.countDown() }
+        awaitPatchSettled(if (rename) "title" else "pinned")
+        assertEquals(1, reads.get())
+        if (replacement) {
+            assertTrue(writes.isEmpty())
+            val fresh = chats.sessions.single { it.profile == "helper" }
+            assertEquals("replacement", fresh.model); assertEquals("Changed", fresh.title); assertEquals(!rename, fresh.pinned)
+        } else {
+            assertEquals(1, writes.size)
+            val req = writes.single()
+            assertEquals("helper", req.url.queryParameter("profile")); assertEquals("/api/sessions/S", req.url.encodedPath)
+            val buffer = okio.Buffer(); req.body!!.writeTo(buffer)
+            val body = Json.parseToJsonElement(buffer.readUtf8()).jsonObject
+            assertEquals(JsonPrimitive(true), body["pinned"]); assertEquals(JsonPrimitive(7), body["expected_generation"])
+            assertEquals(listOf(stored, other.copy(title = "Changed", pinned = success)), chats.sessions.toList())
+        }
+    }
+
+    @Test fun v3CatalogDuringPin() = catalogDuringPatch("pinned")
+    @Test fun v3CatalogDuringRename() = catalogDuringPatch("title")
+    @Test fun v3CatalogDuringArchive() = catalogDuringPatch("archived")
+    @Test fun v3CatalogDuringPinSuccess() = catalogDuringPatch("pinned", success = true)
+    @Test fun v3CatalogDuringRenameSuccess() = catalogDuringPatch("title", success = true)
+    @Test fun v3CatalogDuringArchiveSuccess() = catalogDuringPatch("archived", success = true)
+    @Test fun v3CatalogDuringLegacyPin() = catalogDuringPatch("pinned", stamp = null)
+    @Test fun v3CatalogDuringLegacyRename() = catalogDuringPatch("title", stamp = null)
+    @Test fun v3CatalogDuringLegacyArchive() = catalogDuringPatch("archived", stamp = null)
+    @Test fun v3CatalogDuringContinuousPin() = catalogDuringPatch("pinned", stamp = 10)
+    @Test fun v3CatalogDuringContinuousRename() = catalogDuringPatch("title", stamp = 10)
+    @Test fun v3CatalogDuringContinuousArchive() = catalogDuringPatch("archived", stamp = 10)
+
+    private fun catalogDuringPatch(field: String, stamp: Int? = 20, success: Boolean = false) {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val writes = java.util.concurrent.CopyOnWriteArrayList<okhttp3.Request>()
+        val pages = java.util.concurrent.atomic.AtomicInteger()
+        val continuous = stamp == 10
+        val created = if (stamp == null) "" else ",\"created_at\":$stamp"
+        val incoming = """{"id":"S","profile":"helper","title":"From page","last_active":123,"model":"fresh","message_count":6,"pinned":false$created}"""
+        val sibling = """{"id":"S","title":"Sibling","created_at":10}"""
+        intercept(status = { if (it.method == "PATCH" && !success) 403 else 200 }) { req ->
+            when {
+                req.url.encodedPath.endsWith("/profiles/sessions") -> {
+                    pages.incrementAndGet()
+                    """{"sessions":[$sibling,$incoming]}"""
+                }
+                req.method == "PATCH" -> {
+                    writes += req; entered.countDown()
+                    check(release.await(5, java.util.concurrent.TimeUnit.SECONDS)); "{}"
+                }
+                else -> "{}"
+            }
+        }
+        val target = other.copy(createdAt = if (stamp == null) null else 10.0)
+        val fresh = requireNotNull(ChatsState.rowOf(Json.parseToJsonElement(incoming).jsonObject))
+        val untouched = requireNotNull(ChatsState.rowOf(Json.parseToJsonElement(sibling).jsonObject))
+        chats.sessions.addAll(listOf(stored, target))
+        val shown = when (field) {
+            "archived" -> { chats.setArchived(target, true); null }
+            "title" -> { chats.rename(target, "Changed"); fresh.copy(title = "Changed") }
+            else -> { chats.setPinned(target, true); fresh.copy(pinned = true) }
+        }
+        val during = try {
+            awaitUi { entered.count == 0L }
+            chats.refresh(); awaitUi { !chats.refreshing && pages.get() == 1 }
+            assertNull(chats.error)
+            chats.sessions.toList()
+        } finally { release.countDown() }
+        awaitPatchSettled(field)
+        assertEquals("helper", writes.single().url.queryParameter("profile"))
+        assertEquals("/api/sessions/S", writes.single().url.encodedPath)
+        assertEquals("during PATCH", listOfNotNull(untouched, if (continuous) shown else fresh), during)
+        assertEquals("after PATCH", listOfNotNull(untouched, if (continuous && success) shown else fresh), chats.sessions.toList())
+        if (field == "archived" && success && !continuous) {
+            graph.notices.undo(requireNotNull(graph.notices.current))
+            settle()
+            assertEquals(1, writes.size)
+            assertEquals(listOf(untouched, fresh), chats.sessions.toList())
+        }
+    }
+
+    private fun awaitPatchSettled(field: String) {
+        val edits = ChatsState::class.java.getDeclaredField(if (field == "title") "renames" else "pending").apply { isAccessible = true }
+        awaitUi { (edits.get(graph.chats) as Map<*, *>).isEmpty() }
+    }
+
     @Test fun v3PatchPinStaleCodeStopsBeforeRefresh() = patchConflict(code = "stale_generation", next = "8", reads = 1)
     @Test fun v3PatchArchiveStaleCodeOverridesDetail() = patchConflict("archived", code = "stale_generation", detail = "revision_conflict", reads = 1)
     @Test fun v3PatchRejectsUnrelatedCodeDespiteDetail() = patchConflict(code = "other", detail = "revision_conflict", reads = 1)

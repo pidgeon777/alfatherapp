@@ -372,6 +372,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     internal val streamingProse get() = messages.getOrNull(current)?.text?.isNotEmpty() == true
     private val replyCursor = ReplyCursor()
     private var turnHadText = false
+    private var interruptedBubble: Long? = null
     private var nextKey = 0L
     private var viewJob = SupervisorJob(graph.scope.coroutineContext[Job])
     private val viewScope get() = CoroutineScope(graph.scope.coroutineContext + viewJob)
@@ -781,7 +782,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         historyOwner = null
         draftCwd = null; draftPick = null
         opened++
-        resetLivePanels(); replyCursor.reset()
+        resetLivePanels(); replyCursor.reset(); interruptedBubble = null
         viewJob.cancel()
         viewJob = SupervisorJob(graph.scope.coroutineContext[Job])
         creating = false
@@ -875,10 +876,17 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             attestDelegation(r)
             running = r.bool("running") ?: false
             applyInfo(info, acceptInfoUsage = confirmed)
-            replyCursor.reset()
-            turnHadText = false
+            // Only a still-open view can have a live partial. Never infer one from cached text.
+            interruptedBubble = messages.getOrNull(current)?.takeIf {
+                confirmed && turnHadText && it.role == Role.Assistant && it.text.isNotEmpty()
+            }?.key
+            if (interruptedBubble != null) replyCursor.reconnect() else {
+                replyCursor.reset(); turnHadText = false; current = -1
+            }
             if (confirmed) requestBinding()?.let { binding ->
                 if (running) graph.chats.attachedTurn(binding)?.let { turn ->
+                    // A push on this socket can precede the resume response.
+                    resumeSegment(turn.id, turn.submission)
                     replyCursor.restore(turn.id, turn.submission, turn.uncertain.value)
                 }
                 graph.adoptOpenRequests(r["open_requests"] as? JsonArray, binding)
@@ -1750,7 +1758,15 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     // ---- events ----
 
+    private fun resumeSegment(id: String?, send: String?) {
+        if (!replyCursor.resumeSegment(id, send)) {
+            interruptedBubble = null; current = -1; turnHadText = false
+        }
+    }
+
     private fun startTurn() {
+        if (replyCursor.hasPartial) replyCursor.reset()
+        interruptedBubble = null
         running = true
         turnHadText = false
         current = -1
@@ -1778,9 +1794,17 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (attachedEpoch != graph.connectedEpoch || runtimeId == null) return
         if (e.type == "sessions.changed" && e.sessionId.isEmpty()) { refreshTail(); return }
         if (e.sessionId.isEmpty() || e.sessionId != runtimeId) return
+        if (replyCursor.hasPartial && (e.type == "message.start" || e.type == "message.delta" ||
+                e.type == "message.token" || e.type == "message.interim" || e.type == "message.complete")) {
+            if ("profile_name" in p && p.str("profile_name") != pickerProfile ||
+                "profile" in p && p.str("profile") != pickerProfile ||
+                "stored_session_id" in p && p.str("stored_session_id") != storedId) return
+            resumeSegment(p.str("turn_id")?.takeIf(String::isNotBlank), p.str("submission_id")?.takeIf(String::isNotBlank))
+        }
         when (e.type) {
             "message.start" -> {
                 if (!replyCursor.start(p.str("turn_id"), p.str("submission_id"))) return
+                interruptedBubble = null
                 livePlan = contextBinding()?.takeIf {
                     !p.str("turn_id").isNullOrBlank() && p.str("display_kind").isNullOrBlank() &&
                         it.stored != null && planBaseline == (it.epoch to it.stored)
@@ -1890,7 +1914,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                             val lastAssistant = messages.lastOrNull { it.role == Role.Assistant }
                             val t = text.trim()
                             when {
-                                hadGap && active != null -> messages[current] = active.copy(text = text)
+                                active != null && (hadGap || active.key == interruptedBubble) -> messages[current] = active.copy(text = text)
                                 hadGap && lastUnpersisted != null -> {
                                     messages[lastUnpersisted] = messages[lastUnpersisted].copy(text = text)
                                     current = lastUnpersisted
@@ -1909,7 +1933,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     }
                 }
                 messages.replaceAll { if (it.role == Role.Tool && !it.done) it.copy(done = true) else it }
-                current = -1; replyCursor.finish()
+                current = -1; replyCursor.finish(); interruptedBubble = null
                 refreshTail()
                 storedId?.let(::writeCache)
             }

@@ -405,11 +405,148 @@ class DictationDeliveryTest {
     @Test @Config(qualifiers = "it") fun replayDuringEmptyRefresh() = replayAfterStart(true, reopen = true, refresh = "empty")
     @Test @Config(qualifiers = "it") fun replayDuringIdleRefresh() = replayAfterStart(false, refresh = "idle")
 
+    @Test fun reconnectCompletesOnlyTheInterruptedSegment() = reconnectPartial("same")
+    @Test fun reconnectAcceptsLegacyFullText() = reconnectPartial("legacy")
+    @Test fun reconnectKeepsEqualTextFromDifferentTurn() = reconnectPartial("other")
+    @Test fun reconnectNewStartDoesNotReuseInterruptedBubble() = reconnectPartial("start")
+    @Test fun reconnectNewTurnBeforeResumeReplyWinsOverPartial() = reconnectPartial("early")
+    @Test fun reconnectAfterRepeatedStartKeepsSegmentOffset() = reconnectPartial("replay")
+
+    private fun reconnectPartial(mode: String) {
+        stubCatalog() // No usable history response, including after reconnect.
+        connect(); attachShared("default")
+        val view = chat.opened
+        val start = """{"turn_id":"t"}"""
+        emit("message.start", start)
+        emit("message.delta", """{"turn_id":"t","segment":0,"offset":0,"text":"intro"}""")
+        emit("message.interim", """{"turn_id":"t","segment":0,"already_streamed":true}""")
+        emit("tool.start", """{"tool_id":"call","name":"lookup"}""")
+        emit("tool.complete", """{"tool_id":"call","result":"ok"}""")
+        val prefix = """{"turn_id":"t","segment":1,"offset":0,"text":"Ciao"}"""
+        emit("message.delta", prefix)
+        val partial = chat.messages.last()
+        assertEquals("Ciao", partial.text)
+        val old = chat.messages.filter { it.role in setOf(Role.Assistant, Role.Tool) }.dropLast(1)
+        assertEquals(listOf(Role.Assistant, Role.Tool), old.map { it.role })
+        graph.client.connected.value = false; looper.idle()
+        connect(epoch = 2)
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+        assertEquals(2, calls("session.resume").size)
+        if (mode == "early") {
+            emit("session.info", """{"stored_session_id":"S","running":true}""")
+            emit("message.start", """{"turn_id":"next"}""")
+        }
+        reply(calls("session.resume").last(),
+            """{"session_id":"R","resumed":"S","running":true}""")
+        assertEquals(view, chat.opened); assertTrue(chat.running)
+        if (mode == "early") {
+            emit("message.complete", """{"turn_id":"t","text":"stale"}""")
+            assertTrue(chat.running); assertEquals(partial, chat.messages.last())
+        }
+        if (mode == "start") emit("message.start", """{"turn_id":"next"}""")
+        if (mode == "replay") {
+            emit("message.start", start); emit("message.delta", prefix)
+            emit("message.delta", """{"turn_id":"t","segment":1,"offset":4,"text":" mo"}""")
+            assertEquals("Ciao mo", chat.messages.last().text)
+        }
+        val different = mode == "other" || mode == "start" || mode == "early"
+        val result = when {
+            different -> """{"turn_id":"next","text":"Ciao"}"""
+            mode == "legacy" -> """{"text":"Ciao mondo"}"""
+            else -> """{"turn_id":"t","text":"Ciao mondo","persisted_turn":{"final_assistant_row_id":42}}"""
+        }
+        emit("message.complete", result); emit("message.complete", result)
+        assertFalse(chat.running)
+        val messages = chat.messages.filter { it.role in setOf(Role.Assistant, Role.Tool) }
+        assertEquals(old, messages.take(old.size))
+        val tail = messages.drop(old.size)
+        assertEquals(if (different) listOf("Ciao", "Ciao") else listOf("Ciao mondo"), tail.map { it.text })
+        assertEquals(messages, chat.transcript.filter { it.role in setOf(Role.Assistant, Role.Tool) })
+        assertEquals(partial.key, tail.first().key)
+        if (different) assertNotEquals(partial.key, tail.last().key)
+        else if (mode != "legacy") assertEquals(42L, tail.single().rowId)
+    }
+
+    @Test fun repeatedSubmissionStart() = repeatedStart("submission_id", enrich = false)
+    @Test fun repeatedSubmissionGainsTurn() = repeatedStart("submission_id", enrich = true)
+    @Test fun repeatedTurnGainsSubmission() = repeatedStart("turn_id", enrich = true)
+
+    private fun repeatedStart(field: String, enrich: Boolean) {
+        connect(); attachShared("default")
+        val chats = graph.chats
+        val row = SessionRow("S", "Global", null, 1.0, "chat", false)
+        chats.sessions += row
+        emit("session.info", """{"stored_session_id":"S"}""")
+        emit("message.start", """{"turn_id":"prior"}""")
+        emit("message.complete", """{"text":"old"}""")
+        val first = requireNotNull(chats.reception(row))
+        chat.draft = "B"; chat.send(); looper.idle()
+        val submit = finalCalls().single()
+        reply(submit, """{"status":"streaming"}""")
+        val initial = if (field == "turn_id") """{"turn_id":"B"}""" else """{"submission_id":"s"}"""
+        emit("message.start", initial)
+        val active = requireNotNull(chats.currentTurn(row))
+        emit("message.delta", """{"text":"one"}""")
+        emit("message.complete", """{"text":"old"}""")
+        val lost = chat.statusText
+        assertTrue(active.uncertain.value)
+        val both = """{"turn_id":"B","submission_id":"s"}"""
+        emit("message.start", if (enrich) both else initial)
+        emit("message.start", initial)
+        if (enrich) {
+            emit("message.start", """{"turn_id":"X","submission_id":"s"}""")
+            emit("message.start", """{"turn_id":"B","submission_id":"x"}""")
+            emit("message.complete", """{"turn_id":"X","submission_id":"s","text":"wrong"}""")
+            emit("message.complete", """{"turn_id":"B","submission_id":"x","text":"wrong"}""")
+            assertEquals("B", active.id)
+            assertEquals("s", active.submission)
+        }
+        assertSame(active, chats.currentTurn(row))
+        assertTrue(active.uncertain.value); assertTrue(chats.isStreaming(row))
+        assertTrue(chats.indicators.ownsOutput(graph.profile, "S", active))
+        assertEquals(Stage.Ack, chats.indicators.get(graph.profile, "S").send)
+        assertTrue(chat.running); assertEquals(lost, chat.statusText)
+        assertEquals(first, chats.reception(row))
+        emit("message.delta", """{"text":" two"}""")
+        val final = if (enrich && field == "submission_id") """{"turn_id":"B"}""" else """{"submission_id":"s"}"""
+        emit("message.complete", final)
+        assertFalse(chat.running); assertNull(chats.currentTurn(row))
+        assertNull(chats.indicators.get(graph.profile, "S").send)
+        val receipt = requireNotNull(chats.reception(row))
+        assertTrue(receipt > first)
+        assertEquals(listOf("old", "one two"), chat.messages.filter { it.role == Role.Assistant }.map { it.text })
+        emit("message.start", initial); emit("message.complete", final)
+        assertFalse(chat.running); assertNull(chats.currentTurn(row))
+        assertEquals(receipt, chats.reception(row))
+        emit("message.start", """{"turn_id":"C","submission_id":"next"}""")
+        emit("message.complete", final)
+        assertTrue(chat.running); assertEquals("C", chats.currentTurn(row)?.id)
+        emit("message.complete", """{"turn_id":"C","text":"one two"}""")
+        assertFalse(chat.running); assertNull(chats.currentTurn(row))
+        assertEquals(2, chat.messages.count { it.text == "one two" })
+        assertEquals(listOf(submit), finalCalls())
+    }
+
     @Test @Config(qualifiers = "it") fun reopenRunningTextBeforeReplay() = reopenRunning(voice = false)
     @Test @Config(qualifiers = "it") fun reopenRunningVoiceBeforeReplay() = reopenRunning(voice = true)
     @Test @Config(qualifiers = "it") fun reopenRunningAfterReplayBySubmission() = reopenRunning(voice = false, alreadyLost = true)
 
-    private fun reopenRunning(voice: Boolean, alreadyLost: Boolean = false) {
+    @Test @Config(qualifiers = "it") fun reopenRunningTextAfterSnapshotError() = reopenRunning(false, refresh = "error")
+    @Test @Config(qualifiers = "it") fun reopenRunningVoiceAfterMalformedSnapshot() = reopenRunning(true, refresh = "malformed")
+    @Test @Config(qualifiers = "it") fun reopenRunningAfterMissingRuntime() = reopenRunning(false, refresh = "empty")
+    @Test @Config(qualifiers = "it") fun reopenRunningAfterReplayThenError() = reopenRunning(true, true, "error")
+
+    private fun drainOpeningCache() {
+        // The socket reply and the serial cache read are independent. Compare the transcript
+        // before/after replay only once the opening read has published on Main.
+        val io = chat.javaClass.getDeclaredField("cacheIO").apply { isAccessible = true }
+            .get(chat) as kotlinx.coroutines.CoroutineDispatcher
+        runBlocking { kotlinx.coroutines.withContext(io) { Unit } }
+        looper.idle()
+    }
+
+    private fun reopenRunning(voice: Boolean, alreadyLost: Boolean = false, refresh: String? = null) {
+        if (refresh != null) stubCatalog()
         connect(); attachShared("default")
         val chats = graph.chats
         val row = SessionRow("S", "Global", null, 1.0, "chat", false)
@@ -438,7 +575,17 @@ class DictationDeliveryTest {
         chat.open("T", "Other"); looper.idle()
         reply(calls("session.resume").last(), """{"session_id":"other","resumed":"T","running":false}""")
         assertEquals("other", chat.runtimeId)
+        if (refresh != null) {
+            answerDelayedSnapshot(refresh)
+            assertSame(active, chats.currentTurn(row))
+            assertEquals(alreadyLost, active.uncertain.value)
+            assertEquals(first, chats.reception(row))
+            assertFalse(chats.isStreaming(row))
+            assertNull(chats.running[row.id])
+        }
         chat.open("S", "Global"); looper.idle()
+        drainOpeningCache()
+        assertEquals(1, chat.messages.count { it.role == Role.Assistant && it.text == "same" })
         reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":true}""")
         assertEquals("R", chat.runtimeId)
         assertTrue(chat.running)
@@ -500,15 +647,31 @@ class DictationDeliveryTest {
         checkFresh("default", "S", "R")
     }
 
-    private fun replayAfterStart(voice: Boolean, reopen: Boolean = false, background: Boolean = false, refresh: String? = null) {
-        if (refresh != null) {
-            val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
-                val body = """{"sessions":[{"id":"S","title":"Global","last_active":1,"source":"chat"}]}"""
-                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
-                    .code(200).message("OK").body(body.toResponseBody()).build()
-            }.build()
-            graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.set(graph.client, http)
+    private fun stubCatalog() {
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val body = """{"sessions":[{"id":"S","title":"Global","last_active":1,"source":"chat"}]}"""
+            okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("OK").body(body.toResponseBody()).build()
+        }.build()
+        graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.set(graph.client, http)
+    }
+
+    private fun answerDelayedSnapshot(refresh: String) {
+        assertTrue(calls("session.active_list").isEmpty())
+        looper.idleFor(java.time.Duration.ofMillis(200))
+        val snapshot = calls("session.active_list").single()
+        when (refresh) {
+            "error" -> reply(snapshot, """{"code":-32000,"message":"offline"}""", "error")
+            "malformed" -> reply(snapshot, """{"sessions":[{"id":"R"}]}""")
+            "empty" -> reply(snapshot, """{"sessions":[]}""")
+            "idle" -> reply(snapshot, """{"sessions":[{"id":"R","session_key":"S","status":"idle"}]}""")
+            else -> error("unexpected fixture")
         }
+        reply(calls("subagent.roster").single(), """{"sessions":[]}""")
+    }
+
+    private fun replayAfterStart(voice: Boolean, reopen: Boolean = false, background: Boolean = false, refresh: String? = null) {
+        if (refresh != null) stubCatalog()
         connect(); attachShared("default")
         val chats = graph.chats
         val row = SessionRow("S", "Global", null, 1.0, "chat", false)
@@ -528,6 +691,7 @@ class DictationDeliveryTest {
         if (reopen) {
             if (!background) leave()
             attachShared("default")
+            drainOpeningCache()
         }
         if (voice) {
             sendDictation("B")
@@ -548,17 +712,7 @@ class DictationDeliveryTest {
         assertEquals(first, chats.reception(row))
         assertEquals(Stage.Waiting, chats.indicators.get(graph.profile, "S").send)
         if (refresh != null) {
-            assertTrue(calls("session.active_list").isEmpty())
-            looper.idleFor(java.time.Duration.ofMillis(200))
-            val snapshot = calls("session.active_list").single()
-            when (refresh) {
-                "error" -> reply(snapshot, """{"code":-32000,"message":"offline"}""", "error")
-                "malformed" -> reply(snapshot, """{"sessions":[{"id":"R"}]}""")
-                "empty" -> reply(snapshot, """{"sessions":[]}""")
-                "idle" -> reply(snapshot, """{"sessions":[{"id":"R","session_key":"S","status":"idle"}]}""")
-                else -> error("unexpected fixture")
-            }
-            reply(calls("subagent.roster").single(), """{"sessions":[]}""")
+            answerDelayedSnapshot(refresh)
             assertSame(active, chats.currentTurn(row))
             assertEquals(Stage.Waiting, chats.indicators.get(graph.profile, "S").send)
             assertEquals(Stage.Lost, chats.conversation(row, graph.profile, emptySet(), emptySet()).stage)

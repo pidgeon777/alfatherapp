@@ -30,6 +30,16 @@ internal class LegacyTerminals {
     }
 }
 
+internal enum class TurnStart { New, Repeat, Conflict }
+
+/** One shared identifier proves continuity only if the other does not contradict it. */
+internal fun classifyStart(turn: String?, submission: String?, id: String?, send: String?): TurnStart {
+    if ((id == null || id != turn) && (send == null || send != submission)) return TurnStart.New
+    if (turn != null && id != null && turn != id || submission != null && send != null && submission != send)
+        return TurnStart.Conflict
+    return TurnStart.Repeat
+}
+
 /** Transient evidence only. No conversation rows, history or alternate catalog. */
 internal class SessionListLive(
     private val finished: (String, String, String?) -> Unit,
@@ -84,25 +94,33 @@ internal class SessionListLive(
         streaming.clear(); receipts.clear(); turns.clear(); legacy.clear()
     }
 
-    private fun unavailable() {
+    // The push and its binding belong to the socket, not to an activity snapshot.
+    private fun Turn.keepBinding(id: String, foreignRuntime: String?) =
+        runtime != foreignRuntime && runtimes[runtime] == id &&
+            (this.id != null || submission != null || uncertain.value)
+
+    private fun unavailable(foreignRuntime: String?) {
         phases.clear(); streaming.clear()
-        // Lose the snapshot's activity, not the turn object referenced by the pending send.
-        turns.keys.retainAll(turns.filterValues { it.uncertain.value }.keys)
+        turns.keys.retainAll(turns.filter { (id, turn) -> turn.keepBinding(id, foreignRuntime) }.keys)
         runtimes.keys.retainAll(turns.values.map { it.runtime }.toSet())
     }
 
     fun active(reply: JsonElement?, at: Long, profile: String = "default", foreignRuntime: String? = null) {
         if (at != version) return
         val rows = reply.obj()?.get("sessions") as? JsonArray
-        if (rows == null) return unavailable()
+        if (rows == null) return unavailable(foreignRuntime)
         val next = mutableMapOf<String, String>()
         val mapped = mutableMapOf<String, String>()
+        val foreign = mutableSetOf<String>()
         for (value in rows) {
-            val row = value.obj() ?: return unavailable()
-            if (listOf("profile_name", "profile").any { it in row && row.wireText(it) != profile }) continue
-            val runtime = row.wireText("id") ?: return unavailable()
+            val row = value.obj() ?: return unavailable(foreignRuntime)
+            if (listOf("profile_name", "profile").any { it in row && row.wireText(it) != profile }) {
+                row.wireText("id")?.let { foreign += it }
+                continue
+            }
+            val runtime = row.wireText("id") ?: return unavailable(foreignRuntime)
             if (runtime == foreignRuntime) continue
-            val stored = row.wireText("session_key") ?: return unavailable()
+            val stored = row.wireText("session_key") ?: return unavailable(foreignRuntime)
             mapped[runtime] = stored
             val status = row.wireText("status") ?: "unknown"
             if (!next[stored].isWorking()) next[stored] = status
@@ -111,7 +129,7 @@ internal class SessionListLive(
         for ((id, turn) in turns.toMap()) {
             // Absence is not a correlated terminal. Keep routing a late reply on the original
             // socket only; explicit rebinds above and disconnects still invalidate it.
-            if (turn.uncertain.value && turn.runtime != foreignRuntime && runtimes[turn.runtime] == id) {
+            if (turn.keepBinding(id, foreignRuntime) && (turn.runtime !in foreign || mapped[turn.runtime] == id)) {
                 mapped[turn.runtime] = id
                 continue
             }
@@ -213,9 +231,22 @@ internal class SessionListLive(
                         (turnId != null && previous.id != null && previous.id != turnId) ||
                         (submission != null && previous.submission != null && previous.submission != submission)
                     if (mismatch && !start) return
-                    if (start && !mismatch && turnId != null && previous.id == turnId) return
                     if (start) {
+                        when (classifyStart(previous.id, previous.submission, turnId, submission)) {
+                            TurnStart.Conflict -> return
+                            TurnStart.Repeat -> {
+                                if (previous.runtime != runtime) return
+                                if (previous.id == null) previous.id = turnId
+                                if (previous.submission == null && submission != null) {
+                                    previous.submission = submission
+                                    onTurn(id, previous, false)
+                                }
+                                return
+                            }
+                            TurnStart.New -> Unit
+                        }
                         previous.id?.let { remember(id, "t:$it") }
+                        previous.submission?.let { remember(id, "s:$it") }
                         turns.remove(id)
                     }
                 }

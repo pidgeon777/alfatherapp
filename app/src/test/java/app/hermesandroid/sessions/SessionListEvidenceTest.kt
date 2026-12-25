@@ -20,6 +20,36 @@ class SessionListEvidenceTest {
         assertTrue(finished.isEmpty())
     }
 
+    @Test fun retainedBindingEndsOnReclaimRebindForeignAttachmentOrDisconnect() {
+        for (cause in listOf("reclaim", "rebind", "foreign", "disconnect")) {
+            snapshot("""[{"id":"r","session_key":"a","status":"working"}]""")
+            event("message.start", """{"submission_id":"$cause"}""")
+            live.active(null, live.version)
+            assertEquals(cause, live.turn("a")?.submission)
+            when (cause) {
+                "reclaim" -> event("session.reclaimed")
+                "rebind" -> snapshot("""[{"id":"r","session_key":"b","status":"working"}]""")
+                "foreign" -> live.active(null, live.version, foreignRuntime = "r")
+                "disconnect" -> live.disconnect()
+            }
+            assertNull(live.turn("a")); assertNotEquals("a", live.stored("r"))
+            event("message.complete", """{"submission_id":"$cause"}""")
+            assertTrue(finished.isEmpty())
+            live.disconnect()
+        }
+    }
+
+    @Test fun explicitForeignProfileRevokesRetainedRuntime() {
+        snapshot("""[{"id":"r","session_key":"a","status":"working"}]""")
+        event("message.start", """{"turn_id":"B"}""")
+        live.active(null, live.version)
+        assertEquals("B", live.turn("a")?.id)
+        snapshot("""[{"id":"r","session_key":"a","profile_name":"helper","status":"working"}]""")
+        assertNull(live.stored("r")); assertNull(live.turn("a"))
+        event("message.complete", """{"turn_id":"B"}""")
+        assertTrue(finished.isEmpty())
+    }
+
     @Test fun runtimeReboundCannotLeaveAnOldRowWorking() {
         snapshot("""[{"id":"r","session_key":"old","status":"working"}]""")
         event("session.info", """{"session_id":"r","stored_session_id":"new","running":true}""")
