@@ -24,6 +24,9 @@ import app.hermesandroid.ui.theme.*
     Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(6.dp)) {
         Text(stringResource(R.string.drawer_list),style=CType.title3.semibold(),color=C.colors.text)
         val options = store.conversations
+        DrawerToggle(stringResource(R.string.v3_animate), options.animateActivity) {
+            store.conversations = options.copy(animateActivity = it)
+        }
         Column(Modifier.selectableGroup(),verticalArrangement=Arrangement.spacedBy(4.dp)) {
             for (choice in ConversationView.entries) {
                 val selected = choice == options.view

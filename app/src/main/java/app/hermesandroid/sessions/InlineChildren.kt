@@ -36,7 +36,8 @@ internal fun offerDelegateProbe(tree: DelegateTree?, binding: DelegateBinding?, 
 internal data class DelegateDrawer(val tree: DelegateTree?, val roots: List<SessionRow>, val host: DelegateHost?,
     val expanded: Set<DelegateKey>, val toggle: (DelegateKey) -> Unit, val open: (DelegateKey,DelegateKey) -> Unit,
     val binding: DelegateBinding?, val runtimeNotice: Boolean, val loading: Boolean, val unavailable: Boolean,
-    val offerProbe: Boolean, val probing: Boolean, val activityOnly: Boolean, val probe: () -> Unit)
+    val offerProbe: Boolean, val probing: Boolean, val activityOnly: Boolean, val probe: () -> Unit,
+    val childItem: (DelegateKey) -> ConversationItem? = { null }, val historyOpen: Boolean = false)
 
 /** Call once per drawer, BEFORE grouping by day/project. The supplied rows are the filtered catalog, not all history. */
 @Composable internal fun rememberDelegateDrawer(graph: AppGraph, visible: List<SessionRow>): DelegateDrawer {
@@ -55,6 +56,12 @@ internal data class DelegateDrawer(val tree: DelegateTree?, val roots: List<Sess
     val tree = remember(host,visible,binding,events,roster.records) { host?.let {
         buildDelegateTree(it,visible,binding?.root,roster.records + events.values)
     } }
+    val catalog = remember(host, visible) {
+        if (host == null) emptyMap() else visible.mapNotNull { row ->
+            row.profile?.let { DelegateKey.stored(host, it, row.id) to row }
+        }.toMap()
+    }
+    val waiting by remember(graph) { derivedStateOf { graph.chats.waitingIds() } }
     // Key the entire state group, including restored values, by verified account and selected profile.
     val namespace = keyOf(host?.dashboard.orEmpty(),host?.endpoint.orEmpty(),host?.account.orEmpty(),profile)
     return key(namespace) {
@@ -78,7 +85,8 @@ internal data class DelegateDrawer(val tree: DelegateTree?, val roots: List<Sess
             host != null && activeSocket == host.dashboard && delegateActivityOnly(graph.chat.isOpen,graph.chat.runtimeId,graph.chat.storedId,graph.chat.subagents.isNotEmpty()),{ if (binding != null) {
                 probing = !probing
                 if (probing) saved[binding.root.localKey()] = true else saved.remove(binding.root.localKey())
-            } })
+            } }, childItem = { key -> catalog[key]?.let { graph.chats.drawerItem(it, graph.chats.awaiting(it, waiting)) } },
+            historyOpen = target != null)
     }
 }
 
@@ -153,7 +161,7 @@ internal fun LazyListScope.delegateChildren(row: SessionRow, drawer: DelegateDra
         val parent = t.parent.getValue(child)
         val label = t.labels[child] ?: stringResource(R.string.delegate_unnamed)
         DrawerChildRow(layout,label,level,paths.getValue(child),positions[child] == counters[parent],
-            openHistory=t.snapshotParent(child)?.let { { drawer.open(child,it) } }) {
+            openHistory=t.snapshotParent(child)?.let { { drawer.open(child,it) } }, item = drawer.childItem(child)) {
             if (child in t.children) DelegateDisclosure(label,child in drawer.expanded) { drawer.toggle(child) }
         }
     }
@@ -166,13 +174,23 @@ internal fun LazyListScope.delegateChildren(row: SessionRow, drawer: DelegateDra
     IconButton(onClick=toggle,modifier=Modifier.size(48.dp)) { Icon(if (expanded) AF.ExpandMore else AF.KeyboardArrowRight,
         stringResource(if (expanded) R.string.delegate_collapse else R.string.delegate_expand,label),tint=C.colors.secondary) }
 }
-@Composable internal fun InlineDelegateRow(label: String, level: Int, hasChildren: Boolean, expanded: Boolean, toggle: () -> Unit, open: (() -> Unit)?) {
+@Composable internal fun DelegateTitle(label: String, item: ConversationItem?) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (item?.unread == true) UnreadDot()
+        Text(label, Modifier.weight(1f), style = CType.callout, color = C.colors.text, maxLines = 2,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        if (item != null) Phase(item.primary)
+    }
+    if (item?.hasMarks == true) Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) { RowMarks(item) }
+}
+
+@Composable internal fun InlineDelegateRow(label: String, level: Int, hasChildren: Boolean, expanded: Boolean, toggle: () -> Unit, open: (() -> Unit)?, item: ConversationItem? = null) {
     Row(Modifier.fillMaxWidth().padding(start=(level.coerceIn(0,3)*10).dp),verticalAlignment=Alignment.CenterVertically) {
         if (hasChildren) DelegateDisclosure(label,expanded,toggle)
         val link = stringResource(R.string.delegate_read)
         Column(Modifier.weight(1f).then(if (open == null) Modifier else Modifier.clickable(role=Role.Button,onClickLabel=link,onClick=open))
             .heightIn(min=48.dp).padding(horizontal=12.dp,vertical=5.dp),verticalArrangement=Arrangement.Center) {
-            Text(label,style=CType.callout,color=C.colors.text)
+            DelegateTitle(label, item)
             Text(stringResource(if(open==null) R.string.delegate_info else if (level == 0) R.string.delegate_verify else R.string.delegate_level,level),style=CType.footnote,color=C.colors.secondary)
         }
     }

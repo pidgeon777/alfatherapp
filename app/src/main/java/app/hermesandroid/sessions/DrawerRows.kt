@@ -27,7 +27,8 @@ import app.hermesandroid.ui.theme.*
 
 internal data class DrawerSignals(val approval: Boolean=false,val unread: Boolean=false,val phase: String?=null,
                                 val starred: Boolean=false,val bot: String?=null,val selected: Boolean=false,
-                                val delegates: Int?=null, val lastEvent: String?=null, val model: String?=null)
+                                val delegates: Int?=null, val lastEvent: String?=null, val model: String?=null,
+                                val item: ConversationItem? = null)
 
 @Composable internal fun phaseLabel(phase: String?): String? = when(phase) {
     "working", "running" -> stringResource(R.string.drawer_working)
@@ -45,41 +46,45 @@ internal data class DrawerSignals(val approval: Boolean=false,val unread: Boolea
 }
 @Composable internal fun DrawerMetadata(row: SessionRow, appearance: DrawerAppearance, signals: DrawerSignals) {
     if (appearance.modelPhase) {
-        val phase = phaseLabel(signals.phase)?.let { label ->
+        val phase = currentLabel(signals)?.let { label ->
             if (signals.phase in setOf("finished", "failed", "stopped")) "$label · ${stringResource(if (signals.unread) R.string.drawer_unread else R.string.drawer_read)}" else label
         }
         listOfNotNull(signals.model ?: row.model, phase, signals.delegates?.let { stringResource(R.string.sheets_agents_title, it) })
             .takeIf { it.isNotEmpty() }?.let { Note(it.joinToString(" · ")) }
     }
-    if (appearance.activityCount) LastEvent(signals)
+
     if (appearance.activityCount) listOfNotNull(
         row.lastActivity?.let { stringResource(R.string.drawer_last, ago(it)) },
         row.messageCount?.let { stringResource(R.string.drawer_messages,it) },
     ).takeIf { it.isNotEmpty() }?.let { Note(it.joinToString(" · ")) }
 }
 
-@Composable private fun LastEvent(signals: DrawerSignals) {
-    when (signals.lastEvent) {
-        "tool.start", "tool.complete" -> Note(stringResource(R.string.chatscreen_tool) + " · " + stringResource(if (signals.lastEvent == "tool.start") R.string.drawer_working else R.string.progress_done))
-        "subagent.start", "subagent.complete" -> Note(stringResource(R.string.delegate_unnamed) + " · " + stringResource(if (signals.lastEvent == "subagent.start") R.string.drawer_working else R.string.progress_done))
-        "message.start" -> Note(stringResource(R.string.drawer_working))
-        "message.complete", "message.done" -> phaseLabel(signals.phase)?.let { Note(it) }
-    }
+// Last events are historical, not evidence that a tool is still running.
+@Composable private fun currentLabel(signals: DrawerSignals): String? = when {
+    signals.phase == null -> null
+    signals.item?.primary == Stage.Stream -> stringResource(R.string.v3_stream)
+    signals.item?.primary == Stage.Busy -> stringResource(R.string.v3_processing)
+    else -> phaseLabel(signals.phase)
 }
 
 @Composable private fun Signals(signals: DrawerSignals, layout: DrawerLayout, showPhase: Boolean) {
     val c=C.colors
-    if (signals.approval) Icon(AF.VerifiedUser,stringResource(R.string.chatsscreen_awaiting_approval),Modifier.size(18.dp),tint=c.attention)
+    val item = signals.item
+    if (item != null) {
+        Phase(item.primary)
+        RowMarks(item)
+    } else {
+        if (signals.approval) Icon(AF.VerifiedUser,stringResource(R.string.v3_approve),Modifier.size(18.dp),tint=c.attention)
+        if (signals.phase.isGenerating()) Phase(Stage.Busy, animate = false)
+        if (signals.starred) Icon(AF.Star,stringResource(R.string.v3_star_row),Modifier.size(14.dp),tint=c.accent)
+    }
     if (layout == DrawerLayout.Radar) {
         Note(stringResource(if (signals.unread) R.string.drawer_unread else R.string.drawer_read),if(signals.unread) c.attention else c.secondary)
-        if (showPhase) phaseLabel(signals.phase)?.let { Note(it,layout.tint) }
-    } else {
-        if (signals.unread) Icon(AF.MarkEmailUnread,stringResource(R.string.drawer_unread),Modifier.size(16.dp),tint=c.attention)
+        if (showPhase) {
+            val label = if (item?.primary == Stage.Busy) stringResource(R.string.drawer_working) else currentLabel(signals)
+            label?.let { Note(it, layout.tint) }
+        }
     }
-    if (!signals.approval && signals.phase in setOf("working","running","waiting","starting") && (layout != DrawerLayout.Radar || !showPhase)) {
-        Icon(AF.Sync,phaseLabel(signals.phase),Modifier.size(16.dp),tint=c.text)
-    }
-    if(signals.starred) Icon(AF.Star,stringResource(R.string.chatsscreen_filter_starred),Modifier.size(14.dp),tint=c.accent)
 }
 
 /**
@@ -186,20 +191,24 @@ internal data class DrawerSignals(val approval: Boolean=false,val unread: Boolea
                     else -> Unit
                 }
                 val sideData=(layout == DrawerLayout.Ledger || layout == DrawerLayout.Rail) && !large && appearance.activityCount
+                val stacked = large || signals.item?.hasMarks == true || layout == DrawerLayout.Radar
                 Column(Modifier.weight(1f).padding(vertical=4.dp)) {
-                    Text(row.title,style=if(signals.unread) CType.headline.semibold() else CType.headline,color=c.text,maxLines=if(large) 2 else 1,overflow=TextOverflow.Ellipsis)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (signals.unread) UnreadDot()
+                        Text(row.title,style=if(signals.unread) CType.headline.semibold() else CType.headline,color=c.text,maxLines=if(large) 2 else 1,overflow=TextOverflow.Ellipsis)
+                    }
                     signals.bot?.let { Note(it) }
                     if(layout != DrawerLayout.Accordion) {
                         DrawerMetadata(row,appearance.copy(activityCount=appearance.activityCount && !sideData),signals.copy(phase=signals.phase.takeUnless { layout == DrawerLayout.Radar }))
                     }
-                    if (large) Row(horizontalArrangement=Arrangement.spacedBy(6.dp),verticalAlignment=Alignment.CenterVertically) { Signals(signals,layout,appearance.modelPhase) }
+                    if (stacked) FlowRow(horizontalArrangement=Arrangement.spacedBy(6.dp),itemVerticalAlignment=Alignment.CenterVertically) { Signals(signals,layout,appearance.modelPhase) }
                 }
                 if(sideData) {
-                    LastEvent(signals)
+
                     row.lastActivity?.let { Text(ago(it),style=CType.data,color=c.secondary,maxLines=1) }
                     row.messageCount?.let { val label=stringResource(R.string.drawer_messages,it); Text("$it",Modifier.semantics { contentDescription=label },style=CType.data,color=c.text) }
                 }
-                if(!large) Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)) { Signals(signals,layout,appearance.modelPhase) }
+                if(!stacked) Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)) { Signals(signals,layout,appearance.modelPhase) }
                 if(layout == DrawerLayout.Accordion) IconButton(onClick=toggleDetail,modifier=Modifier.size(48.dp)) {
                     Icon(AF.ExpandMore,stringResource(if(expanded) R.string.drawer_close_detail else R.string.drawer_detail),Modifier.rotate(if(expanded) 180f else 0f),tint=layout.tint)
                 }

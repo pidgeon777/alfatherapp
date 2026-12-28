@@ -5,6 +5,9 @@ import app.hermesandroid.R
 import app.hermesandroid.chat.ComposerSlot
 import app.hermesandroid.chat.DictationAddress
 import app.hermesandroid.chat.LocalComposer
+import app.hermesandroid.chat.HistoryWindow
+import app.hermesandroid.chat.PromptProof
+import app.hermesandroid.chat.PromptAdmission
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -22,7 +25,7 @@ internal enum class PinMode(val label: Int) {
 
 internal enum class Stage(val label: Int) {
     Lost(R.string.v3_lost), Failed(R.string.v3_failed), Waiting(R.string.v3_sending),
-    Ack(R.string.v3_ack), Stream(R.string.v3_stream), Busy(R.string.v3_working),
+    Ack(R.string.v3_ack), Stream(R.string.v3_stream), Busy(R.string.v3_processing),
     Stopped(R.string.v3_stop), Done(R.string.v3_done), Ready(R.string.v3_ready)
 }
 
@@ -64,7 +67,7 @@ internal data class LocalSignals(
 )
 
 /** One handle per socket. Only the local draft index survives a socket change. */
-internal class ConversationIndex {
+internal class ConversationIndex(private val dispute: (String, String) -> Unit = { _, _ -> }) {
     private val texts = mutableMapOf<Pair<String, String>, MutableState<String?>>()
     private val loaded = mutableSetOf<Pair<String, String>>()
     fun missing(keys: List<Pair<String, String>>) = keys.filterNot(loaded::contains)
@@ -73,7 +76,7 @@ internal class ConversationIndex {
         for (key in keys) if (loaded.add(key)) batch[key]?.let { draft(key, it) }
     }
     fun nextSocket(): ConversationIndex {
-        val fresh = ConversationIndex()
+        val fresh = ConversationIndex(dispute)
         fresh.loaded.addAll(loaded)
         fresh.texts.putAll(texts)
         for ((key, local) in values) if (local.draft != null) {
@@ -82,17 +85,31 @@ internal class ConversationIndex {
         // A transport attempt whose socket disappeared has no verified terminal outcome.
         // Keep only its evidence, not the callback or the old runtime binding.
         for ((key, attempt) in attempts) {
-            if (attempt.runtime == null && !attempt.resolved) continue
-            fresh.attempts[key] = Attempt(null, attempt.submission, detached = true).apply { resolved = true }
+            if (attempt.endedBeforeReceipt || attempt.runtime == null && attempt.resolved == null) continue
+            fresh.attempts[key] = Attempt(null, attempt.submission, attempt.proof, attempt.admission, detached = true).apply { resolved = Stage.Lost }
             fresh.update(key) { it.copy(send = Stage.Lost) }
         }
         retire()
         return fresh
     }
     private val values = mutableStateMapOf<Pair<String, String>, LocalSignals>()
-    private class Attempt(val runtime: String?, val submission: String?, val detached: Boolean = false) {
+    private class Attempt(val runtime: String?, val submission: String?, val proof: PromptProof?,
+                          val admission: PromptAdmission?, val detached: Boolean = false) {
         var turn: SessionListLive.Turn? = null
-        var resolved = false
+        var resolved: Stage? = null
+        var endedBeforeReceipt = false
+        var latestCompletionIsOurs = false
+        fun identified(value: SessionListLive.Turn) = submission != null && submission == value.submission ||
+            value.id != null && value.id == admission?.turnId
+        fun matches(value: SessionListLive.Turn): Boolean {
+            if (admission?.invalid == true || runtime != null && runtime != value.runtime) return false
+            if (submission != null && value.submission != null && submission != value.submission) return false
+            val expected = admission?.turnId
+            if (expected != null && value.id != null && expected != value.id) return false
+            // After transport loss the next client to speak need not be this one.
+            if (expected != null || detached || resolved == Stage.Lost && admission != null) return identified(value)
+            return true
+        }
     }
     private val attempts = mutableMapOf<Pair<String, String>, Attempt>()
     private var retired = false
@@ -134,38 +151,102 @@ internal class ConversationIndex {
         val key = address.key() ?: return
         update(key) { it.copy(compressions = (it.compressions + delta).coerceAtLeast(0)) }
     }
-    fun pending(address: DictationAddress, runtime: String? = null, submission: String? = null): (Stage) -> Unit {
+    fun pending(address: DictationAddress, runtime: String? = null, submission: String? = null,
+                admission: PromptAdmission? = null): (Stage) -> Unit {
         val key = address.key()
         if (retired || key == null) return {}
-        val token = Attempt(runtime, submission)
+        // Keep the new RPC's own witness even if the previous callback was cancelled.
+        // confirms() requires its row or stamp, so an identical earlier body cannot suffice.
+        val token = Attempt(runtime, submission, admission?.proof, admission)
         attempts[key] = token
         update(key) { it.copy(send = Stage.Waiting) }
         return { stage ->
-            if (attempts[key] === token && !token.resolved) {
-                token.resolved = true
-                update(key) { it.copy(send = stage) }
+            if (attempts[key] === token && token.resolved == null) {
+                token.resolved = stage
+                // A start or terminal can precede the RPC reply. Undo a provisional
+                // association when the verified ID selects another turn.
+                if (token.turn?.let { !token.matches(it) } == true) {
+                    token.endedBeforeReceipt = false
+                    token.turn = null
+                }
+                if (token.endedBeforeReceipt && admission?.invalid != true) terminal(key.first, key.second)
+                else {
+                    // A refusal contradicts the early completion, not the fact that
+                    // we received a reply. Keep the failed attempt across detach.
+                    token.endedBeforeReceipt = false
+                    if (stage == Stage.Lost && admission?.invalid == true && token.latestCompletionIsOurs)
+                        dispute(key.first, key.second)
+                    update(key) { it.copy(send = stage) }
+                }
             }
         }
     }
+    fun proof(profile: String, id: String) = attempts[profile to id]?.takeUnless { it.endedBeforeReceipt }?.proof
+
+    enum class Confirmation { AttemptOnly, UncertainTurn }
+
+    fun confirm(profile: String, id: String, requested: PromptProof, page: HistoryWindow.Page,
+                current: SessionListLive.Turn?): Confirmation? {
+        val attempt = attempts[profile to id] ?: return null
+        if (attempt.proof !== requested || attempt.admission?.invalid == true) return null
+        val stage = summary(profile, id).send
+        val ownsUncertain = stage == Stage.Ack && current?.uncertain?.value == true && ownsOutput(profile, id, current)
+        if (!ownsUncertain && stage != Stage.Lost) return null
+        // An anonymous terminal has no shared wire ID. Only the exact bound turn and
+        // an ACK attesting the physical row can retire it, never two absent stamps.
+        if (ownsUncertain && current?.id == null && current?.submission == null &&
+            (current?.ambiguousDelivery == null || !requested.hasAttestedRow)) return null
+        // A provisional live association by order is not a stamp from our RPC.
+        if (!requested.confirms(page, attempt.admission?.turnId, attempt.submission)) return null
+        terminal(profile, id)
+        return if (ownsUncertain) Confirmation.UncertainTurn else Confirmation.AttemptOnly
+    }
+
+    fun admitsDirectTerminal(profile: String, id: String, turn: SessionListLive.Turn): Boolean {
+        val attempt = attempts[profile to id] ?: return false
+        if (attempt.runtime != turn.runtime || !attempt.matches(turn)) return false
+        if (attempt.resolved == Stage.Ack) return attempt.identified(turn)
+        // Before the RPC returns only our own stamped submit can stand in for
+        // a missing start. Ended keeps the callback for a definitive refusal.
+        return attempt.resolved == null && !attempt.endedBeforeReceipt && attempt.admission != null &&
+            attempt.submission != null && attempt.submission == turn.submission
+    }
+
     fun observe(profile: String, id: String, turn: SessionListLive.Turn, change: TurnChange) {
         val key = profile to id
         val attempt = attempts[key] ?: return
-        val identified = turn.submission != null && turn.submission == attempt.submission
-        if (attempt.runtime != null && attempt.runtime != turn.runtime) return
-        if (attempt.detached && !identified) return
-        if (turn.submission != null && attempt.submission != null && !identified) return
+        if (change == TurnChange.Ended) {
+            // A subsequent, independently admitted outcome has its own meaning.
+            // It cannot settle an invalid submit. Replays never reach this hook.
+            attempt.latestCompletionIsOurs = attempt.resolved == null && attempt.submission != null &&
+                attempt.submission == turn.submission && attempt.matches(turn)
+        }
+        if (attempt.endedBeforeReceipt || !attempt.matches(turn)) return
+        val identified = attempt.identified(turn)
         // Only a new turn may claim an untagged Dashboard send by order. Learning more
         // about an existing turn cannot acquire a later composer or dictation attempt.
         when (change) {
             TurnChange.Began -> if (attempt.turn == null || identified) attempt.turn = turn
             TurnChange.Enriched -> if (identified) attempt.turn = turn
-            TurnChange.Ended -> if (attempt.turn === turn || identified) terminal(profile, id)
+            TurnChange.Ended -> if (attempt.turn === turn || identified) {
+                // Close immediately, retaining only this callback's place until
+                // a definitive refusal or replacement. Never leave Waiting up.
+                if (attempt.resolved == null && attempt.admission != null) {
+                    // A direct completion has no Began event. Record its own stamp,
+                    // never a turn associated just by order with an untagged prompt.
+                    if (identified) {
+                        attempt.turn = turn
+                        attempt.admission.observeTerminal(turn.id)
+                    }
+                    attempt.endedBeforeReceipt = true
+                    update(key) { it.copy(send = null) }
+                } else terminal(profile, id)
+            }
         }
     }
     fun ownsOutput(profile: String, id: String, turn: SessionListLive.Turn?): Boolean {
         val attempt = attempts[profile to id] ?: return true
-        if (turn == null || turn !== attempt.turn) return false
-        return turn.submission == null || attempt.submission == null || turn.submission == attempt.submission
+        return turn != null && turn === attempt.turn && attempt.matches(turn)
     }
     fun terminal(profile: String, id: String) {
         val key = profile to id
@@ -177,12 +258,24 @@ internal class ConversationIndex {
 internal data class ConversationItem(
     val row: SessionRow, val local: LocalSignals, val stage: Stage, val model: String?,
     val received: Double?, val approval: Boolean, val unread: Boolean, val star: Boolean,
+    // `stage` describes the attempt. The socket may be producing a different answer.
+    val activity: Stage? = null,
+    val uncertainReply: Boolean = false,
 ) {
+    val primary = activity ?: stage.takeUnless { it == Stage.Busy || it == Stage.Stream } ?: Stage.Ready
+    // Stream as the attempt stage means this output owns the ACK. A different
+    // turn changes only the primary activity, leaving the independent ACK visible.
+    val delivery = local.send?.takeUnless {
+        it == primary || uncertainReply && stage == Stage.Lost || stage == Stage.Stream && it == Stage.Ack
+    }
+    val showUncertainty = uncertainReply && primary != Stage.Lost && delivery != Stage.Lost
     val time = received ?: row.lastActivity.takeUnless { row.messageCount == 0 }
     val priority = when {
+        activity == Stage.Stream || activity == Stage.Busy -> 2
+        approval -> 0
         stage == Stage.Lost || stage == Stage.Failed -> 0
-        stage == Stage.Waiting -> 1
-        stage in active || local.recording || local.transcribing > 0 || local.compressions > 0 || approval -> 2
+        stage == Stage.Waiting || stage == Stage.Ack -> 1
+        local.recording || local.transcribing > 0 || local.compressions > 0 -> 2
         local.draft != null -> 3
         else -> 4
     }
@@ -195,16 +288,22 @@ internal data class ConversationItem(
         Field.Send -> stage.ordinal
         else -> error("non-numeric field")
     }
-    companion object { private val active = setOf(Stage.Ack, Stage.Stream, Stage.Busy) }
+
 }
 
-internal fun ChatsState.conversation(row: SessionRow, profile: String, waiting: Set<String>, stars: Set<String>): ConversationItem {
+internal fun ChatsState.conversation(row: SessionRow, profile: String, waiting: Set<String>, stars: Set<String>) =
+    projectRow(row, profile, awaiting(row, waiting), isStarred(row, stars))
+
+internal fun ChatsState.projectRow(row: SessionRow, profile: String, approval: Boolean, star: Boolean): ConversationItem {
     val owner = row.profile ?: profile
     val local = indicators.summary(owner, row.id)
     val phase = phase(row)
+    val turn = if (owner == profile) currentTurn(row) else null
+    val uncertain = turn?.uncertain?.value == true
+    val owns = local.send == null || indicators.ownsOutput(owner, row.id, turn)
     val stage = when {
-        owner == profile && currentTurn(row)?.uncertain?.value == true -> Stage.Lost
-        phase.isWorking() && isStreaming(row) && indicators.ownsOutput(owner, row.id, currentTurn(row)) -> Stage.Stream
+        uncertain && owns -> Stage.Lost
+        phase.isWorking() && isStreaming(row) && owns -> Stage.Stream
         local.send != null -> local.send
         phase.isWorking() || phase == "starting" -> Stage.Busy
         phase == "finished" -> Stage.Done
@@ -212,8 +311,15 @@ internal fun ChatsState.conversation(row: SessionRow, profile: String, waiting: 
         phase == "stopped" -> Stage.Stopped
         else -> Stage.Ready
     }
+    val activity = when {
+        phase.isGenerating() -> if (isStreaming(row)) Stage.Stream else Stage.Busy
+        phase == "finished" -> Stage.Done
+        phase == "failed" -> Stage.Failed
+        phase == "stopped" -> Stage.Stopped
+        else -> null
+    }
     return ConversationItem(row, local, stage, liveModel(row), reception(row),
-        awaiting(row, waiting), isUnread(row), isStarred(row, stars))
+        approval, isUnread(row), star, activity, uncertainReply = uncertain)
 }
 
 internal fun ordered(items: List<ConversationItem>, controls: ConversationControls, options: ConversationOptions): List<ConversationItem> {

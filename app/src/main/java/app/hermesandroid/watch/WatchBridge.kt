@@ -4,10 +4,12 @@ import android.content.Context
 import android.provider.CalendarContract
 import app.hermesandroid.AppGraph
 import app.hermesandroid.R
+import app.hermesandroid.control.ActionGuard
+import app.hermesandroid.chat.SideRequest
+import app.hermesandroid.control.PhoneAgent
 import app.hermesandroid.graph
 import app.hermesandroid.net.HermesEvent
-import app.hermesandroid.net.obj
-import app.hermesandroid.net.str
+
 import app.hermesandroid.tr
 import app.hermesandroid.ui.shell.defaultProfileTitle
 import com.google.android.gms.wearable.MessageEvent
@@ -16,9 +18,11 @@ import com.google.android.gms.wearable.Wearable
 import com.google.android.gms.wearable.WearableListenerService
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -52,8 +56,8 @@ fun speakableClips(text: String, from: Int, final: Boolean): Pair<List<String>, 
 class WatchBridge(private val graph: AppGraph, private val context: Context) {
     // Sonnet 5.5 thinking high, like the assistant (the user's pick).
     private val chat = app.hermesandroid.chat.QuickChat(graph, tr(R.string.watchbridge_chat_title), reasoning = "high")
-    /** The watch wants the answer read aloud: the phone sends it in Hermes' own voice. */
-    @Volatile private var speak = false
+    private var request: SideRequest? = null
+    private var playback: kotlinx.coroutines.Job? = null
     /** Whether a question from the watch is being answered (the tile/complication show "working"). */
     @Volatile private var answering = false
     private var text = ""
@@ -64,13 +68,16 @@ class WatchBridge(private val graph: AppGraph, private val context: Context) {
 
     /** The watch's payload: JSON {q, speak} (plain text from an older watch app). */
     fun ask(node: String, payload: String) {
+        val source = SideRequest(graph)
         val o = runCatching { org.json.JSONObject(payload) }.getOrNull()
-        speak = o?.optBoolean("speak") ?: false
+        val speak = o?.optBoolean("speak") ?: false
         val question = o?.optString("q") ?: payload
         graph.scope.launch {
+            if (!source.current()) { send(node, tr(R.string.chatstate_stopped), done = true); return@launch }
+            request = source
             text = ""; lastSent = 0
-            clips?.close(); spokenUpTo = 0
-            clips = if (speak) kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED).also { voice(node, it) } else null
+            clips?.cancel(); playback?.cancel(); playback = null; spokenUpTo = 0
+            clips = if (speak) kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED).also { playback = voice(node, it) } else null
             answering = true
             // The watch reads the answer aloud on a small screen: ask for brevity, visibly.
             val control = app.hermesandroid.control.PhoneAgent.screenBlock()?.let { "\n" + app.hermesandroid.control.CONTROL_RULES + "\n" + it } ?: ""
@@ -80,7 +87,16 @@ class WatchBridge(private val graph: AppGraph, private val context: Context) {
 
     /** One turn of the watch's chat; with phone control on, steps in the reply run (confirmed by notification) and loop. */
     private suspend fun turn(node: String, message: String, steps: Int, image: ByteArray? = null) {
+        val owner = request ?: return
+        fun active() = request === owner && owner.current()
+        fun stopped() {
+            request = null; answering = false
+            clips?.cancel(); clips = null; playback?.cancel(); playback = null
+            send(node, tr(R.string.chatstate_stopped), done = true)
+        }
+        withContext(ActionGuard(::active)) {
             chat.ask(message, image, onText = { soFar, done ->
+                if (request !== owner) return@ask
                 text = soFar
                 if (!done) {
                     val now = System.currentTimeMillis()
@@ -91,22 +107,33 @@ class WatchBridge(private val graph: AppGraph, private val context: Context) {
                     if (reply.actions.isNotEmpty() && app.hermesandroid.control.PhoneAgent.available) {
                         send(node, reply.say.ifBlank { tr(R.string.watchbridge_doing_on_phone) }, done = false)
                         graph.scope.launch {
-                            val step = app.hermesandroid.control.PhoneAgent.run(reply.actions, steps, progress = { send(node, it, done = false) }) ?: return@launch
+                            val step = PhoneAgent.run(reply.actions, steps, authorized = ::active, progress = { line ->
+                                graph.scope.launch { if (active()) send(node, line, done = false) }
+                            })
+                            if (request !== owner) return@launch
+                            if (step == null || !active()) {
+                                stopped()
+                                return@launch
+                            }
                             text = ""; spokenUpTo = 0
                             turn(node, step.text, step.steps, step.shot)
                         }
                         return@ask
                     }
-                    answering = false
-                    app.hermesandroid.control.PhoneAgent.finished(reply.say.ifBlank { soFar })
+                    request = null; answering = false // keep playback cancellable through the last clip
+                    PhoneAgent.finished(reply.say.ifBlank { soFar })
                     send(node, reply.say.ifBlank { soFar }, done = true, audio = clips != null && soFar.isNotEmpty())
                     speakFrom(final = true)
                     clips?.close(); clips = null
                 }
             }, onError = { err ->
-                answering = false; clips?.close(); clips = null
+                if (request !== owner) return@ask
+                if (!active()) { stopped(); return@ask }
+                request = null; playback?.cancel(); playback = null
+                answering = false; clips?.cancel(); clips = null
                 send(node, text, done = true, error = err)
             })
+        }
     }
 
     private fun speakFrom(final: Boolean) {
@@ -118,16 +145,16 @@ class WatchBridge(private val graph: AppGraph, private val context: Context) {
 
     /** Voices the clips in order as they come, in Hermes' voice (`/api/audio/speak`, Edge Jorge today), one message
      *  each (a sentence is a few KB): the watch starts talking after the first sentence, not the whole answer. */
-    private fun voice(node: String, ch: kotlinx.coroutines.channels.ReceiveChannel<String>) = graph.scope.launch {
-        val started = System.currentTimeMillis()
-        for (clip in ch) runCatching {
-            val r = graph.client.rest("POST", "/api/audio/speak", buildJsonObject { put("text", app.hermesandroid.voice.spokenText(clip)) }, timeoutSec = 30).obj()
-            val bytes = (r?.str("data_url") ?: r?.str("dataUrl"))?.substringAfter("base64,")?.let { android.util.Base64.decode(it, android.util.Base64.DEFAULT) }
-            if (bytes != null && bytes.size <= 90_000) {
-                Wearable.getMessageClient(context).sendMessage(node, AUDIO, bytes).await()
-                android.util.Log.i("WatchBridge", "clip sent: ${bytes.size} bytes at +${System.currentTimeMillis() - started} ms")
-            }
-        }.onFailure { android.util.Log.w("WatchBridge", "audio: ${it.message}") }
+    private fun voice(node: String, ch: kotlinx.coroutines.channels.ReceiveChannel<String>): kotlinx.coroutines.Job {
+        val owner = checkNotNull(request)
+        return graph.scope.launch {
+            for (clip in ch) runCatching {
+                if (!isActive || !owner.current()) return@launch
+                val bytes = owner.speech(clip) ?: return@runCatching
+                if (!isActive || !owner.current()) return@launch
+                if (bytes.size <= 90_000) Wearable.getMessageClient(context).sendMessage(node, AUDIO, bytes).await()
+            }.onFailure { android.util.Log.w("WatchBridge", "audio: ${it.message}") }
+        }
     }
 
     private fun send(node: String, t: String, done: Boolean, error: String? = null, audio: Boolean = false) {

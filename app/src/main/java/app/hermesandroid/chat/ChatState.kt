@@ -1,7 +1,10 @@
 package app.hermesandroid.chat
 
 import app.hermesandroid.sessions.Stage
+import app.hermesandroid.sessions.ConversationIndex.Confirmation
 import app.hermesandroid.sessions.wireText
+import app.hermesandroid.sessions.matchesReplyScope
+import app.hermesandroid.sessions.compareTurn
 import app.hermesandroid.sessions.TurnRelation
 
 import android.content.Context
@@ -70,6 +73,15 @@ internal fun keepKeys(old: List<ChatMsg>, new: List<ChatMsg>): List<ChatMsg> {
     return new.map { m -> idOf(m)?.let { keys.remove(it) }?.let { m.copy(key = it) } ?: m }
 }
 
+internal fun JsonObject.confirmsAttachment(runtime: String, stored: String?, profile: String): Boolean {
+    val info = this["info"].obj()
+    return ("info" !in this || info != null) && listOfNotNull(this, info).all { data ->
+        listOf("profile", "profile_name").all { it !in data || data.wireText(it) == profile } &&
+            listOf("session_key", "resumed", "stored_session_id").all { it !in data || stored != null && data.wireText(it) == stored } &&
+            ("session_id" !in data || data.wireText("session_id") == runtime)
+    }
+}
+
 @Serializable
 data class ChatMsg(
     val key: Long,
@@ -85,6 +97,10 @@ data class ChatMsg(
     /** Durable DB row id (history); live rows are addressed by `newest_role` until reloaded. */
     val rowId: Long? = null,
     val reaction: String? = null,
+    /** A call ID is local to one assistant row. Never restore a live owner from cache. */
+    val toolRow: Long? = null,
+    @kotlinx.serialization.Transient val liveToolTurn: Long? = null,
+    @kotlinx.serialization.Transient val earlyTool: Boolean = false,
 )
 
 data class Attachment(val uri: Uri, val name: String, val mime: String, val size: Long) {
@@ -140,6 +156,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private var admission: Pair<LocalComposer,String>? = null // exact in-process retry only
     private var attachedPickTarget: PickTarget? = null
     private var attachedEpoch = -1
+    private var receiptScope: ReceiptScope? = null
+    // A reclaimed runtime can be reattached with the same SID on the same socket.
+    private var sendLifetime = Any()
+    // A sidecar may follow a rotated SID. Its runtime is still readable, but it
+    // cannot receive this composer's input on behalf of the original stored SID.
+    private var resumeContradicted = false
     private data class IndicatorKey(val host: ModelOwner,val physical: String)
     private data class LastIndicators(val model: String?,val provider: String?,val effort: String?,val amount: ContextAmount?,val agents: Int?, val generation: Long?)
     // Store no messages, goals, provider credentials or child IDs. Evict by recency; process death drops it all.
@@ -291,6 +313,11 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     var historyProgress by mutableStateOf(0L)
         private set
     private var window = HistoryWindow()
+    internal fun sendingProof(address: DictationAddress, wire: String?): PromptProof? {
+        val stored = (address.slot as? ComposerSlot.Stored)?.id ?: return null
+        if (resumeContradicted || !showing(address) || !currentSearchOwner() || historyOwner == null || attachedEpoch != graph.connectedEpoch) return null
+        return window.sending(address.owner.profile, stored, attachedEpoch, wire)
+    }
     private var olderJob: Job? = null
     private var cachedKeys = emptySet<Long>()
     private val pageLock = kotlinx.coroutines.sync.Mutex()
@@ -402,11 +429,67 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private var current by mutableStateOf(-1) // index of the assistant message receiving deltas
     internal val streamingProse get() = messages.getOrNull(current)?.text?.isNotEmpty() == true
     // A foreign-profile chat has no drawer turn. Fence its restored IDs here as well.
-    private val replyCursor = ReplyCursor { turn, submission ->
+    private val replyCursor = ReplyCursor(onIdentity = ::retainToolResults) { turn, submission ->
         requestBinding()?.let { graph.chats.admitRestored(it, turn, submission) } == true
     }
     private var turnHadText = false
     private var interruptedBubble: Long? = null
+    // View-only key. A new socket may read the tail before the resume RPC returns.
+    private var partialOwner: Pair<PromptProof, Long>? = null
+    // A verified, closed REST row can precede the remaining socket tokens and terminal.
+    private var publishedFinalKey: Long? = null
+    // The generation is local to this view. Only the displayed tool rows carry
+    // it; no auxiliary list of past turns or scans on text deltas.
+    // IDs only. Results may precede the first start after a running resume.
+    // Tool evidence fences a replay, never establishes a turn by itself.
+    private data class EarlyResult(val call: String, val turn: String?, val send: String?, val row: Long?,
+                                   val deferredAt: Long? = null) {
+        fun matches(id: String, p: JsonObject, bound: Boolean): Boolean {
+            if (call != id) return false
+            val t = p.wireText("turn_id"); val s = p.wireText("submission_id")
+            if (t == null && s == null) return deferredAt == null && (bound || turn == null && send == null)
+            return compareTurn(turn, send, t, s) == TurnRelation.Same
+        }
+    }
+    private var earlyToolResults = linkedSetOf<EarlyResult>()
+    private var toolTurn = 0L
+    private fun advanceTools(turn: String? = null, send: String? = null) {
+        toolTurn++
+        retainToolResults(turn, send)
+    }
+    private fun retainToolResults(turn: String?, send: String?) {
+        if (earlyToolResults.isEmpty()) return
+        if (turn == null && send == null) {
+            earlyToolResults.clear()
+            return
+        }
+        // An opposite-only stamp neither selects nor contradicts a TODO. Keep
+        // its key in the same bounded set until this generation attests a pair.
+        earlyToolResults = earlyToolResults.mapNotNullTo(linkedSetOf()) { result ->
+            if (result.deferredAt != null && (result.deferredAt != toolTurn || turn == null || send == null))
+                return@mapNotNullTo null
+            when (compareTurn(result.turn, result.send, turn, send)) {
+                TurnRelation.Same -> result.copy(turn = result.turn ?: turn, send = result.send ?: send, deferredAt = null)
+                TurnRelation.Unknown -> if (result.row != null && (result.turn != null || result.send != null))
+                    result.copy(deferredAt = toolTurn) else null
+                TurnRelation.Different, TurnRelation.Conflict -> null
+            }
+        }
+    }
+    private fun ChatMsg.currentTool(id: String, p: JsonObject) = role == Role.Tool && toolId == id &&
+        if (earlyTool) earlyToolResults.any { it.row == key && it.matches(id, p, replyCursor.hasIdentity) }
+        else liveToolTurn == toolTurn
+
+    private fun currentToolIndex(id: String, p: JsonObject): Int {
+        // A stamped replay owns its early row, even if a newer anonymous call
+        // reused the ID. Resolve ownership before checking whether progress applies.
+        if (earlyToolResults.isNotEmpty() && (p.wireText("turn_id") != null || p.wireText("submission_id") != null)) {
+            val owner = earlyToolResults.lastOrNull { it.row != null && it.matches(id, p, replyCursor.hasIdentity) }?.row
+            if (owner != null) return messages.indexOfLast { it.earlyTool && it.key == owner && it.toolId == id }
+        }
+        return messages.indexOfLast { it.currentTool(id, p) }
+    }
+
     private var nextKey = 0L
     private var viewJob = SupervisorJob(graph.scope.coroutineContext[Job])
     private val viewScope get() = CoroutineScope(graph.scope.coroutineContext + viewJob)
@@ -510,8 +593,18 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     }
     internal fun validDictationRuntime(a: DictationAddress, runtime: String) = if (showing(a))
         runtimeId == null || runtimeId == runtime else runtimeId != runtime
-    internal fun attachDictationRuntime(a: DictationAddress, runtime: String) {
-        if (showing(a)) { check(runtimeId == null || runtimeId == runtime); runtimeId = runtime; attachedEpoch = graph.connectedEpoch }
+    internal fun attachDictationRuntime(a: DictationAddress, runtime: String, scope: ReceiptScope) {
+        if (!showing(a)) return
+        check(runtimeId == null || runtimeId == runtime)
+        if (client.sessionAuthority && runtimeId == runtime && attachedEpoch == graph.connectedEpoch)
+            receiptScope?.let(scope::retainReference)
+        runtimeId = runtime; attachedEpoch = graph.connectedEpoch
+    }
+    internal fun attestReceiptScope(address: DictationAddress, runtime: String, scope: ReceiptScope) {
+        if (showing(address) && runtimeId == runtime && attachedEpoch == graph.connectedEpoch) {
+            receiptScope = scope
+            resumeContradicted = false // the voice lane independently checked every destination echo
+        }
     }
     internal fun acceptedDictation(
         a: DictationAddress, runtime: String, text: String, usedCouncil: CouncilChoice?, steer: Boolean, queued: Boolean,
@@ -598,14 +691,15 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     /** The agent's display name in this chat (Allfather for the default profile). */
     val agentName get() = app.hermesandroid.ui.shell.profileTitle(chatProfile ?: graph.profile)
 
-    private suspend fun rpc(method: String, params: JsonObject? = null, timeoutMs: Long = 30_000): JsonElement {
+    private suspend fun rpc(method: String, params: JsonObject? = null, timeoutMs: Long = 30_000,
+                            attempt: PromptAdmission? = null): JsonElement {
         currentCoroutineContext().ensureActive()
         val generation = opened
         check(isOpen && boundOwner == activeOwner())
         val p = chatProfile
         val scopedParams = if (p != null && params?.containsKey("profile") != true) JsonObject((params ?: JsonObject(emptyMap())) + ("profile" to JsonPrimitive(p))) else params
         val epoch=graph.connectedEpoch
-        val result = client.call(method, scopedParams, timeoutMs)
+        val result = attempt.observeReply { client.call(method, scopedParams, timeoutMs) }
         if(epoch!=graph.connectedEpoch || !currentSearchOwner()) throw kotlinx.coroutines.CancellationException("Connection changed")
         if (generation != opened || boundOwner != activeOwner()) throw kotlinx.coroutines.CancellationException("Chat changed")
         return result
@@ -661,7 +755,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     // ---- open / close ----
 
     /** [profile]: the chat's own profile when it isn't the active one (a helper bot's chat or cron run). */
-    fun open(stored: String, title: String, profile: String? = null) {
+    fun open(stored: String, title: String, profile: String? = null) = openStored(stored, title, profile, explicit = true)
+
+    private fun openStored(stored: String, title: String, profile: String?, explicit: Boolean) {
         close()
         isOpen = true
         chatProfile = profile?.takeIf { it != graph.profile }
@@ -672,7 +768,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         historyOwner = graph.drawerOwner()
         restoreComposer(); seedIndicators(stored)
         remember()
-        graph.chats.markSeen(stored)
+        // Restoring behind the initial drawer isn't a read. Sidebar reports
+        // exposure only after measurement, resume and closure of the drawer.
+        if (explicit) graph.chats.markSeen(stored) else graph.chats.markVisibleChatSeen()
         val file = cacheFile(stored)
         val openingLimit = graph.store.historyOpen.toLong()
         val generation = opened
@@ -748,7 +846,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val owner = activeOwner()
         if (isOpen && boundOwner == owner) return
         val last = memory.last(owner)
-        if (last?.id != null) open(last.id, last.title, last.profile) else openLocal(memory.localSlot(owner), null)
+        if (last?.id != null) openStored(last.id, last.title, last.profile, explicit = false)
+        else openLocal(memory.localSlot(owner), null)
     }
 
     fun leaveDevice() = close()
@@ -767,24 +866,30 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             val r = rpc("session.create", params).obj()
             if (generation != opened) return
             check(epoch == graph.connectedEpoch && currentSearchOwner()) { "Connection changed" }
-            val runtime = requireNotNull(r?.str("session_id")) { "Missing runtime session id" }
-            if (composerSlot == ComposerSlot.PendingBot) require(!r.str("stored_session_id").isNullOrBlank()) { "Missing bot session id" }
-            val stored = r.str("stored_session_id")?.takeIf(String::isNotBlank)
-            if (pendingSend != null) {
-                require(runtime.isNotBlank() && (stored != null || !client.sessionAuthority && sending?.pick==null)) { "Missing session identity" }
-                require(r["info"].obj()?.str("profile_name")?.let { it==pickerProfile }!=false)
+            val runtime = requireNotNull(r?.wireText("session_id")) { "Missing runtime session id" }
+            // Legacy Dashboard can omit the stored ID. No present echo (even
+            // in info) may contradict another one or substitute a blank.
+            val info = r["info"].obj()
+            val stored = listOfNotNull(r, info).firstNotNullOfOrNull { data ->
+                data.wireText("stored_session_id") ?: data.wireText("session_key") ?: data.wireText("resumed")
             }
+            require(r.confirmsAttachment(runtime, stored, pickerProfile))
+            val scope = ReceiptScope(r, created = true)
+            if (client.sessionAuthority) require(stored == runtime && r.wireText("stored_session_id") == runtime &&
+                info?.wireText("desktop_protocol") == "hermes-gateway-v1")
+            if (composerSlot == ComposerSlot.PendingBot) require(stored != null) { "Missing bot session id" }
             if (sending?.pick != null) {
                 require(runtime.isNotBlank() && stored != null && sending?.pick?.owner == graph.modelCatalog.owner(pickerProfile))
                 attachedPickTarget=targetFor(r,runtime,stored,pickerProfile)
             }
             indicatorKey=stored?.let { id -> graph.modelCatalog.owner(pickerProfile)?.let { IndicatorKey(it,id) } }
-            if(attachedPickTarget==null && stored!=null && (!client.sessionAuthority || r["info"].obj()?.str("desktop_protocol")=="hermes-gateway-v1")) attachedPickTarget=targetFor(r,runtime,stored,pickerProfile)
+            if (attachedPickTarget == null && stored != null && r.wireText("stored_session_id") == stored)
+                attachedPickTarget = targetFor(r, runtime, stored, pickerProfile)
             attachedEpoch=graph.connectedEpoch
             runtimeId = runtime
             // A newly created, identified session has an empty baseline without a history request.
             if (stored != null && generation == opened) planBaseline = attachedEpoch to stored
-            r.str("stored_session_id")?.let { id ->
+            stored?.let { id ->
                 if (composerSlot == ComposerSlot.PendingBot) resolveBot(id) else {
                     if (pendingSend != null) threadOwner?.let { owner -> composerSlot?.let { slot ->
                         memory.save(owner, slot, LocalComposer())
@@ -794,7 +899,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 }
             }
             attestDelegation(r)
-            if (stored != null && runtime.isNotBlank() && r.confirmsAttachment(runtime, stored, pickerProfile)) {
+            if (stored != null) {
+                receiptScope = scope
                 requestBinding()?.let { graph.chats.confirmedRuntime(it.profile, stored, runtime, epoch, r.bool("running")) }
             }
             remember(); saveComposer()
@@ -813,17 +919,24 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         threadOwner?.let { owner -> composerSlot?.let { dictationDelivery.leaving(DictationAddress(owner, it)) } }
         saveComposer()
         remember()
-        storedId?.let { id -> writeCache(id); if (boundOwner == activeOwner() && currentSearchOwner()) graph.chats.markSeen(id, chatProfile ?: graph.profile) }
+        storedId?.let { id ->
+            writeCache(id)
+            if (boundOwner == activeOwner() && currentSearchOwner()) graph.chats.markVisibleChatSeen()
+        }
         keepIndicators(); indicatorKey=null; indicatorGeneration=null; infoFresh=false; percentCached=false; cachedAgents=null; agentsKnown=false; listFlight=null; touchedDuringList=null; agentsSnapshot=false
         sessionPreparing=false; sessionPreparationFailed=false
         clearContextRead()
         priceQuestion?.answer?.complete(false); priceQuestion=null; attachedPickTarget=null; attachedEpoch=-1
+        receiptScope = null
+        resumeContradicted = false
         sendingRoute=false; admission=null
         boundOwner = null
         historyOwner = null
         draftCwd = null; draftPick = null
         opened++
         resetLivePanels(); replyCursor.reset(); interruptedBubble = null; streamRows = null
+        earlyToolResults.clear()
+        partialOwner = null; publishedFinalKey = null
         viewJob.cancel()
         viewJob = SupervisorJob(graph.scope.coroutineContext[Job])
         creating = false
@@ -834,7 +947,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         yolo = false
         showModelPicker = false
         busyMode = BusyAction.Queue
-        controlSteps = 0
+        controlSteps = 0; controlGrant = null
         asked = false
         chatProfile = null
         isOpen = false
@@ -865,21 +978,14 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         draft = ""
     }
 
-    private fun JsonObject.confirmsAttachment(runtime: String, stored: String, profile: String): Boolean {
-        val info = this["info"].obj()
-        return ("info" !in this || info != null) && listOfNotNull(this, info).all { data ->
-            listOf("profile", "profile_name").all { it !in data || data.wireText(it) == profile } &&
-                listOf("session_key", "resumed", "stored_session_id").all { it !in data || data.wireText(it) == stored } &&
-                ("session_id" !in data || data.wireText("session_id") == runtime)
-        }
-    }
-
     private suspend fun resume(stored: String) {
-        if (resumeEpoch==graph.connectedEpoch || storedId != stored || runtimeId!=null && attachedEpoch==graph.connectedEpoch) return
+        if (resumeEpoch==graph.connectedEpoch || storedId != stored ||
+            runtimeId != null && attachedEpoch == graph.connectedEpoch && !resumeContradicted) return
         val owner = graph.modelCatalog.owner(pickerProfile) ?: return
         graph.modelCatalog.load(pickerProfile)
         val epoch=graph.connectedEpoch
         if(runtimeId!=null) {
+            controlGrant = null
             livePlan = null; planBaseline = null
             pendingChild.clear(); childReceipts.clear(); tailFlight?.cancel(); tailFlight = null; refreshTail()
             keepIndicators(); cachedAgents=if(agentsKnown) subagents.count { it.status=="running" } else if (agentsSnapshot) subagents.count { it.status=="running" }.takeIf { it>0 } else cachedAgents
@@ -904,37 +1010,53 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             ).obj() ?: error("Missing session response")
             if (generation != opened || storedId != stored || epoch!=graph.connectedEpoch || !currentSearchOwner() || graph.modelCatalog.owner(pickerProfile) != owner) return
             val resumedRuntime = r.str("session_id")?.takeIf(String::isNotBlank) ?: error("Missing runtime session id")
+            val scope = ReceiptScope(r)
             val info = r["info"].obj()
             // The sidecar can follow a rotated SID. Preserve its existing attach behavior, but never
             // seed this chat's cache or auto-read against a different physical row.
             val identities = listOfNotNull(r.str("stored_session_id"), r.str("session_key"), r.str("resumed"), info?.str("stored_session_id"))
                 .filter(String::isNotBlank)
             require(r.str("stored_session_id")?.let { it==stored } != false && info?.str("profile_name")?.let { it==pickerProfile } != false)
-            val confirmed = identities.isNotEmpty() && identities.all { it == stored } &&
-                r.confirmsAttachment(resumedRuntime, stored, pickerProfile)
-            attachedPickTarget = if (confirmed && r.str("stored_session_id")==stored && (!client.sessionAuthority || info?.str("desktop_protocol")=="hermes-gateway-v1" && resumedRuntime==stored)) targetFor(r,resumedRuntime,stored,pickerProfile) else null
+            // Missing legacy identities are not a contradiction. Explicit mismatches,
+            // including nested ones, must not flush a send queued during preparation.
+            resumeContradicted = !r.confirmsAttachment(resumedRuntime, stored, pickerProfile)
+            // Canonical resume, unlike a Dashboard sidecar, cannot redirect even a plain send.
+            if (client.sessionAuthority) require(!resumeContradicted && resumedRuntime == stored &&
+                r.wireText("stored_session_id") == stored && info?.wireText("desktop_protocol") == "hermes-gateway-v1")
+            if (resumeContradicted) {
+                sessionPreparationFailed = true
+                cancelPendingSend()
+            }
+            val confirmed = identities.isNotEmpty() && !resumeContradicted
+            attachedPickTarget = if (confirmed && r.str("stored_session_id")==stored) targetFor(r,resumedRuntime,stored,pickerProfile) else null
             val nextGeneration=r["execution_generation"]?.let { (it as? JsonPrimitive)?.contentOrNull?.toLongOrNull() }
             if (indicatorGeneration != null && nextGeneration != indicatorGeneration || !confirmed) {
                 model=null; provider=null; reasoning=null; contextPercent=null; contextAmount=null; percentCached=false; cachedAgents=null
             }
             indicatorGeneration=nextGeneration; runtimeId = resumedRuntime; attachedEpoch=epoch
+            receiptScope = if (confirmed) scope else null
             indicatorKey=if(confirmed) IndicatorKey(owner,stored) else null
             attestDelegation(r)
             running = r.bool("running") ?: false
             applyInfo(info, acceptInfoUsage = confirmed)
             // Only a still-open view can have a live partial. Never infer one from cached text.
             interruptedBubble = messages.getOrNull(current)?.takeIf {
-                confirmed && turnHadText && it.role == Role.Assistant && it.text.isNotEmpty()
+                confirmed && turnHadText && it.role == Role.Assistant && it.text.isNotEmpty() &&
+                    (it.key != publishedFinalKey || running)
             }?.key
-            if (interruptedBubble != null) replyCursor.reconnect() else {
-                replyCursor.reset(); turnHadText = false; current = -1
+            if (interruptedBubble != null || confirmed && running && replyCursor.hasIdentity) {
+                replyCursor.reconnect()
+            } else {
+                advanceTools()
+                replyCursor.reset(); publishedFinalKey = null; turnHadText = false; current = -1
             }
             if (confirmed) requestBinding()?.let { binding ->
-                graph.chats.confirmedRuntime(binding.profile, stored, resumedRuntime, epoch, running, replyCursor.interruptedIdentity)
+                graph.chats.confirmedRuntime(binding.profile, stored, resumedRuntime, epoch, running,
+                    replyCursor.interruptedIdentity, replyCursor.interruptedOffset)
                 if (running) graph.chats.attachedTurn(binding)?.let { turn ->
                     // A push on this socket can precede the resume response.
                     if (resumeSegment(turn.id, turn.submission)) {
-                        replyCursor.restore(turn.id, turn.submission, turn.uncertain.value)
+                        replyCursor.restore(turn.id, turn.submission, turn.uncertain.value, turn.ambiguousDelivery)
                     }
                 }
                 graph.adoptOpenRequests(r["open_requests"] as? JsonArray, binding)
@@ -1057,11 +1179,22 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val endpoint = graph.store.baseUrl
         currentCoroutineContext().ensureActive()
         if (!sameHistory(stored, generation)) throw kotlinx.coroutines.CancellationException("Chat changed")
-        val q = window.request(older, desired)
+        val requestedWindow = window
+        val q = requestedWindow.request(older, desired)
         val profile = chatProfile ?: graph.profile
         val id = URLEncoder.encode(stored, "UTF-8")
         val path = client.withProfile("/api/sessions/$id/messages?limit=${q.limit}&offset=${q.offset}&order=latest&include_compacted=true&inline_images=false", profile)
         val pending = livePlan.takeIf { liveRefresh }
+        val index = graph.chats.indicators
+        val requestedProof = if (!older && historyOwner != null) index.proof(profile, stored) else null
+        // Queued B can already own the drawer slot before this GET. Only the
+        // witness captured with A's actual bubble can reconcile that prefix.
+        // A later GET may see B's ACK instead of A's Lost. Keep display
+        // evidence bound to the interrupted key, not B's delivery state.
+        val interruptedProof = partialOwner?.takeIf {
+            !older && historyOwner != null && (attachedEpoch != epoch || interruptedBubble == it.second) &&
+                it.second == messages.getOrNull(current)?.key
+        }?.first
         val requestedReceipts = pending?.receipts?.toMap().orEmpty()
         try {
             val response = requireNotNull(client.rest("GET", path, dashboard = graph.activeDashboard).obj())
@@ -1082,17 +1215,71 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             if (!hasOlder) pendingHistoryResults.clear()
             if (older) {
                 val known = messages.mapNotNullTo(HashSet()) { it.rowId?.let { id -> it.role to id } }
-                val calls = messages.mapNotNullTo(HashSet()) { it.toolId.takeIf(String::isNotBlank) }
-                val prepend = page.filterNot { it.role to it.rowId in known || it.toolId.isNotBlank() && it.toolId in calls }
+                val calls = messages.mapNotNullTo(HashSet()) { m -> m.toolRow?.let { it to m.toolId } }
+                val prepend = page.filterNot { it.role to it.rowId in known || it.toolRow to it.toolId in calls }
                 messages.addAll(0, prepend)
                 if (current >= 0) current += prepend.size
                 onPrepend()
             } else {
                 val streamingKey = messages.getOrNull(current)?.key
-                val merged = reconcileTail(messages.toList(), page, cachedKeys)
+                requestedWindow.latest(q, accepted, profile, stored, epoch)
+                val turn = (requestedProof ?: interruptedProof)?.let { requestBinding()?.let(graph.chats::attachedTurn) }
+                val sameUncertainty = turn != null && replyCursor.uncertainTurn(turn.id, turn.submission, turn.ambiguousDelivery)
+                val anonymousMismatch = turn != null && turn.id == null && turn.submission == null &&
+                    turn.uncertain.value && !sameUncertainty
+                val confirmation = if (requestedProof != null && graph.chats.indicators === index && !anonymousMismatch)
+                    graph.chats.confirmHistory(profile, stored, epoch, requestedProof, accepted) else null
+                // The exact proof and original bubble key establish which *local* prefix
+                // may join this page. Socket identity still requires an independent push.
+                val awaitingResume = attachedEpoch != epoch
+                // This GET can outlive A's drawer slot or lack a delivery stamp.
+                // Validate A for display only. Never retire B or infer a new turn.
+                val displayOnly = interruptedProof != null && confirmation == null && !anonymousMismatch &&
+                    graph.chats.indicators === index &&
+                    index.summary(profile, stored).send != null && pickerProfile == profile &&
+                    (awaitingResume || requestBinding() != null) && hasDictationTicket() &&
+                    interruptedProof.matchesExchange(accepted, turn?.id ?: replyCursor.interruptedIdentity?.first,
+                        turn?.submission ?: replyCursor.interruptedIdentity?.second)
+                val joined = confirmation == Confirmation.AttemptOnly || displayOnly
+                val displayProof = if (displayOnly) interruptedProof else requestedProof
+                val oldPartial = joined && streamingKey != null &&
+                    partialOwner?.let { it.first === displayProof && it.second == streamingKey } == true &&
+                    (awaitingResume || interruptedBubble == streamingKey && (!running || replyCursor.hasPartial ||
+                        turn != null && replyCursor.resumedTurn(turn.id, turn.submission)))
+                val merged = reconcileTail(messages.toList(), page, cachedKeys,
+                    separateStream = streamingKey.takeIf { joined && !oldPartial })
                 messages.clear(); messages.addAll(merged)
                 offline = false; cachedKeys = emptySet()
-                current = messages.lastIndex.takeIf { messages.lastOrNull()?.key == streamingKey } ?: -1
+                // A local queued user isn't a segment boundary. Keep the very same
+                // live prefix even if this GET doesn't yet contain the final row.
+                current = when {
+                    streamingKey == null -> -1
+                    merged.lastOrNull()?.key == streamingKey -> merged.lastIndex
+                    turnHadText || oldPartial || streamingKey == publishedFinalKey -> {
+                        val last = merged.indexOfLast { it.role != Role.User || it.rowId != null || it.toolName == STEER_MARK }
+                        val row = merged.getOrNull(last)
+                        if (row != null && row.key == streamingKey && row.role == Role.Assistant &&
+                            (row.rowId == null && turnHadText ||
+                                (oldPartial || streamingKey == publishedFinalKey) && row.rowId == accepted.ids.lastOrNull())) last
+                        else { publishedFinalKey = null; -1 }
+                    }
+                    else -> -1
+                }
+                if (oldPartial && messages.getOrNull(current)?.rowId == accepted.ids.lastOrNull()) {
+                    streamRows = null; partialOwner = null
+                    if (awaitingResume || running) {
+                        // Keep the cursor (including offsets) for reconnect, even if REST
+                        // won the race. Never synthesize a turn or a reception here.
+                        publishedFinalKey = streamingKey
+                    } else {
+                        replyCursor.reset(); interruptedBubble = null; publishedFinalKey = null
+                        current = -1; turnHadText = false
+                    }
+                }
+                if (confirmation == Confirmation.UncertainTurn && sameUncertainty) {
+                    replyCursor.finish(); running = false; current = -1; turnHadText = false
+                    interruptedBubble = null; streamRows = null; livePlan?.accepting = false
+                }
                 val scoped = accepted.resolved == stored
                 if (scoped) planBaseline = epoch to stored
                 val live = livePlan?.takeIf {
@@ -1104,6 +1291,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             }
             accepted.rows.size
         } finally {
+            requestedWindow.finished(q)
             // Late receipts may match the page that was already in flight; otherwise they get the
             // next coalesced read. A receipt submitted to this read cannot survive as deferred UI intent.
             pending?.receipts?.entries?.removeAll { (id, receipt) -> requestedReceipts[id] === receipt }
@@ -1143,7 +1331,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     (m["tool_calls"] as? JsonArray).orEmpty().mapNotNull { it.obj() }.forEach { call ->
                         val fn = call["function"].obj()
                         val toolId = call.str("id").orEmpty()
-                        out += msg(Role.Tool, "").copy(toolName = fn?.str("name").orEmpty(), toolId = toolId,
+                        out += msg(Role.Tool, "").copy(toolName = fn?.str("name").orEmpty(), toolId = toolId, toolRow = rowId,
                             args = fn?.get("arguments")?.let { if (it is JsonObject) it.toString() else (it as? JsonPrimitive)?.contentOrNull }.orEmpty(),
                             result = pendingHistoryResults.remove(toolId).orEmpty())
                     }
@@ -1171,6 +1359,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (!isOpen || boundOwner != activeOwner() || pendingSend != null || sending != null || dictationDelivery.isPendingHere()) return
         if (runtimeId == null && composerSlot == ComposerSlot.PendingBot) return // no send target yet
         if (attachments.isEmpty() && text.lowercase() in setOf("/new", "/reset")) { draft = ""; openNew(); return }
+        if (resumeContradicted && attachedEpoch == graph.connectedEpoch) {
+            graph.notify(tr(R.string.chatstate_not_sent, tr(R.string.chat_session_retry)))
+            return
+        }
         if (runtimeId==null && composerSlot==ComposerSlot.Local) {
             val fresh=ComposerSlot.Fresh(java.util.UUID.randomUUID().toString()); val owner=checkNotNull(threadOwner)
             memory.save(owner,fresh,snapshot()); memory.selectLocal(owner,fresh); composerSlot=fresh; memory.save(owner,ComposerSlot.Local,LocalComposer())
@@ -1204,25 +1396,42 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             return
         }
         val view=opened
+        val lifetime = sendLifetime
+        val runtime = runtimeId
+        val epoch = graph.connectedEpoch
         viewScope.launch {
             var receipt: ((Stage) -> Unit)? = null
             var accepted = false
             try {
                 val pick=original.pick
                 val target = if(pick != null) requireNotNull(attachedPickTarget) { "Reconnect to verify the selected route" } else null
-                fun guard() { if (pick!=null) check(sending===original && opened==view && draftPick==pick && runtimeId==target?.runtime && target?.epoch==graph.connectedEpoch && !running && graph.modelCatalog.owner(pickerProfile)==pick.owner) }
+                fun guard() {
+                    check(sending === original && opened == view && sendLifetime === lifetime &&
+                        runtime != null && runtimeId == runtime && graph.connectedEpoch == epoch)
+                    if (pick != null) check(draftPick == pick && runtime == target?.runtime && target?.epoch == epoch &&
+                        !running && graph.modelCatalog.owner(pickerProfile) == pick.owner)
+                }
                 if(pick!=null && target!=null) { guard(); require(!text.startsWith("/")) { "Use profile defaults for a slash command" }; applyPick(pick,target,{ isOpen && sending===original },::guard) }
-                val withRefs = uploadAttachments(text, files) ?: return@launch
+                val withRefs = uploadAttachments(text, files, ::guard) ?: return@launch
                 guard()
-                if (currentSearchOwner() && historyOwner != null) {
+                if (resumeContradicted) return@launch
+                fun pending(wire: String?): PromptAdmission? {
+                    if (!currentSearchOwner() || historyOwner == null) return null
                     val canonicalSubmit = client.sessionAuthority && (!running || (action ?: busyAction) == BusyAction.Queue)
                     if (canonicalSubmit && admission?.first != original) {
                         admission = original to java.util.UUID.randomUUID().toString()
                     }
-                    receipt = composerAddress()?.let { graph.chats.indicators.pending(it, runtimeId,
-                        admission?.takeIf { a -> canonicalSubmit && a.first == original }?.second) }
+                    val address = composerAddress() ?: return null
+                    val attempt = PromptAdmission(sendingProof(address, wire))
+                    receipt = graph.chats.indicators.pending(address, runtimeId,
+                        admission?.takeIf { a -> canonicalSubmit && a.first == original }?.second, attempt)
+                    return attempt
                 }
-                accepted = if (running) busySend(withRefs, action ?: busyAction) else submit(withRefs)
+                accepted = if (running) {
+                    val busy = action ?: busyAction
+                    if (busy == BusyAction.Queue) submit(withRefs, queued = true, onSubmit = { pending(null) })
+                    else { pending(null); busySend(withRefs, busy) }
+                } else submit(withRefs, onSubmit = ::pending)
             } catch (e: kotlinx.coroutines.CancellationException) { if (!isActive) throw e; addSystem(tr(R.string.chatstate_not_sent,"Connection changed"),error=true) }
             catch (e: Exception) { if (isActive) addSystem(tr(R.string.chatstate_not_sent,e.message.orEmpty()),error=true) }
             finally {
@@ -1251,71 +1460,161 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     /** Steps of phone control taken since the user's own last message (see control/PhoneAgent). */
     private var controlSteps = 0
 
+    // Permission belongs to one local RPC, not to the last assistant row or
+    // to the whole runtime. A receipt without a correlatable ID cannot grant it.
+    private class ControlGrant(val binding: ContextBinding, val submission: String?, val scope: ReceiptScope) {
+        val service = app.hermesandroid.control.ControlService.instance
+        val stopToken = app.hermesandroid.control.PhoneAgent.stopToken
+        var turn: String? = null
+        var admitted = false
+        var earlyAnswer: Pair<String?, String>? = null
+    }
+    private var controlGrant: ControlGrant? = null
+
+    private fun ControlGrant.currentOwner() = binding == contextBinding() && boundOwner == activeOwner() &&
+        stopToken === app.hermesandroid.control.PhoneAgent.stopToken &&
+        receiptScope === scope && service === app.hermesandroid.control.ControlService.instance &&
+        client.connected.value && hasDictationTicket() && !resumeContradicted && app.hermesandroid.control.PhoneAgent.available
+
+    private fun takeControlGrant(p: JsonObject): ControlGrant? {
+        val grant = controlGrant ?: return null
+        controlGrant = null
+        if (grant.earlyAnswer != null || !grant.currentOwner() || !grant.scope.accepts(p) ||
+            p["info"].obj()?.let { !grant.scope.accepts(it) } == true ||
+            !p.confirmsAttachment(grant.binding.runtime,
+                grant.binding.stored, grant.binding.owner.profile)) return null
+        val turn = p.wireText("turn_id")
+        val send = p.wireText("submission_id")
+        if ("turn_id" in p && turn == null || "submission_id" in p && send == null) return null
+        if (grant.submission != null && grant.submission != send || grant.turn != null && grant.turn != turn) return null
+        if (grant.submission == null && (turn == null || grant.admitted && grant.turn == null)) return null
+        return grant
+    }
+
     /** The reply asked for steps on the phone: run them and show Allfather where they led (confirming risky ones by notification). */
-    private fun controlStep() {
-        if (!app.hermesandroid.control.PhoneAgent.available) { answered++; return }
-        val reply = app.hermesandroid.control.parseReply(messages.lastOrNull { it.role == Role.Assistant }?.text ?: return)
+    private fun controlStep(grant: ControlGrant?, text: String?) {
+        if (grant == null || text.isNullOrBlank()) { answered++; return }
+        val reply = app.hermesandroid.control.parseReply(text)
         if (reply.actions.isEmpty()) { controlSteps = 0; app.hermesandroid.control.PhoneAgent.finished(reply.say); answered++; return }
         viewScope.launch {
-            val step = app.hermesandroid.control.PhoneAgent.run(reply.actions, controlSteps, progress = { if (isActive) statusText = it }) ?: return@launch
-            if (!isActive) return@launch
+            fun authorized() = isActive && grant.currentOwner() && controlGrant == null && !running
+            if (!authorized()) return@launch
+            val step = app.hermesandroid.control.PhoneAgent.run(reply.actions, controlSteps,
+                authorized = ::authorized, progress = { if (isActive) statusText = it }) ?: return@launch
+            if (!authorized()) return@launch
             controlSteps = step.steps
             statusText = null
-            submit(step.text, control = true, image = step.shot)
+            submit(step.text, followUp = grant, image = step.shot)
         }
     }
 
-    /** `control`: a follow-up of phone control (not the user's words): it keeps the step count; `image`, its capture. */
-    private suspend fun submit(text: String, queued: Boolean = false, control: Boolean = false, image: ByteArray? = null): Boolean {
+    /** A phone-control follow-up keeps the step count and the original binding through upload. */
+    private suspend fun submit(text: String, queued: Boolean = false, followUp: ControlGrant? = null, image: ByteArray? = null,
+                               onSubmit: ((String) -> PromptAdmission?)? = null): Boolean {
+        val control = followUp != null
+        if (resumeContradicted) return false
         val generation = opened
         val sid = runtimeId ?: return false
-        if (!control) controlSteps = 0
+        if (!control && !queued) { controlSteps = 0; controlGrant = null }
+        val localControl = !queued && (control || onSubmit != null) && app.hermesandroid.control.PhoneAgent.available
         // With phone control on, the user's words go with the rules and the screen; the bubble shows only the words.
         // Hermes' titler skips a leading <system-reminder> block, so a new chat is named after the words, not the rules.
         // The council's rules go first so the chat list's preview can tell the two apart (ChatsState.readablePreview).
         val rules = buildList {
             if (!control && council) { add(COUNCIL_RULES); council = false }
-            if (!control && app.hermesandroid.control.PhoneAgent.available)
+            if (!control && localControl && hasDictationTicket())
                 add(app.hermesandroid.control.CONTROL_RULES + "\n" + (app.hermesandroid.control.PhoneAgent.screenBlock() ?: ""))
         }
         val wire = if (rules.isEmpty()) text else "<system-reminder>\n" + rules.joinToString("\n") + "\n</system-reminder>\n" + text
         // A control follow-up (result + new screen) isn't the user's: no bubble, and stored hidden so a reload skips it too.
         if (generation != opened) return false
-        if (!control) messages += msg(Role.User, text).copy(time = System.currentTimeMillis())
+        val attempt = onSubmit?.invoke(wire) ?: PromptAdmission(null)
+        val provisional = if (control) null else msg(Role.User, text).copy(time = System.currentTimeMillis())
+        if (provisional != null) messages += provisional
         if (!queued) startTurn()
         if (!queued) viewScope.launch {
             app.hermesandroid.push.Progress.begin(context, graph.push, listOfNotNull(sid, storedId), title, storedId, chatProfile ?: graph.profile, app.hermesandroid.push.dashboardUuid(graph.store.activeId))
         }
+        var grant: ControlGrant? = null
         try {
-            image?.let { rpc("image.attach_bytes", app.hermesandroid.control.PhoneAgent.shotParams(sid, it), timeoutMs = 60_000) }
+            if (followUp != null) {
+                check(followUp.currentOwner() && controlGrant == null)
+                image?.let { rpc("image.attach_bytes", app.hermesandroid.control.PhoneAgent.shotParams(sid, it), timeoutMs = 60_000) }
+                if (!followUp.currentOwner() || controlGrant != null) {
+                    if (receiptScope === followUp.scope && controlGrant == null) running = false
+                    return false
+                }
+            }
             val pick=sending?.pick
             if (pick!=null) check(graph.modelCatalog.owner(pickerProfile)==pick.owner && graph.connectedEpoch==attachedPickTarget?.epoch)
-            val receipt=rpc(
-                "prompt.submit",
-                buildJsonObject { put("session_id", sid); put("text", wire)
-                    if (client.sessionAuthority) { val input=sending; val id=admission?.takeIf { it.first==input }?.second ?: java.util.UUID.randomUUID().toString(); if(input!=null) admission=input to id; put("submission_id",id) }
-                    if (queued) put("queued", true); if (control) put("display_kind", "hidden") },
-                timeoutMs = 180_000,
-            )
-            if(pick!=null || client.sessionAuthority) check(acceptedFirstPrompt(receipt.obj(),sid,client.sessionAuthority)) { "Unverified send receipt; check the chat before retrying" }
+            val params = buildJsonObject {
+                put("session_id", sid); put("text", wire)
+                if (client.sessionAuthority) {
+                    val input = sending.takeUnless { control }
+                    val id = admission?.takeIf { it.first == input }?.second ?: java.util.UUID.randomUUID().toString()
+                    if (input != null) admission = input to id
+                    put("submission_id", id)
+                }
+                if (queued) put("queued", true); if (control) put("display_kind", "hidden")
+            }
+            val scope = receiptScope
+            val canonical = client.sessionAuthority
+            val firstReference = scope?.beginSubmit() == true && canonical && !queued && !control &&
+                attachedPickTarget?.canonical == true && sid == storedId
+            grant = if (localControl && scope != null && hasDictationTicket()) contextBinding()?.let {
+                ControlGrant(it, params.wireText("submission_id"), scope).also { permission -> controlGrant = permission }
+            } else null
+            val stored = storedId
+            val profile = pickerProfile
+            val ack = rpc("prompt.submit", params, timeoutMs = 180_000, attempt = attempt).obj()
+            if (pick != null || canonical || ack?.containsKey("status") == true) {
+                check(acceptedFirstPrompt(ack, sid, canonical)) { "Unverified send receipt; check the chat before retrying" }
+            }
+            check(sid == runtimeId && stored == storedId && profile == pickerProfile &&
+                attempt.acknowledge(sid, stored, profile, ack, params.wireText("submission_id"), scope,
+                    firstReference = firstReference && ack?.wireText("admission_id") != null)) {
+                "Unverified send receipt; check the chat before retrying"
+            }
+            if (grant != null && controlGrant === grant && grant.currentOwner() && ack != null &&
+                grant.scope.accepts(ack) && ack["ref"].obj()?.let { grant.scope.accepts(it) } != false &&
+                ack.wireText("status") in setOf("started", "streaming", "accepted", "ok") &&
+                (grant.submission == null || ack.wireText("submission_id") == grant.submission)) {
+                grant.turn = attempt.turnId
+                grant.admitted = grant.submission != null || ack.wireText("turn_id") != null
+                val early = grant.earlyAnswer
+                if (early != null) {
+                    controlGrant = null
+                    if (grant.admitted && !running && (grant.turn == null || grant.turn == early.first))
+                        controlStep(grant, early.second)
+                }
+            }
             viewScope.launch { reportSurface(text) }
             return true
         } catch (e: RpcException) {
             if (generation != opened) return false
-            running = false
+            if (!queued) running = false
             if (e.message?.contains("SESSION_NOT_OWNED") == true || e.message?.contains("not owned", true) == true) {
                 takeoverOffered = true
-                addSystem(tr(R.string.chatstate_open_elsewhere), error = true)
+                addSystem(tr(R.string.chatstate_open_elsewhere), error = true, preserveSegment = queued)
             } else {
-                addSystem(tr(R.string.chatstate_not_sent, e.message.toString()), error = true)
+                addSystem(tr(R.string.chatstate_not_sent, e.message.toString()), error = true, preserveSegment = queued)
             }
         } catch (e: Exception) {
             if (generation != opened) return false
-            running = false
+            if (!queued) running = false
             // An unanswered RPC may already have reached the server. Keep the composer, never auto-replay it.
-            addSystem(tr(R.string.chatstate_not_sent, e.message.toString()), error = true)
+            addSystem(tr(R.string.chatstate_not_sent, e.message.toString()), error = true, preserveSegment = queued)
+        } finally {
+            if (grant != null && controlGrant === grant && !grant.admitted) controlGrant = null
         }
-        if (!control) messages.indexOfLast { it.role == Role.User && it.text == text }.takeIf { it >= 0 }?.let(messages::removeAt)
+        // A refresh may already have promoted this key to a physical row. Never undo
+        // that row (or another identical prompt) on a late failure of the local RPC.
+        if (provisional != null) messages.indexOfFirst {
+            it.key == provisional.key && it.role == Role.User && it.rowId == null
+        }.takeIf { it >= 0 }?.let { removed ->
+            messages.removeAt(removed)
+            if (current > removed) current--
+        }
         return false
     }
 
@@ -1323,7 +1622,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         val sid = runtimeId ?: return false
         try {
             when (action) {
-                BusyAction.Queue -> return submit(text, queued = true)
+                BusyAction.Queue -> error("Queue uses prompt.submit")
                 BusyAction.Steer -> {
                     // Reserve its position before sending. A REST echo can arrive before the RPC reply.
                     val local = msg(Role.User, text).copy(time = System.currentTimeMillis(), toolName = STEER_MARK)
@@ -1365,6 +1664,10 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     fun stop() {
         val sid = runtimeId ?: return
+        // The suspended follow-up owns a grant even after takeControlGrant
+        // has removed it from the slot. Revoke both before interrupting.
+        controlGrant = null
+        app.hermesandroid.control.PhoneAgent.stop(context)
         viewScope.launch { runCatching { rpc("session.interrupt", buildJsonObject { put("session_id", sid) }) } }
     }
 
@@ -1431,11 +1734,16 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
         return (listOf(text) + refs).filter { it.isNotBlank() }.joinToString("\n")
     }
-    private suspend fun uploadAttachments(text: String, files: List<Attachment>): String? {
+    private suspend fun uploadAttachments(text: String, files: List<Attachment>, guard: () -> Unit): String? {
         if (files.isEmpty()) return text
         val sid = runtimeId ?: return null
         statusText = tr(R.string.chatstate_uploading)
-        return try { stageAttachments(text, files, sid, ::rpc) } catch (e: Exception) {
+        return try {
+            stageAttachments(text, files, sid) { method, params, timeout ->
+                guard()
+                rpc(method, params, timeout).also { guard() }
+            }
+        } catch (e: Exception) {
             if (currentCoroutineContext().isActive) addSystem(tr(R.string.chatstate_upload_failed, e.message.toString()), error = true)
             null
         } finally { if (currentCoroutineContext().isActive) statusText = null }
@@ -1809,7 +2117,15 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private fun resumeSegment(id: String?, send: String?): Boolean {
         when (replyCursor.resumeSegment(id, send)) {
             TurnRelation.Conflict -> return false
-            TurnRelation.Different -> { interruptedBubble = null; current = -1; turnHadText = false }
+            TurnRelation.Different -> {
+                advanceTools()
+                interruptedBubble = null; publishedFinalKey = null; current = -1; turnHadText = false
+            }
+            TurnRelation.Same -> publishedFinalKey?.let { key ->
+                // An anonymous fragment may have opened a separate, unowned bubble.
+                // Only this first matching stamp can select the closed segment again.
+                if (messages.getOrNull(current)?.key != key) current = messages.indexOfLast { it.key == key }
+            }
             else -> Unit
         }
         return true
@@ -1817,7 +2133,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
 
     private fun startTurn() {
         if (replyCursor.hasPartial) replyCursor.reset()
-        interruptedBubble = null
+        interruptedBubble = null; publishedFinalKey = null
         running = true
         turnHadText = false
         current = -1
@@ -1836,17 +2152,44 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         if (value != BOT_CHAT_TITLE) title = app.hermesandroid.sessions.ChatsState.readablePreview(value)
     }
 
+    internal fun runtimeRebound(profile: String, stored: String, runtime: String, epoch: Int) {
+        dictationDelivery.rebound(profile, stored, runtime, epoch)
+        if (isOpen && boundOwner == activeOwner() && attachedEpoch == epoch && runtimeId == runtime &&
+            pickerProfile == profile && storedId != stored) revokeAttachment()
+    }
+
+    // A suspended send or control batch holds its own grant. Retire the entire
+    // attachment even if the same runtime is later restored on this socket.
+    private fun revokeAttachment() {
+        sendLifetime = Any()
+        earlyToolResults.clear()
+        runtimeId = null; attachedEpoch = -1; receiptScope = null; controlGrant = null
+        attachedPickTarget = null; indicatorKey = null; infoFresh = false; clearContextRead()
+        sessionPreparationFailed = true; running = false; statusText = null
+        replyCursor.reset(); current = -1; interruptedBubble = null; publishedFinalKey = null
+        partialOwner = null; turnHadText = false; livePlan = null
+        cancelPendingSend()
+    }
+
     private fun onEvent(e: HermesEvent) {
         val p = e.payload
+        // A voice lane belongs to its original address, not necessarily this view.
+        if (e.type == "session.reclaimed") dictationDelivery.reclaimed(p.wireText("session_id") ?: e.sessionId, p)
         val owner = boundOwner ?: return
         // AppGraph updates these in-memory values when it switches bindings; don't read prefs/hash per token.
         if (!isOpen || owner.dashboard != graph.activeDashboard || owner.profile != graph.profile) return
         // ChatsState resolves session.title once for both the list and the attached chat.
         if (attachedEpoch != graph.connectedEpoch || runtimeId == null) return
+        if (e.type == "session.reclaimed") {
+            if ((p.wireText("session_id") ?: e.sessionId) != runtimeId || !p.matchesReplyScope(pickerProfile, storedId)) return
+            revokeAttachment()
+            return
+        }
         if (e.type == "sessions.changed" && e.sessionId.isEmpty()) { refreshTail(); return }
         if (e.sessionId.isEmpty() || e.sessionId != runtimeId) return
         if (e.type.startsWith("message.") || e.type.startsWith("tool") || e.type.startsWith("reasoning.")) {
             if (!graph.chats.admitsReply(e, pickerProfile, storedId)) return
+            if (e.type.startsWith("tool") && !replyCursor.acceptsTool(p)) return
             if (e.type == "message.done" && !replyCursor.uncertain) return
             if (replyCursor.hasPartial) when (e.type) {
                 "message.start", "message.delta", "message.token", "message.interim", "message.complete", "message.done" ->
@@ -1855,8 +2198,12 @@ class ChatState(val graph: AppGraph, private val context: Context) {
         }
         when (e.type) {
             "message.start" -> {
-                if (!replyCursor.start(p.wireText("turn_id"), p.wireText("submission_id"))) return
-                interruptedBubble = null
+                val id = p.wireText("turn_id")
+                val send = p.wireText("submission_id")
+                if (!replyCursor.start(id, send)) return
+                if (controlGrant?.earlyAnswer != null) controlGrant = null
+                if (running) advanceTools(id, send) else advanceTools()
+                interruptedBubble = null; publishedFinalKey = null
                 livePlan = contextBinding()?.takeIf {
                     !p.str("turn_id").isNullOrBlank() && p.str("display_kind").isNullOrBlank() &&
                         it.stored != null && planBaseline == (it.epoch to it.stored)
@@ -1870,8 +2217,28 @@ class ChatState(val graph: AppGraph, private val context: Context) {
             "message.delta", "message.token" -> {
                 val wasGap = replyCursor.gap
                 replyCursor.delta(p)?.let { slice ->
-                    if (slice.newSegment) current = -1
+                    if (slice.newSegment) { current = -1; publishedFinalKey = null }
+                    // Still advance the replay cursor, but never append a late suffix to
+                    // its own complete persisted row. Before re-attestation legacy text
+                    // cannot be attributed to the closed segment: keep it separately.
+                    if (publishedFinalKey != null && messages.getOrNull(current)?.key == publishedFinalKey) {
+                        if (!replyCursor.hasPartial) return@let
+                        current = -1
+                    }
+                    // Reasoning may have allocated this bubble before the first text.
+                    // Capture the attempt once per text segment, not on later tokens.
+                    val firstText = current < 0 || messages[current].text.isEmpty()
                     appendAssistant(text = slice.text)
+                    if (firstText) {
+                        partialOwner = null
+                        val index = graph.chats.indicators
+                        storedId?.let { stored -> index.proof(pickerProfile, stored)?.let { proof ->
+                            val turn = requestBinding()?.let(graph.chats::attachedTurn)
+                            if (turn != null && index.ownsOutput(pickerProfile, stored, turn)) {
+                                partialOwner = proof to messages[current].key
+                            }
+                        } }
+                    }
                 }
                 if (!wasGap && replyCursor.gap) refreshTail()
             }
@@ -1901,22 +2268,24 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                     p["args"].obj()?.toString() ?: p.str("args_text") ?: p.str("context").orEmpty()
                 else p.str("args_text") ?: p.str("context") ?: p["args"]?.toString().orEmpty()
                 val id = p.str("tool_id").orEmpty()
-                val duplicate = if (id.isNotEmpty()) messages.any { it.role == Role.Tool && it.toolId == id }
-                else messages.lastOrNull()?.let { it.role == Role.Tool && it.toolId.isEmpty() && !it.done && it.toolName == name && it.args == args } == true
-                if (!duplicate)
-                    messages += msg(Role.Tool, "").copy(toolName = name, toolId = id, args = args, done = false)
-                current = -1
+                val duplicate = if (id.isNotEmpty()) earlyToolResults.any { it.matches(id, p, replyCursor.hasIdentity) } || messages.any { it.currentTool(id, p) }
+                    else messages.lastOrNull()?.let { it.currentTool(id, p) && !it.done && it.toolName == name && it.args == args } == true
+                // A replay of an already displayed call isn't a new segment boundary.
+                if (!duplicate) {
+                    messages += msg(Role.Tool, "").copy(toolName = name, toolId = id, args = args, done = false, liveToolTurn = toolTurn)
+                    current = -1
+                }
             }
             "tool.progress" -> {
                 val id = p.str("tool_id")?.takeIf(String::isNotBlank) ?: return
-                val i = messages.indexOfLast { it.role == Role.Tool && it.toolId == id && !it.done }
-                if (i >= 0) p.str("preview")?.let { messages[i] = messages[i].copy(result = it) }
+                val i = currentToolIndex(id, p)
+                if (i >= 0 && !messages[i].done) p.str("preview")?.let { messages[i] = messages[i].copy(result = it) }
             }
             "tool.complete", "tool_result" -> {
                 val id = p.str("tool_id").orEmpty()
                 val name = p.str("name").orEmpty()
-                val i = if (id.isNotEmpty()) messages.indexOfLast { it.role == Role.Tool && it.toolId == id }
-                else messages.indexOfLast { it.role == Role.Tool && it.toolId.isEmpty() && !it.done && (name.isEmpty() || it.toolName == name) }
+                val i = if (id.isNotEmpty()) currentToolIndex(id, p)
+                    else messages.indexOfLast { it.currentTool(id, p) && !it.done && (name.isEmpty() || it.toolName == name) }
                 val raw = p["result"]?.let { if (it is JsonPrimitive) it.contentOrNull else it.toString() }
                 val out = p.str("output") ?: raw ?: p.str("result_text") ?: p.str("summary").orEmpty()
                 if (i >= 0) {
@@ -1925,11 +2294,21 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                         previous.toolName == "todo" || previous.toolName == "todo_list" || previous.toolName == "tool_call"
                     }
                     messages[i] = previous.copy(args = confirmedArgs ?: previous.args, result = out, text = p.str("summary").orEmpty(), done = true)
-                } else if (name in setOf("todo", "todo_list") && id.isNotEmpty()) {
-                    // This completion is delivered even with tool-progress off (so its start can be absent).
-                    messages += msg(Role.Tool, p.str("summary").orEmpty()).copy(toolId = id,
-                        toolName = name, args = p["args"].obj()?.toString().orEmpty(), result = out)
-                    current = -1
+                } else if (id.isNotBlank()) {
+                    val todo = name == "todo" || name == "todo_list"
+                    val early = !replyCursor.hasIdentity
+                    val row = if (todo) msg(Role.Tool, p.str("summary").orEmpty()) else null
+                    if (!todo || early) {
+                        earlyToolResults.add(EarlyResult(id, p.wireText("turn_id"), p.wireText("submission_id"), row?.key))
+                        if (earlyToolResults.size > 256) earlyToolResults.remove(earlyToolResults.first())
+                    }
+                    // A TODO can arrive without a start. Its row stays in history,
+                    // but only the matching turn may reuse the live call ID.
+                    if (row != null) {
+                        messages += row.copy(toolId = id, liveToolTurn = toolTurn,
+                            earlyTool = early, toolName = name, args = p["args"].obj()?.toString().orEmpty(), result = out)
+                        current = -1
+                    }
                 }
                 if (e.type == "tool.complete") plan.writeReceipt(p)?.let { receipt ->
                     livePlan?.takeIf { graph.taskPlanAutoExpand && it.accepting &&
@@ -1942,7 +2321,8 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 }
             }
             "message.complete", "message.done" -> {
-                if (!replyCursor.acceptTerminal(p, running) { graph.chats.ambiguousTerminal(e, pickerProfile, storedId) }) return
+                if (!replyCursor.acceptTerminal(p, running, e.terminalDelivery) { graph.chats.ambiguousTerminal(e, pickerProfile, storedId) }) return
+                val grant = takeControlGrant(p)
                 val hadGap = replyCursor.gap
                 livePlan?.accepting = false
                 if (contextBinding() != null) acceptUsage(p["usage"].obj())
@@ -1974,15 +2354,30 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                                     appendAssistant(text = text)
                             }
                         }
+                        val selected = messages.getOrNull(current)
+                        val terminalOwner = grant != null && selected?.role == Role.Assistant &&
+                            selected.rowId == null && selected.key != publishedFinalKey &&
+                            selected.key != interruptedBubble && (finalRowId == null || messages.none { it.rowId == finalRowId })
                         if (finalRowId != null) {
                             val target = current.takeIf { it >= 0 } ?: lastUnpersisted ?: -1
                             if (target >= 0) messages[target] = messages[target].copy(rowId = finalRowId)
                         }
-                        controlStep()
+                        // Never fall back to another segment, cached text, or a preview.
+                        val eligible = terminalOwner && e.type == "message.complete" && !previewed && !hadGap &&
+                            ("status" !in p || p.wireText("status") in setOf("complete", "completed", "ok", "finished")) &&
+                            ("error" !in p || p["error"] == JsonNull) && selected?.text == text &&
+                            listOf("text", "content", "rendered").all { it !in p || p.wireText(it) == text }
+                        // Keep only the terminal's own verified text until this exact RPC resolves.
+                        if (eligible && grant != null && !grant.admitted && !text.isNullOrBlank()) {
+                            grant.earlyAnswer = p.wireText("turn_id") to text
+                            controlGrant = grant
+                        } else controlStep(grant.takeIf { eligible }, text)
                     }
                 }
                 messages.replaceAll { if (it.role == Role.Tool && !it.done) it.copy(done = true) else it }
+                advanceTools()
                 current = -1; replyCursor.finish(); interruptedBubble = null; streamRows = null
+                publishedFinalKey = null
                 refreshTail()
                 storedId?.let(::writeCache)
             }
@@ -2052,9 +2447,9 @@ class ChatState(val graph: AppGraph, private val context: Context) {
     private fun msg(role: Role, text: String) = ChatMsg(key = nextKey++, role = role, text = text)
 
     /** System / command notes; `label` (a NOTE_* key, or the text itself) replaces "SYSTEM" (toolName carries it). */
-    private fun addSystem(text: String, error: Boolean = false, label: String? = null) {
+    private fun addSystem(text: String, error: Boolean = false, label: String? = null, preserveSegment: Boolean = false) {
         messages += msg(if (error) Role.Error else Role.System, text).copy(toolName = label.orEmpty(), time = System.currentTimeMillis())
-        current = -1
+        if (!preserveSegment) current = -1
     }
 
     // ---- offline cache: last messages of recently opened chats ----

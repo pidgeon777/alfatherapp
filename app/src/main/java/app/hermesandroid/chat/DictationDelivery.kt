@@ -1,6 +1,8 @@
 package app.hermesandroid.chat
 
 import app.hermesandroid.sessions.Stage
+import app.hermesandroid.sessions.matchesReplyScope
+import app.hermesandroid.sessions.wireText
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -62,10 +64,36 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         var transmitting = false
         var issued = false
         var invalidOptions = false
+        var revoked = false
     }
     private val jobs = mutableMapOf<String, Job>()
     private val lanes = mutableStateMapOf<DictationAddress, Lane>()
     internal fun protects(a: DictationAddress) = a in lanes
+    // Never infer revocation from an empty foreground runtime. Mark only jobs
+    // holding this binding now; a later resume must not revive those jobs.
+    internal fun reclaimed(runtime: String, payload: JsonObject) {
+        if (runtime.isBlank()) return
+        for (job in jobs.values) {
+            val address = job.address
+            if (job.lane.runtime == runtime && job.origin.epoch == chat.graph.connectedEpoch &&
+                address.owner.dashboard == chat.graph.activeDashboard &&
+                payload.matchesReplyScope(address.owner.profile, (address.slot as? ComposerSlot.Stored)?.id)) {
+                job.revoked = true
+            }
+        }
+    }
+    // A verified resume can reassign the runtime without a reclaimed event.
+    // Revoke the jobs, not the address: a fresh capture can bind it again.
+    internal fun rebound(profile: String, stored: String, runtime: String, epoch: Int) {
+        for (job in jobs.values) {
+            val address = job.address
+            val source = (address.slot as? ComposerSlot.Stored)?.id ?: continue
+            if (source != stored && job.lane.runtime == runtime && job.origin.epoch == epoch &&
+                address.owner.dashboard == chat.graph.activeDashboard && address.owner.profile == profile) {
+                job.revoked = true
+            }
+        }
+    }
     internal fun busyChanged(a: DictationAddress, choice: BusyAction) {
         lanes[a]?.queue?.forEach { if (it.origin.busy != choice) it.invalidOptions = true }
     }
@@ -271,7 +299,7 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
     private suspend fun deliver(job: Job, payload: LocalComposer): LocalComposer? {
         val origin = job.origin
         val lane = job.lane
-        fun binding() = check(chat.validDictationRun(origin) && job.activeProfile == chat.graph.profile &&
+        fun binding() = check(!job.revoked && chat.validDictationRun(origin) && job.activeProfile == chat.graph.profile &&
             job.canonical == chat.graph.client.sessionAuthority)
         fun ready() {
             binding()
@@ -279,10 +307,10 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
                 chat.optionsMatch(origin, job.address, job.councilChoice))
             lane.runtime?.let { check(chat.validDictationRuntime(job.address, it)) }
         }
-        suspend fun call(method: String, params: JsonObject, timeout: Long = 30_000): JsonElement {
+        suspend fun call(method: String, params: JsonObject, timeout: Long = 30_000, attempt: PromptAdmission? = null): JsonElement {
             ready()
             val scoped = JsonObject(params + ("profile" to JsonPrimitive(origin.address.owner.profile)))
-            val result = chat.graph.client.call(method, scoped, timeout, scoped = false)
+            val result = attempt.observeReply { chat.graph.client.call(method, scoped, timeout, scoped = false) }
             binding()
             return result
         }
@@ -300,7 +328,7 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         val profile = job.address.owner.profile
         val sid = requireNotNull(result.str("session_id")?.takeIf(String::isNotBlank))
         val info = result["info"].obj()
-        check("info" !in result || info != null)
+        val scope = ReceiptScope(result)
         val resolved = requireNotNull(result.str("stored_session_id") ?: result.str("resumed") ?:
             result.str("session_key") ?: info?.str("stored_session_id"))
         check(resolved.isNotBlank() && (stored == null || resolved == stored))
@@ -323,7 +351,8 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
             lanes.remove(job.address)
             lane.address = target
             lanes[target] = lane
-        } else chat.attachDictationRuntime(job.address, sid)
+        } else chat.attachDictationRuntime(job.address, sid, scope)
+        chat.attestReceiptScope(job.address, sid, scope)
         ready()
         chat.graph.chats.confirmedRuntime(profile, resolved, sid, requireNotNull(origin.epoch), busy)
         val steer = busy && origin.busy == BusyAction.Steer
@@ -344,13 +373,16 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
         val wire = if (origin.council) "<system-reminder>\n${ChatState.COUNCIL_RULES}\n</system-reminder>\n$text" else text
         val method = when { steer -> "session.steer"; redirect -> "session.redirect"; else -> "prompt.submit" }
         job.issued = true
-        job.receipt = job.index?.pending(job.address, sid, job.id.takeIf { job.canonical && !control })
+        val submission = job.id.takeIf { job.canonical && !control }
+        val proof = job.index?.let { chat.sendingProof(job.address, wire.takeUnless { busy }) }
+        val attempt = PromptAdmission(proof)
+        job.receipt = job.index?.pending(job.address, sid, submission, attempt)
         val ack = call(method, buildJsonObject {
             put("session_id", sid); put("text", wire)
             if (job.canonical && !control) put("submission_id", job.id)
             generation?.let { put("execution_generation", it) }
             if (busy && !control) put("queued", true)
-        }, 180_000).jsonObject
+        }, 180_000, attempt).jsonObject
         check(ack.bool("voice_stopped") != true)
         val profileId = info?.str("profile_id")
         val ref = ack["ref"].obj()
@@ -374,6 +406,8 @@ internal class DictationDelivery(private val chat: ChatState, private val memory
             queuedRedirect -> check("text" !in ack || ack["text"] == JsonPrimitive(wire.trim()))
             else -> check(ack.str("status") in setOf("redirected", "ok", "accepted"))
         }
+        check(attempt.acknowledge(sid, resolved, profile, ack, submission, scope,
+            firstReference = job.canonical && stored == null && !busy && ack.wireText("admission_id") != null))
         job.receipt?.invoke(Stage.Ack)
         // Someone may already be typing their next message. Never clear it on receipt.
         val empty = LocalComposer(cwd = job.expected.cwd)

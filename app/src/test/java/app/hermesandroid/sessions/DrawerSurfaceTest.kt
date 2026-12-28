@@ -3,6 +3,7 @@ package app.hermesandroid.sessions
 import okhttp3.ResponseBody.Companion.toResponseBody
 import app.hermesandroid.AppGraph
 import app.hermesandroid.net.Store
+import app.hermesandroid.net.bindFixtureTicket
 import app.hermesandroid.HermesApp
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.foundation.layout.Box
@@ -51,6 +52,1252 @@ import java.time.Duration
 @Config(sdk = [29], qualifiers = "en-rUS-w390dp-h844dp-mdpi", application = HermesApp::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class DrawerSurfaceTest {
+    private fun motionTags() = decor.roots().first().semanticsOwner.unmergedRootSemanticsNode.walk()
+        .mapNotNull { it.config.getOrNull(SemanticsProperties.TestTag) }
+        .filter { it == "reply-rotation" || it == "work-pulse" }.toList()
+
+    private fun SemanticsNode.labels() = config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+
+    @Test fun fence26StartTurnThenSubmission() = complementary("tool.start", false)
+    @Test fun fence26StartSubmissionThenTurn() = complementary("tool.start", true)
+    @Test fun fence26CallTurnThenSubmission() = complementary("tool_call", false)
+    @Test fun fence26CallSubmissionThenTurn() = complementary("tool_call", true)
+
+    private fun complementary(type: String, reverse: Boolean) {
+        bind(); choose(ConversationView.Compact)
+        val chats = graph.chats
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        live.confirm("R", "S", true, "A" to "sa")
+        chats.indicators.pending(destination(), "R")(Stage.Ack)
+        val byTurn = """{"turn_id":"A","tool_id":"X"}"""
+        val bySend = """{"submission_id":"sa","tool_id":"X"}"""
+        push(type, if (reverse) bySend else byTurn)
+        push("message.delta", """{"text":"anonymous"}"""); settle(5)
+        assertTrue(chats.isStreaming(stored)); assertNull(chats.currentTurn(stored))
+        push(type, """{"turn_id":"A","submission_id":"other","tool_id":"Y"}""")
+        assertTrue(chats.isStreaming(stored)); val before = live.version
+        push(type, if (reverse) byTurn else bySend); settle(5)
+        assertEquals("complementary replay", listOf(true, null, before, Stage.Ack, listOf("reply-rotation")),
+            listOf(chats.isStreaming(stored), chats.currentTurn(stored), live.version, phase(), motionTags()))
+        push(type, """{"turn_id":"A","tool_id":"Y"}"""); assertFalse(chats.isStreaming(stored))
+        delta("A"); finish("A"); assertEquals(Stage.Ack, chats.indicators.get(graph.profile, "S").send)
+    }
+
+    @Test fun fence26CoveredRestore() {
+        val open = mutableStateOf(true)
+        show(true) { Box(Modifier.offset(x = if (open.value) 0.dp else (-800).dp)) { Sidebar(graph) {} } }
+        intercept { """{"messages":[]}""" }
+        val chats = graph.chats
+        graph.chooseDestination(app.hermesandroid.route.HomeDestination.List)
+        graph.route.enterChat(drawer = graph.homeDestination == app.hermesandroid.route.HomeDestination.List)
+        chats.sessions += stored; graph.chat.open("S", stored.title); settle(); graph.chat.leaveDevice()
+        chats.markUnread(stored)
+        val reload = ChatsState::class.java.getDeclaredMethod("loadLocal").apply { isAccessible = true }
+        reload.invoke(chats); settle(); assertTrue(chats.isUnread(stored)); assertFalse(chats.chatSurfaceVisible)
+        graph.chat.restoreDeviceChat(); settle(); assertEquals("S", graph.chat.storedId)
+        reload.invoke(chats); settle(); assertTrue("covered auto-restore", chats.isUnread(stored))
+        assertTrue(text(stored.title).any { !it.boundsInWindow.isEmpty && "Unread" in it.labels() })
+        open.value = false; settle(); assertTrue(chats.chatSurfaceVisible); assertFalse(chats.isUnread(stored))
+        open.value = true; settle(); chats.markUnread(stored); assertTrue(chats.isUnread(stored))
+        chats.markSeen(stored); reload.invoke(chats); assertFalse(chats.isUnread(stored))
+    }
+
+    @Test fun anchor26StartReplay() = replayOffset("tool.start", "tool.complete")
+    @Test fun anchor26CallReplay() = replayOffset("tool_call", "tool_result")
+
+    @Test fun scope27ResumeGapCall() = interruptedGap("tool_call", "tool_result")
+    @Test fun scope27ResumeGapStart() = interruptedGap("tool.start", "tool.complete")
+    @Test fun scope27ResumeSealed() = interruptedGap("tool.start", "tool.complete", sealed = true)
+    @Test fun scope27MidStream() {
+        bind(); choose(ConversationView.Quick)
+        push("message.delta", """{"turn_id":"A","segment":2,"offset":40,"text":"mid"}"""); settle(6)
+        assertEquals(Stage.Stream, phase()); assertEquals(listOf("reply-rotation"), motionTags())
+    }
+
+    private fun interruptedGap(start: String, result: String, sealed: Boolean = false) {
+        show(signed = true) { Sidebar(graph) {} }
+        intercept { if (it.url.encodedPath.endsWith("/messages")) """{"session_id":"S","profile":"default","messages":[]}"""
+            else """{"sessions":[{"id":"S","title":"Shared","source":"chat","last_active":1}]}""" }
+        val client = graph.client; val chat = graph.chat; val chats = graph.chats
+        val resumes = mutableListOf<JsonPrimitive>()
+        val socket = object : okhttp3.WebSocket {
+            override fun request() = okhttp3.Request.Builder().url("http://localhost/").build()
+            override fun queueSize() = 0L
+            override fun send(text: String): Boolean {
+                val rpc = Json.parseToJsonElement(text).jsonObject
+                if (rpc["method"] == JsonPrimitive("session.resume")) resumes += rpc.getValue("id") as JsonPrimitive
+                return true
+            }
+            override fun send(bytes: okio.ByteString) = false
+            override fun close(code: Int, reason: String?) = true
+            override fun cancel() {}
+        }
+        fun attach(epoch: Int) {
+            client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.set(client, socket)
+            client.bindFixtureTicket(graph.store)
+            graph.javaClass.getDeclaredMethod("setConnectedEpoch", Int::class.javaPrimitiveType).apply { isAccessible = true }.invoke(graph, epoch)
+            client.connected.value = true; settle(3)
+            if (epoch == 1) { chat.open("S", stored.title); settle(3) }
+            assertEquals(epoch, resumes.size)
+            client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
+                .invoke(client, """{"id":${resumes.last()},"result":{"session_id":"R$epoch","resumed":"S","running":${epoch == 2}}}""")
+            settle(4); assertEquals("R$epoch", chat.runtimeId)
+        }
+        attach(1); choose(ConversationView.Quick); awaitUi { chats.sessions.any { it.id == "S" } }
+        push("message.start", """{"turn_id":"A","submission_id":"sa"}""", "R1")
+        push("message.delta", """{"turn_id":"A","segment":0,"offset":0,"text":"ans"}""", "R1")
+        assertEquals("ans", chat.messages.last().text); assertTrue(chats.isStreaming(stored))
+        fun seal(runtime: String) = push("message.interim", """{"turn_id":"A","segment":0,"already_streamed":true}""", runtime)
+        fun tail() {
+            val job = chat.javaClass.getDeclaredField("tailFlight").apply { isAccessible = true }.get(chat) as kotlinx.coroutines.Job
+            awaitUi { job.isCompleted }
+        }
+        tail()
+        push("message.delta", """{"turn_id":"A","segment":0,"offset":7,"text":"gap"}""", "R1"); tail()
+        assertEquals("ans", chat.messages.last().text)
+        if (sealed) seal("R1")
+        client.connected.value = false; settle(3); assertFalse(chats.isStreaming(stored)); attach(2)
+        push("message.start", """{"turn_id":"A"}""", "R2"); tail()
+        assertEquals("A", chats.currentTurn(stored)?.id)
+        val tool = """{"turn_id":"A","tool_id":"X","name":"lookup"}"""
+        push(start, tool, "R2"); settle(6); assertEquals(listOf("work-pulse"), motionTags())
+        val before = chat.messages.toList(); var orders = 0; chats.drawer.onOrder = { orders++ }
+        repeat(12) { push("message.delta", """{"turn_id":"A","segment":0,"offset":3,"text":"wer"}""", "R2") }
+        settle(6); assertEquals(before, chat.messages.toList()); assertTrue(text(stored.title).any { !it.boundsInWindow.isEmpty })
+        val blocked = phase() to motionTags(); val cost = orders
+        if (!sealed) seal("R2")
+        push("message.delta", """{"turn_id":"A","segment":1,"offset":0,"text":"next"}""", "R2")
+        push(result, tool, "R2"); settle(6)
+        assertEquals("next", chat.messages.last().text); assertEquals(listOf("reply-rotation"), motionTags())
+        val steady = orders
+        push("message.delta", """{"turn_id":"A","segment":1,"offset":4,"text":"!"}""", "R2"); settle(6)
+        assertEquals("next!", chat.messages.last().text); assertEquals(2, resumes.size); assertNull(chats.reception(stored))
+        println("SCOPE27 $start sealed=$sealed blocked=$cost stable=${orders-steady}")
+        assertEquals("resume must keep the gap", Stage.Busy to listOf("work-pulse"), blocked)
+        assertEquals(0, cost); assertTrue(steady > 0); assertEquals(steady, orders)
+    }
+
+    // Both consumers get the same pushes. No history response can supply these rows.
+    private fun ownerStream(gap: Boolean) {
+        show(signed = true) { Sidebar(graph) {} }
+        intercept { if (it.url.encodedPath.endsWith("/messages")) """{"session_id":"S","profile":"default","messages":[]}"""
+            else """{"sessions":[{"id":"S","title":"Shared","source":"chat","last_active":1}]}""" }
+        val client = graph.client; val chat = graph.chat
+        val resumes = mutableListOf<JsonPrimitive>()
+        val socket = object : okhttp3.WebSocket {
+            override fun request() = okhttp3.Request.Builder().url("http://localhost/").build()
+            override fun queueSize() = 0L
+            override fun send(text: String): Boolean {
+                val rpc = Json.parseToJsonElement(text).jsonObject
+                if (rpc["method"] == JsonPrimitive("session.resume")) resumes += rpc.getValue("id") as JsonPrimitive
+                return true
+            }
+            override fun send(bytes: okio.ByteString) = false
+            override fun close(code: Int, reason: String?) = true
+            override fun cancel() {}
+        }
+        fun attach(epoch: Int) {
+            client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.set(client, socket)
+            client.bindFixtureTicket(graph.store)
+            graph.javaClass.getDeclaredMethod("setConnectedEpoch", Int::class.javaPrimitiveType).apply { isAccessible = true }.invoke(graph, epoch)
+            client.connected.value = true; settle(3)
+            if (epoch == 1) { chat.open("S", stored.title); settle(3) }
+            assertEquals(epoch, resumes.size)
+            client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
+                .invoke(client, """{"id":${resumes.last()},"result":{"session_id":"R$epoch","resumed":"S","running":${epoch == 2}}}""")
+            settle(4); assertEquals("R$epoch", chat.runtimeId)
+        }
+        attach(1); choose(ConversationView.Quick); awaitUi { graph.chats.sessions.any { it.id == "S" } && !chat.offline }
+        if (gap) {
+            push("message.start", """{"turn_id":"A","submission_id":"sa"}""", "R1")
+            push("message.delta", """{"turn_id":"A","segment":0,"offset":0,"text":"ans"}""", "R1")
+            assertEquals("ans", chat.messages.lastOrNull()?.text)
+            push("message.delta", """{"turn_id":"A","segment":0,"offset":7,"text":"gap"}""", "R1")
+            val tail = chat.javaClass.getDeclaredField("tailFlight").apply { isAccessible = true }.get(chat) as? kotlinx.coroutines.Job
+            assertNotNull(tail); awaitUi { tail?.isCompleted == true }
+            assertEquals("ans", chat.messages.lastOrNull()?.text)
+        }
+        client.connected.value = false; settle(3); attach(2)
+        assertTrue(chat.running); assertNull(graph.chats.currentTurn(stored)); assertNull(graph.chats.reception(stored))
+    }
+
+    private fun ownerRow() {
+        assertTrue(text(stored.title).any { !it.boundsInWindow.isEmpty && it.config.getOrNull(SemanticsActions.OnClick) != null })
+    }
+
+    @Test fun owner27L2InterimFirst() = sealAfterResume(false)
+    @Test fun owner27L2ReplayFirst() = sealAfterResume(true)
+    private fun sealAfterResume(replay: Boolean) {
+        ownerStream(true)
+        val chats = graph.chats; val chat = graph.chat
+        chats.indicators.pending(destination(), "R2")(Stage.Ack)
+        push("message.interim", """{"turn_id":"A","segment":0,"already_streamed":true}""", "R2")
+        assertNull(chats.currentTurn(stored)); assertNull(chats.reception(stored))
+        if (replay) {
+            push("message.delta", """{"turn_id":"A","segment":0,"offset":3,"text":"bad"}""", "R2")
+            assertFalse(chats.isStreaming(stored)); assertEquals("ans", chat.messages.lastOrNull()?.text)
+        }
+        push("message.delta", """{"turn_id":"A","segment":1,"offset":0,"text":"next"}""", "R2"); settle(6)
+        ownerRow(); assertEquals("next", chat.transcript.lastOrNull()?.text)
+        assertEquals("first interim seals the pending cursor", listOf(true, listOf("reply-rotation"), Stage.Ack),
+            listOf(chats.isStreaming(stored), motionTags(), chats.drawerItem(stored, false).delivery))
+        push("message.delta", """{"turn_id":"A","segment":0,"offset":3,"text":"bad"}""", "R2")
+        push("message.delta", """{"turn_id":"A","segment":1,"offset":4,"text":"!"}""", "R2")
+        assertEquals(listOf("ans", "next!"), chat.transcript.filter { it.role == app.hermesandroid.chat.Role.Assistant }.map { it.text })
+        assertNull(chats.reception(stored)); push("message.complete", """{"turn_id":"A","text":"next!"}""", "R2")
+        assertEquals(Stage.Ack, chats.indicators.get(graph.profile, "S").send); assertNotNull(chats.reception(stored))
+    }
+
+    @Test fun owner27L3CallReuse() = resultThenDelta("tool_call", "tool_result", "B")
+    @Test fun owner27L3StartReuse() = resultThenDelta("tool.start", "tool.complete", "B")
+    @Test fun owner27L3CallReplay() = resultThenDelta("tool_call", "tool_result", "A")
+    @Test fun owner27L3StartReplay() = resultThenDelta("tool.start", "tool.complete", "A")
+    @Test fun route27L2Todo() = resultThenDelta("tool.start", "tool.complete", "B", "todo")
+    @Test fun route27L2TodoList() = resultThenDelta("tool_call", "tool_result", "B", "todo_list")
+    @Test fun route27L2Same() = resultThenDelta("tool_call", "tool_result", "A", "todo")
+    private fun resultThenDelta(start: String, result: String, id: String, name: String = "lookup") {
+        ownerStream(false)
+        val chat = graph.chat; val chats = graph.chats
+        fun stamp(t: String) = """{"turn_id":"$t","tool_id":"X","name":"$name","result":"$t"}"""
+        push(result, stamp("A"), "R2"); assertNull(chats.currentTurn(stored))
+        val todo = name != "lookup"
+        val original = chat.messages.lastOrNull { it.toolId == "X" }
+        if (todo) assertEquals("A", original?.result)
+        push("message.delta", """{"turn_id":"$id","text":"first"}""", "R2")
+        assertEquals("first", chat.messages.lastOrNull()?.text); assertTrue(chats.isStreaming(stored))
+        push(start, stamp(id), "R2"); settle(6); ownerRow()
+        val same = id == "A"
+        assertEquals(same, chats.isStreaming(stored)); assertEquals(listOf(if (same) "reply-rotation" else "work-pulse"), motionTags())
+        val open = listOf(chat.messages.toList(), chat.transcript.toList()).map { rows -> rows.count { it.toolId == "X" && !it.done } }
+        if (!same) push(result, stamp(id), "R2")
+        if (todo) {
+            for (rows in listOf(chat.messages.toList(), chat.transcript.toList())) {
+                val done = rows.filter { it.toolId == "X" && it.done }
+                assertEquals("$name results by turn", if (same) listOf("A") else listOf("A", "B"), done.map { it.result })
+                assertEquals(original?.key, done.first().key)
+            }
+        } else if (!same) {
+            assertEquals(listOf("B"), chat.transcript.filter { it.toolId == "X" && it.done }.map { it.result })
+        }
+        assertEquals("$start after result A, delta $id", List(2) { if (same) 0 else 1 }, open)
+        push("message.delta", """{"turn_id":"$id","text":"second"}""", "R2")
+        assertEquals(if (same) "firstsecond" else "second", chat.messages.lastOrNull()?.text)
+        assertTrue(chats.isStreaming(stored)); assertNull(chats.reception(stored))
+    }
+
+    @Test fun rank27L1TurnFirst() = interposedTodo(false, "message.delta")
+    @Test fun rank27L1SubmissionFirst() = interposedTodo(true, "message.delta")
+    @Test fun rank27L1Start() = interposedTodo(false, "message.start")
+    @Test fun rank27L1Interim() = interposedTodo(true, "message.interim")
+    @Test fun rank27L1OpenProgress() = interposedTodo(false, "message.delta", open = true)
+    @Test fun rank27L1OpenResult() = interposedTodo(true, "message.start", open = true)
+
+    private fun interposedTodo(reverse: Boolean, event: String, open: Boolean = false) {
+        ownerStream(false)
+        val chat = graph.chat
+        val start = if (reverse) "tool.start" else "tool_call"
+        val result = if (reverse) "tool.complete" else "tool_result"
+        val name = if (reverse) "todo" else "todo_list"
+        val turn = "\"turn_id\":\"A\""; val send = "\"submission_id\":\"sa\""
+        val first = if (reverse) send else turn
+        val other = if (reverse) "\"submission_id\":\"sb\"" else "\"turn_id\":\"B\""
+        val partial = if (reverse) turn else send
+        fun tool(type: String, stamp: String = "", value: String = "") {
+            val field = if (type == "tool.progress") "preview" else "result"
+            val ids = if (stamp.isEmpty()) "" else ",$stamp"
+            push(type, """{"tool_id":"X","name":"$name","$field":"$value"$ids}""", "R2")
+        }
+        fun keys() = chat.messages.filter { it.toolId == "X" }.map { it.key }
+        tool(result, first, "one"); tool(result, other, "two")
+        val early = keys(); assertEquals(2, early.distinct().size); assertNull(graph.chats.currentTurn(stored))
+        push("message.delta", """{$partial,"text":"prefix"}""", "R2")
+        tool(start); tool(if (open) "tool.progress" else result, value = "independent")
+        val original = keys(); assertEquals(3, original.distinct().size); assertEquals(early, original.take(2))
+        fun verify(selected: String, independent: String = "independent", done: Boolean = !open) {
+            for (rows in listOf(chat.messages.toList(), chat.transcript.toList())) {
+                val tools = rows.filter { it.toolId == "X" }
+                assertEquals(original, tools.map { it.key })
+                assertEquals("$event $first -> $partial", listOf(selected, "two", independent), tools.map { it.result })
+                assertEquals(listOf(true, true, done), tools.map { it.done })
+            }
+        }
+        verify("one")
+        push(event, """{$turn,$send,"segment":0,"text":"reply"}""", "R2")
+        tool(result, "$partial,$other", "conflict"); tool(result, other, "foreign"); verify("one")
+        if (reverse) tool(start, partial)
+        if (open && !reverse) {
+            tool("tool.progress", partial, "replayed preview"); verify("one")
+        }
+        tool(result, partial, "updated"); verify("updated")
+        if (!reverse) tool(start, first)
+        tool("tool.progress", first, "late preview"); verify("updated")
+        if (open) {
+            tool("tool.progress", value = "working"); verify("updated", "working")
+        }
+        tool(result, value = "anonymous"); verify("updated", "anonymous", true)
+        tool(result, "$turn,$send", "final"); verify("final", "anonymous", true)
+        ownerRow(); assertNull(graph.chats.reception(stored))
+
+        push("message.start", """{"turn_id":"C","submission_id":"sc"}""", "R2")
+        tool(start); tool(result, "\"turn_id\":\"C\"", "new"); tool(result, first, "retired")
+        for (rows in listOf(chat.messages.toList(), chat.transcript.toList())) {
+            val tools = rows.filter { it.toolId == "X" }
+            assertEquals(original, tools.take(3).map { it.key }); assertEquals(4, tools.distinctBy { it.key }.size)
+            assertEquals(listOf("final", "two", "anonymous", "new"), tools.map { it.result })
+            assertTrue(tools.all { it.done })
+        }
+    }
+
+    @Test fun fence27L1TurnOnly() = deferredTodo(false)
+    @Test fun fence27L1SubmissionOnly() = deferredTodo(true)
+    @Test fun fence27L1Start() = deferredTodo(false, "message.start")
+    @Test fun fence27L1Interim() = deferredTodo(true, "message.interim")
+    @Test fun fence27L1Anonymous() = deferredTodo(false, "anonymous")
+    @Test fun fence27L1NewTurn() = deferredTodo(true, "new")
+
+    private fun deferredTodo(reverse: Boolean, event: String = "message.delta") {
+        ownerStream(false)
+        val chat = graph.chat
+        val result = if (reverse) "tool.complete" else "tool_result"
+        val start = if (reverse) "tool.start" else "tool_call"
+        val name = if (reverse) "todo" else "todo_list"
+        val turn = "\"turn_id\":\"A\""; val send = "\"submission_id\":\"sa\""
+        val other = if (reverse) "\"submission_id\":\"sb\"" else "\"turn_id\":\"B\""
+        val partial = if (reverse) turn else send
+        fun tool(type: String, stamp: String, value: String) = push(type,
+            """{"tool_id":"X","name":"$name","result":"$value"${if (stamp.isEmpty()) "" else ",$stamp"}}""", "R2")
+        tool(result, if (reverse) send else turn, "one"); tool(result, other, "two")
+        val keys = chat.messages.filter { it.toolId == "X" }.map { it.key }
+        assertEquals(2, keys.distinct().size); assertNull(graph.chats.currentTurn(stored))
+        push("message.delta", """{$partial,"text":"prefix"}""", "R2")
+        val separate = event == "anonymous" || event == "new"
+        if (separate) {
+            if (event == "new") push("message.start", """{"turn_id":"C",$send}""", "R2")
+            val stamp = if (event == "new") send else ""
+            tool(start, stamp, ""); tool(result, stamp, "independent")
+        } else {
+            push(event, """{$turn,$send,"segment":0,"text":"reply"}""", "R2")
+            tool(result, partial, "updated")
+            tool(start, partial, ""); tool(result, "$partial,$other", "conflict")
+            tool(result, other, "foreign")
+        }
+        for (rows in listOf(chat.messages.toList(), chat.transcript.toList())) {
+            val tools = rows.filter { it.toolId == "X" }
+            assertEquals("$partial then $event", keys, tools.take(2).map { it.key })
+            assertEquals("$partial then $event", if (separate) listOf("one", "two", "independent") else listOf("updated", "two"),
+                tools.map { it.result })
+            assertTrue(tools.all { it.done })
+        }
+        ownerRow(); assertNull(graph.chats.reception(stored))
+    }
+
+    @Test fun pair27L1TurnFirst() = pairedTodo(false, "message.delta")
+    @Test fun pair27L1SubmissionFirst() = pairedTodo(true, "message.delta")
+    @Test fun pair27L1Interim() = pairedTodo(true, "message.interim")
+    @Test fun pair27L1Start() = pairedTodo(false, "message.start")
+    @Test fun pair27L1LaterPair() = pairedTodo(false, "message.delta", partial = true)
+
+    private fun pairedTodo(reverse: Boolean, event: String, partial: Boolean = false) {
+        ownerStream(false)
+        val chat = graph.chat
+        val result = if (reverse) "tool.complete" else "tool_result"
+        val start = if (reverse) "tool.start" else "tool_call"
+        val name = if (reverse) "todo" else "todo_list"
+        val turn = "\"turn_id\":\"A\""; val send = "\"submission_id\":\"sa\""
+        val first = if (reverse) send else turn
+        val second = if (reverse) turn else send
+        fun tool(type: String, stamp: String, value: String) =
+            push(type, """{$stamp,"tool_id":"X","name":"$name","result":"$value"}""", "R2")
+        tool(result, first, "one")
+        tool(result, if (reverse) "\"submission_id\":\"sb\"" else "\"turn_id\":\"B\"", "two")
+        val keys = chat.messages.filter { it.toolId == "X" }.map { it.key }
+        assertEquals(2, keys.distinct().size); assertNull(graph.chats.currentTurn(stored))
+        fun verify(value: String) {
+            for (rows in listOf(chat.messages.toList(), chat.transcript.toList())) {
+                val tools = rows.filter { it.toolId == "X" }
+                assertEquals("$event $first -> $second", keys, tools.map { it.key })
+                assertEquals(listOf(value, "two"), tools.map { it.result }); assertTrue(tools.all { it.done })
+            }
+        }
+        verify("one")
+        if (partial) push("message.delta", """{$first,"text":"prefix"}""", "R2")
+        push(event, """{$turn,$send,"segment":0,"text":"reply"}""", "R2")
+        tool(result, "$turn,\"submission_id\":\"sb\"", "conflict")
+        tool(result, "\"turn_id\":\"B\",\"submission_id\":\"sb\"", "foreign")
+        verify("one")
+        tool(result, second, "updated"); verify("updated")
+        tool(start, second, ""); tool(result, first, "final"); verify("final")
+        ownerRow(); assertNull(graph.chats.reception(stored))
+    }
+
+    @Test fun guard27L1Delta() = earlyTodos("tool_result", "tool_call", "todo_list", "B", false)
+    @Test fun guard27L1Interim() = earlyTodos("tool.complete", "tool.start", "todo", "A", true)
+    private fun earlyTodos(result: String, start: String, name: String, selected: String, interim: Boolean) {
+        ownerStream(false)
+        val chat = graph.chat
+        fun stamp(turn: String, value: String) =
+            """{"turn_id":"$turn","tool_id":"X","name":"$name","result":"$value"}"""
+        fun results() = chat.messages.filter { it.toolId == "X" }
+        push(result, stamp("A", "first"), "R2")
+        val first = results().single().key
+        push(result, stamp("B", "second"), "R2")
+        assertEquals("separate early $name results", listOf("first", "second"), results().map { it.result })
+        val keys = results().map { it.key }; assertEquals(first, keys.first()); assertEquals(2, keys.distinct().size)
+        push(result, stamp("A", "updated"), "R2"); push(result, stamp("B", "second"), "R2")
+        assertNull(graph.chats.currentTurn(stored))
+        if (interim) push("message.interim", """{"turn_id":"$selected","segment":0,"already_streamed":true}""", "R2")
+        else push("message.delta", """{"turn_id":"$selected","text":"reply"}""", "R2")
+        push(start, stamp(selected, ""), "R2"); push(result, stamp(selected, "final"), "R2")
+        settle(6); ownerRow()
+        for (rows in listOf(chat.messages.toList(), chat.transcript.toList())) {
+            val both = rows.filter { it.toolId == "X" }
+            assertEquals(keys, both.map { it.key }); assertTrue(both.all { it.done })
+            assertEquals(if (selected == "A") listOf("final", "second") else listOf("updated", "final"), both.map { it.result })
+        }
+        assertNull(graph.chats.reception(stored))
+    }
+
+    @Test fun route27L3Direct() = directOutcome(false)
+    @Test fun route27L3Early() = directOutcome(true)
+    private fun directOutcome(early: Boolean) {
+        bind(); choose(ConversationView.Quick); val chats = graph.chats
+        startTurn("A"); push("message.complete", """{"turn_id":"A","status":"error"}""")
+        assertEquals(Stage.Failed, phase()); assertNull(chats.reception(stored)); assertTrue(chats.isUnread(stored))
+        val ack = chats.indicators.pending(destination(), "R", "sendB", app.hermesandroid.chat.PromptAdmission(null))
+        if (!early) ack(Stage.Ack)
+        push("message.complete", """{"submission_id":"other","text":"foreign"}""")
+        assertNull(chats.reception(stored))
+        val terminal = """{"submission_id":"sendB","text":"owned"}"""
+        push("message.complete", terminal); if (early) ack(Stage.Ack)
+        settle(); ownerRow(); val receipt = chats.reception(stored); assertNotNull(receipt)
+        assertNull(chats.indicators.get(graph.profile, "S").send); assertTrue(chats.isUnread(stored))
+        val visible = phase(); chats.markSeen(stored); push("message.complete", terminal); settle()
+        assertEquals(receipt, chats.reception(stored)); assertFalse(chats.isUnread(stored))
+        chats.clear(); chats.sessions += stored; settle(); ownerRow()
+        val cold = AppGraph(host.get().applicationContext, Store(host.get(), false))
+        try {
+            assertFalse(cold.chats.isUnread(stored))
+            assertEquals("new outcome in row, rebuilt and cold", listOf(Stage.Done, "finished", "finished"),
+                listOf(visible, chats.phase(stored), cold.chats.phase(stored)))
+        } finally { cold.scope.cancel() }
+    }
+
+    @Test fun owner27L4Original() = ownerOutcome(ConversationView.Classic, DrawerLayout.Original)
+    @Test fun owner27L4Radar() = ownerOutcome(ConversationView.Classic, DrawerLayout.Radar)
+    @Test fun owner27L4V3() = ownerOutcome(ConversationView.Quick, DrawerLayout.Original)
+    @Test fun owner27L4Agreed() = ownerOutcome(ConversationView.Quick, DrawerLayout.Original, "agree")
+    @Test fun owner27L4Independent() = ownerOutcome(ConversationView.Classic, DrawerLayout.Radar, "other")
+    @Test fun owner27L4Read() = ownerOutcome(ConversationView.Classic, DrawerLayout.Original, "read")
+    private fun ownerOutcome(view: ConversationView, layout: DrawerLayout, mode: String = "conflict") {
+        bind(); choose(view); graph.store.drawerAppearance = DrawerAppearance(layout, modelPhase = true); settle()
+        val chats = graph.chats
+        val attempt = app.hermesandroid.chat.PromptAdmission(null)
+        val ack = chats.indicators.pending(destination(), "R", "X", attempt)
+        val terminal = """{"turn_id":"A","submission_id":"X","text":"owned"}"""
+        push("message.complete", terminal); settle(); ownerRow(); assertEquals(Stage.Done, phase())
+        if (mode == "other") { startTurn("B"); finish("B") }
+        if (mode == "read") chats.markSeen(stored)
+        val received = chats.reception(stored); assertNotNull(received)
+        val unread = mode != "read"; assertEquals(unread, chats.isUnread(stored))
+        if (mode == "agree") ack(Stage.Ack) else { attempt.invalidate(); ack(Stage.Lost) }
+        push("message.complete", terminal); settle(); assertEquals(received, chats.reception(stored))
+        val valid = mode == "agree" || mode == "other"
+        assertEquals(if (valid) Stage.Done else Stage.Lost, chats.drawerItem(stored, false).primary)
+        chats.clear(); chats.sessions += stored; settle(); ownerRow()
+        val visible = nodes().filter { !it.boundsInWindow.isEmpty }.flatMap { n ->
+            n.labels() + n.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+        }.any { it.contains("Done") }
+        val cold = AppGraph(host.get().applicationContext, Store(host.get(), false))
+        try {
+            val restored = cold.chats
+            assertEquals(unread, chats.isUnread(stored)); assertEquals(unread, restored.isUnread(stored))
+            assertEquals("$view/$layout $mode rebuilt and cold", List(3) { valid },
+                listOf(visible, chats.phase(stored) == "finished", restored.phase(stored) == "finished"))
+        } finally { cold.scope.cancel() }
+        push("session.info", """{"stored_session_id":"S"}"""); startTurn("C"); finish("C"); settle()
+        assertEquals(Stage.Done, phase()); chats.clear(); assertEquals("finished", chats.phase(stored))
+    }
+
+    @Test fun scope27DisputeOriginal() = disputedRow(DrawerLayout.Original)
+    @Test fun scope27DisputeRadar() = disputedRow(DrawerLayout.Radar)
+
+    private fun disputedRow(layout: DrawerLayout) {
+        bind(); choose(ConversationView.Classic)
+        graph.store.drawerAppearance = DrawerAppearance(layout, modelPhase = true); settle()
+        val chats = graph.chats
+        val attempt = app.hermesandroid.chat.PromptAdmission(null)
+        val ack = chats.indicators.pending(destination(), "R", "X", attempt)
+        val terminal = """{"turn_id":"A","submission_id":"X","text":"owned"}"""
+        push("message.complete", terminal); settle()
+        val received = requireNotNull(chats.reception(stored)); assertEquals(Stage.Done, phase())
+        fun done(): List<String> {
+            assertTrue(text(stored.title).any { !it.boundsInWindow.isEmpty && it.config.getOrNull(SemanticsActions.OnClick) != null })
+            return nodes().filter { !it.boundsInWindow.isEmpty }.flatMap { n ->
+                n.labels() + n.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+            }.filter { it.contains("Done") }
+        }
+        assertTrue(done().isNotEmpty())
+        attempt.invalidate(); ack(Stage.Lost); settle()
+        val rejected = done()
+        push("message.complete", terminal); settle()
+        assertEquals(rejected, done()); assertEquals(received, chats.reception(stored))
+        assertEquals(Stage.Lost, phase()); assertTrue(text(stored.title).any { "Outcome unconfirmed" in it.labels() })
+        startTurn("B"); finish("B"); settle()
+        assertEquals(Stage.Done, chats.drawerItem(stored, false).primary)
+        assertEquals(Stage.Lost, chats.drawerItem(stored, false).delivery); assertTrue(done().isNotEmpty())
+        assertEquals("$layout disputed metadata", emptyList<String>(), rejected)
+    }
+
+    @Test fun flow27GapStart() = cursorRow("tool.start", "tool.complete", false)
+    @Test fun flow27GapCall() = cursorRow("tool_call", "tool_result", false)
+    @Test fun flow27SealStart() = cursorRow("tool.start", "tool.complete", true)
+    @Test fun flow27SealCall() = cursorRow("tool_call", "tool_result", true)
+
+    @Test fun flow27JoinInProgress() {
+        bind(); choose(ConversationView.Quick)
+        push("message.delta", """{"turn_id":"A","segment":3,"offset":84,"text":"mid"}"""); settle(5)
+        assertTrue(graph.chats.isStreaming(stored)); assertEquals(listOf("reply-rotation"), motionTags())
+    }
+
+    private fun cursorRow(start: String, result: String, sealed: Boolean) {
+        show(signed = true) { Sidebar(graph) {} }
+        val gets = java.util.concurrent.atomic.AtomicInteger()
+        intercept { if (it.url.encodedPath.endsWith("/messages")) {
+            gets.incrementAndGet(); """{"session_id":"S","profile":"default","messages":[]}"""
+        } else """{"sessions":[{"id":"S","title":"Shared","source":"chat","last_active":1}]}""" }
+        val client = graph.client; val chat = graph.chat; val chats = graph.chats
+        val resumes = mutableListOf<JsonPrimitive>()
+        val socket = object : okhttp3.WebSocket {
+            override fun request() = okhttp3.Request.Builder().url("http://localhost/").build()
+            override fun queueSize() = 0L
+            override fun send(text: String): Boolean {
+                val rpc = Json.parseToJsonElement(text).jsonObject
+                if (rpc["method"] == JsonPrimitive("session.resume")) resumes += rpc.getValue("id") as JsonPrimitive
+                return true
+            }
+            override fun send(bytes: okio.ByteString) = false
+            override fun close(code: Int, reason: String?) = true
+            override fun cancel() {}
+        }
+        client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.set(client, socket)
+        client.bindFixtureTicket(graph.store)
+        graph.javaClass.getDeclaredMethod("setConnectedEpoch", Int::class.javaPrimitiveType).apply { isAccessible = true }.invoke(graph, 1)
+        client.connected.value = true; settle(3); chat.open("S", stored.title); settle(3)
+        assertEquals(1, resumes.size)
+        client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
+            .invoke(client, """{"id":${resumes.single()},"result":{"session_id":"R","resumed":"S","running":false}}""")
+        settle(4); assertEquals("R", chat.runtimeId); choose(ConversationView.Quick); awaitUi { chats.sessions.any { it.id == "S" } }
+        startTurn("A"); chats.indicators.pending(destination(), "R", "other")(Stage.Ack)
+        var orders = 0; chats.drawer.onOrder = { orders++ }
+        fun signal(): Pair<Stage, List<String>> {
+            settle(6); assertTrue(text(stored.title).any { !it.boundsInWindow.isEmpty && it.config.getOrNull(SemanticsActions.OnClick) != null })
+            val item = chats.conversation(stored, graph.profile, emptySet(), emptySet())
+            assertEquals(Stage.Ack, item.delivery); return item.primary to motionTags()
+        }
+        val busy = Stage.Busy to listOf("work-pulse"); val stream = Stage.Stream to listOf("reply-rotation")
+        val tool = """{"turn_id":"A","tool_id":"X","name":"lookup"}"""
+        fun chunk(n: Int, i: Int, value: String) = push("message.delta", """{"turn_id":"A","segment":$n,"offset":$i,"text":"$value"}""")
+        fun seal() = push("message.interim", """{"turn_id":"A","segment":0,"already_streamed":true}""")
+        chunk(0, 0, "ans"); assertEquals(stream, signal()); assertEquals("ans", chat.messages.last().text)
+        push(start, tool); assertEquals(busy, signal()); if (sealed) seal()
+        val before = chat.messages.toList(); val control = orders; val requests = gets.get()
+        assertTrue(control > 0 && requests > 0)
+        repeat(12) { chunk(0, if (sealed) 3 else 7, "stale") }
+        if (!sealed) chunk(0, 3, "blocked")
+        val stale = signal(); val cost = orders - control
+        assertEquals(before, chat.messages.toList())
+        if (!sealed) seal()
+        chunk(1, 0, "abc"); assertEquals(stream, signal()); assertEquals("abc", chat.messages.last().text)
+        push(result, tool); push(start, tool); assertEquals(stream, signal())
+        val steady = orders; chunk(1, 1, "bcde"); assertEquals(stream, signal()); assertEquals("abcde", chat.messages.last().text)
+        println("FLOW27 $start sealed=$sealed control=$control replay=$cost steady=${orders-steady} GET=${gets.get()-requests}")
+        assertEquals("ignored chat bytes must not restart row", busy, stale); assertEquals(0, cost)
+        assertTrue(steady > control); assertEquals(steady, orders); assertTrue(gets.get()-requests in 0..(if (sealed) 0 else 1))
+    }
+
+    @Test fun relay26RecoveredOffsetStart() = relayOffset("tool.start", "A")
+    @Test fun relay26RecoveredOffsetCall() = relayOffset("tool_call", "A")
+    @Test fun relay26DifferentTurnStartsAtZero() = relayOffset("tool.start", "B")
+
+    private fun relayOffset(tool: String, turn: String) {
+        show(signed = true) { Sidebar(graph) {} }
+        intercept { if (it.url.encodedPath.endsWith("/messages")) """{"session_id":"S","profile":"default","messages":[]}"""
+            else """{"sessions":[{"id":"S","title":"Shared","source":"chat","last_active":1}]}""" }
+        val client = graph.client; val chat = graph.chat; val chats = graph.chats
+        val resumes = mutableListOf<JsonPrimitive>()
+        val socket = object : okhttp3.WebSocket {
+            override fun request() = okhttp3.Request.Builder().url("http://localhost/").build()
+            override fun queueSize() = 0L
+            override fun send(text: String): Boolean {
+                val rpc = Json.parseToJsonElement(text).jsonObject
+                if (rpc["method"] == JsonPrimitive("session.resume")) resumes += rpc.getValue("id") as JsonPrimitive
+                return true
+            }
+            override fun send(bytes: okio.ByteString) = false
+            override fun close(code: Int, reason: String?) = true
+            override fun cancel() {}
+        }
+        fun attach(epoch: Int) {
+            client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.set(client, socket)
+            client.bindFixtureTicket(graph.store)
+            graph.javaClass.getDeclaredMethod("setConnectedEpoch", Int::class.javaPrimitiveType).apply { isAccessible = true }.invoke(graph, epoch)
+            client.connected.value = true; settle(3)
+            if (epoch == 1) { chat.open("S", stored.title); settle(3) }
+            assertEquals(epoch, resumes.size)
+            client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
+                .invoke(client, """{"id":${resumes.last()},"result":{"session_id":"R$epoch","resumed":"S","running":${epoch == 2}}}""")
+            settle(4); assertEquals("R$epoch", chat.runtimeId)
+        }
+        attach(1); choose(ConversationView.Quick); awaitUi { chats.sessions.any { it.id == "S" } }
+        push("message.start", """{"turn_id":"A","submission_id":"sa"}""", "R1")
+        push("message.delta", """{"turn_id":"A","segment":0,"offset":0,"text":"ans"}""", "R1")
+        assertEquals("ans", chat.messages.last().text); assertTrue(chats.isStreaming(stored))
+        client.connected.value = false; settle(3); assertFalse(chats.isStreaming(stored)); attach(2)
+        push("message.start", """{"turn_id":"$turn"}""", "R2")
+        assertEquals(turn, chats.currentTurn(stored)?.id)
+        push(tool, """{"turn_id":"$turn","tool_id":"X","name":"lookup"}""", "R2")
+        fun signal(): Pair<Stage, List<String>> {
+            settle(5); assertTrue(text(stored.title).any { !it.boundsInWindow.isEmpty })
+            return chats.conversation(stored, graph.profile, emptySet(), emptySet()).primary to motionTags()
+        }
+        fun chunk(n: Int, s: String) = push("message.delta", """{"turn_id":"$turn","segment":0,"offset":$n,"text":"$s"}""", "R2")
+        val working = Stage.Busy to listOf("work-pulse"); val writing = Stage.Stream to listOf("reply-rotation")
+        assertEquals(working, signal()); val rows = chat.messages.toList()
+        var orders = 0; chats.drawer.onOrder = { orders++ }
+        repeat(16) { chunk(0, "ans") }; val replay = signal(); val cost = orders
+        if (turn == "A") assertEquals(rows, chat.messages.toList()) else assertEquals("ans", chat.messages.last().text)
+        chunk(1, "nswer"); assertEquals(writing, signal())
+        assertEquals(if (turn == "A") "wer" else "answer", chat.messages.last().text)
+        assertEquals(2, resumes.size)
+        println("RELAY26 $tool turn=$turn replayOrders=$cost totalOrders=$orders")
+        assertEquals("replay after resume", if (turn == "A") working else writing, replay)
+        if (turn == "A") { assertEquals(0, cost); assertTrue(orders > 0) }
+    }
+
+    private fun replayOffset(start: String, end: String) {
+        show { Sidebar(graph) {} }; val chats = graph.chats; val drawer = chats.drawer
+        var filters = 0; var counts = 0; var orders = 0; var history = 0
+        drawer.onFilterScan = { filters++ }; drawer.onCountScan = { counts++ }
+        drawer.onOrder = { orders++ }; drawer.onHistoryScan = { history++ }
+        fun work() = listOf(filters, counts, orders, history)
+        chats.sessions += stored.copy(updated = 5000.0)
+        chats.sessions.addAll(List(599) { stored.copy(id = "id$it", title = "Item $it", updated = 1000.0-it) })
+        choose(ConversationView.Quick); settle(); push("session.info", """{"stored_session_id":"S"}""")
+        startTurn("A"); chats.indicators.pending(destination(), "R", "sb")(Stage.Ack)
+        fun chunk(offset: Int, text: String) = push("message.delta", """{"turn_id":"A","segment":0,"offset":$offset,"text":"$text"}""")
+        fun signal(): Pair<Stage?,List<String>> {
+            settle(4); val item = chats.conversation(stored, graph.profile, emptySet(), emptySet())
+            assertEquals(Stage.Ack, item.delivery); assertTrue(text(stored.title).any { !it.boundsInWindow.isEmpty })
+            return item.primary to motionTags()
+        }
+        val writing = Stage.Stream to listOf("reply-rotation"); val busy = Stage.Busy to listOf("work-pulse")
+        val tool = """{"turn_id":"A","tool_id":"X"}"""
+        chunk(0, "ans"); assertEquals(writing, signal()); push(start, tool); assertEquals(busy, signal())
+        val baseline = work(); assertTrue(orders > 0 && filters > 0 && counts > 0 && drawer.list.layoutInfo.totalItemsCount >= 600)
+        repeat(16) { chunk(0, "ans") }; val replay = signal(); val after = work()
+        chunk(1, "nswer"); assertEquals(writing, signal()); push(end, tool); assertEquals(writing, signal())
+        val steady = work(); repeat(16) { chunk(6 + it, "!") }; assertEquals(writing, signal())
+        println("ANCHOR26 $start rows=600 control=$baseline replay=${after.zip(baseline) { a,b -> a-b }} stable=${work().zip(steady) { a,b -> a-b }}")
+        assertEquals("replayed bytes", busy, replay); assertEquals(baseline, after); assertEquals(steady, work()); assertEquals(0, history)
+    }
+
+    @Test fun fence26AlternatingWorkAndDeliveryOrder() {
+        show { Sidebar(graph) {} }; val chats = graph.chats; val drawer = chats.drawer
+        var filters = 0; var counts = 0; var orders = 0; var history = 0
+        drawer.onFilterScan = { filters++ }; drawer.onCountScan = { counts++ }
+        drawer.onOrder = { orders++ }; drawer.onHistoryScan = { history++ }
+        fun work() = listOf(filters, counts, orders, history)
+        chats.sessions += stored.copy(updated = 5000.0)
+        chats.sessions.addAll(List(599) { stored.copy(id = "id$it", title = "Item $it", updated = 1000.0-it) })
+        choose(ConversationView.Quick); settle(); push("session.info", """{"stored_session_id":"S"}""")
+        startTurn("A"); chats.indicators.pending(destination(), "R", "sb")(Stage.Ack); delta("A"); settle()
+        val baseline = work(); assertTrue(baseline.toString(), orders > 0 && filters > 0 && counts > 0)
+        assertTrue(drawer.list.layoutInfo.totalItemsCount >= 600)
+        fun checkSignal(primary: Stage) {
+            val item = chats.conversation(stored, graph.profile, emptySet(), emptySet())
+            assertEquals(primary, item.primary); assertEquals(Stage.Ack, item.delivery)
+            assertEquals("sort by send B, not activity A", Stage.Ack.ordinal, item.value(Field.Send))
+            assertEquals(listOf(if (primary == Stage.Stream) "reply-rotation" else "work-pulse"), motionTags())
+        }
+        repeat(16) { i ->
+            push("tool.start", """{"turn_id":"A","tool_id":"x$i"}"""); settle(4); checkSignal(Stage.Busy)
+            delta("A"); settle(4); checkSignal(Stage.Stream)
+        }
+        val extra = work().zip(baseline) { now, old -> now-old }
+        val steady = work(); repeat(32) { delta("A") }; settle()
+        println("FENCE26 rows=600 cycles=16 control=$baseline alternating=$extra steady=${work().zip(steady) { a,b -> a-b }}")
+        assertEquals(steady, work()); assertEquals(0, history)
+    }
+
+    @Test @Config(qualifiers = "it-rIT-w360dp-h800dp-mdpi")
+    fun signal26EveryItalianLayoutShowsOneLiveSlotBesideIndependentMarks() {
+        show { Box(Modifier.width(320.dp)) { Sidebar(graph) {} } }
+        val chats = graph.chats
+        val row = stored.copy(pinned = true, messageCount = 37)
+        chats.sessions.addAll(listOf(row, other))
+        chats.toggleStar(row); chats.markUnread(row)
+        push("session.info", """{"stored_session_id":"S"}""")
+        startTurn("A")
+        chats.indicators.pending(destination(), "R", "send-B")(Stage.Ack)
+        graph.requests += app.hermesandroid.net.ServerRequest("approval", "approval",
+            Json.parseToJsonElement("""{"session_id":"R","profile_name":"${graph.profile}"}""").jsonObject)
+        val visited = mutableSetOf<String>()
+        val classic = mutableSetOf<String>()
+        val defects = mutableListOf<String>()
+        for (view in ConversationView.entries) {
+            val name = host.get().getString(view.title)
+            choose(view)
+            for (layout in if (view == ConversationView.Classic) DrawerLayout.entries else listOf(DrawerLayout.Original)) {
+                graph.store.drawerAppearance = DrawerAppearance(layout, true, true)
+                val context = "$name/$layout"
+                fun checkRow(writing: Boolean) {
+                    settle(10)
+                    val expected = if (writing) "Sta scrivendo" else "Sta elaborando"
+                    val motion = if (writing) "reply-rotation" else "work-pulse"
+                    val rows = text(row.title).filter { !it.boundsInWindow.isEmpty && it.config.getOrNull(SemanticsActions.OnClick) != null }
+                    assertEquals(context, if (view == ConversationView.Lane) 2 else 1, rows.size)
+                    for (n in rows) {
+                        val labels = n.labels()
+                        val required = listOf(expected, "Non letta", "Fissata", "Preferita", "In attesa di approvazione", "Ricevuto dal server")
+                        if (required.any { k -> labels.count { it == k } != 1 } ||
+                            labels.count { it == "Sta scrivendo" || it == "Sta elaborando" } != 1)
+                            defects += "$context $expected: $labels"
+                        if (view != ConversationView.Classic && ("Messaggi totali" !in labels ||
+                                n.config[SemanticsProperties.Text].none { it.text == "37" })) defects += "$context total"
+                    }
+                    if (motionTags() != listOf(motion)) defects += "$context motion ${motionTags()}"
+                    assertEquals(Stage.Ack, phase())
+                    assertTrue(text(other.title).none { expected in it.labels() || "Non letta" in it.labels() })
+                }
+                push("tool.start", """{"turn_id":"A","tool_id":"call-${view.id}-${layout.id}"}""")
+                checkRow(false)
+                delta("A"); checkRow(true)
+                if (view == ConversationView.Classic) classic += layout.id
+                visited += name
+                println("SIGNAL26 $context")
+            }
+        }
+        assertEquals(setOf("Originale", "Indicatori compatti", "Doppia riga", "Registro a colonne", "Avatar di stato",
+            "Gruppi dinamici", "Percorso di invio", "Dettaglio progressivo", "Filtri rapidi", "Anteprima della bozza",
+            "Corsia delle attività"), visited)
+        assertEquals(setOf("original", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10"), classic)
+        assertTrue(defects.joinToString("\n"), defects.isEmpty())
+        finish("A"); settle()
+        assertEquals(Stage.Ack, phase()); assertTrue(motionTags().isEmpty())
+        assertTrue(text(row.title).all { "Conclusa" in it.labels() && "Ricevuto dal server" in it.labels() })
+    }
+
+    @Test fun review26NullAggregateAfterToken() = failedAggregate26(null)
+    @Test fun review26MalformedAggregateAfterToken() = failedAggregate26("""{"sessions":[{"id":"R","session_key":"S","status":"idle"},{}]}""")
+
+    private fun failedAggregate26(response: String?) {
+        bind(); startTurn("A"); delta("A")
+        val chats = graph.chats
+        val other = stored.copy(id = "other", title = "Other")
+        chats.sessions += other
+        push("session.info", """{"stored_session_id":"other"}""", "R2")
+        push("message.start", """{"turn_id":"B","submission_id":"sendB"}""", "R2")
+        val turn = requireNotNull(chats.currentTurn(other))
+        assertTrue(chats.phase(other).isWorking()); assertTrue(chats.isStreaming(stored))
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        val at = live.beginFetch()
+        repeat(3) { delta("A") }; assertEquals(at, live.version)
+        live.active(response?.let { Json.parseToJsonElement(it) }, at, graph.profile)
+        assertTrue(chats.isStreaming(stored)); assertTrue(chats.phase(stored).isWorking())
+        assertNull("token for A must not shield B", chats.phase(other))
+        assertNull(chats.reception(other)); assertFalse(chats.isUnread(other)); assertSame(turn, chats.currentTurn(other))
+        push("message.complete", """{"submission_id":"sendB","turn_id":"B","completion_id":"receiptB"}""", "R2")
+        assertNotNull(chats.reception(other)); assertNull(chats.currentTurn(other)); assertTrue(chats.isUnread(other))
+        assertTrue(chats.isStreaming(stored)); assertNull(chats.reception(stored))
+    }
+
+    @Test @Config(qualifiers = "it-rIT-w360dp-h800dp-mdpi")
+    fun rejoin26CallBeforeTurn() = rejoinTools("tool_call", "tool_result")
+
+    @Test @Config(qualifiers = "it-rIT-w360dp-h800dp-mdpi")
+    fun rejoin26StartBeforeTurn() = rejoinTools("tool.start", "tool.complete")
+
+    private fun rejoinTools(start: String, result: String) {
+        bind(); choose(ConversationView.Compact)
+        val chats = graph.chats
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        live.confirm("R", "S", true, "A" to "sa")
+        chats.indicators.pending(destination(), "R")(Stage.Ack)
+        fun tool(type: String, call: String, stamp: String = """"turn_id":"A"""") =
+            push(type, """{$stamp,"tool_id":"$call"}""")
+        fun visible(writing: Boolean) {
+            settle(6)
+            val row = text(stored.title).single { !it.boundsInWindow.isEmpty && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            val labels = row.labels()
+            assertEquals(labels.toString(), if (writing) 1 else 0, labels.count { it == "Sta scrivendo" })
+            assertEquals(labels.toString(), if (writing) 0 else 1, labels.count { it == "Sta elaborando" })
+            assertEquals(1, labels.count { it == "Ricevuto dal server" }); assertEquals(Stage.Ack, phase())
+            assertEquals(listOf(if (writing) "reply-rotation" else "work-pulse"), motionTags())
+        }
+        tool(start, "X"); tool(result, "X"); tool(start, "overlap", """"submission_id":"sa"""")
+        tool(result, "resultOnly")
+        tool(start, "foreign", """"turn_id":"A","profile":"helper"""")
+        tool(result, "wrongSid", """"turn_id":"A","stored_session_id":"T"""")
+        tool(start, "conflict", """"turn_id":"A","submission_id":"other"""")
+        tool(start, "different", """"turn_id":"B"""")
+        visible(false); assertNull(chats.currentTurn(stored)); assertNull(chats.reception(stored))
+        delta("A"); visible(true)
+        val active = requireNotNull(chats.currentTurn(stored))
+        assertEquals("sa", active.submission); assertFalse(chats.indicators.ownsOutput(graph.profile, "S", active))
+        val version = live.version
+        for (call in listOf("X", "overlap", "resultOnly")) {
+            tool(start, call)
+            assertTrue("replay $start $call after resume", chats.isStreaming(stored)); visible(true)
+            assertSame(active, chats.currentTurn(stored)); assertEquals(version, live.version)
+        }
+        tool(result, "overlap"); visible(true)
+        for (call in listOf("foreign", "wrongSid", "conflict", "different", "new")) {
+            tool(start, call); visible(false); delta("A"); visible(true)
+        }
+        repeat(2) { push(start, """{"turn_id":"A"}"""); visible(false); delta("A"); visible(true) }
+        assertNull(chats.reception(stored)); finish("A"); assertEquals(Stage.Ack, chats.indicators.get(graph.profile, "S").send)
+        startTurn("B"); delta("B"); assertEquals(Stage.Stream, phase())
+        tool(start, "X", """"turn_id":"B""""); assertFalse(chats.isStreaming(stored))
+        assertEquals(listOf("work-pulse"), motionTags()); finish("B"); assertNull(chats.indicators.get(graph.profile, "S").send)
+    }
+
+    @Test fun rejoin26ConfirmedNoPartialUsesStampedToolsOnly() {
+        bind()
+        val chats = graph.chats
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        live.confirm("R", "S", true)
+        push("tool_result", """{"tool_id":"X","turn_id":"A"}""")
+        push("tool_call", """{"tool_id":"Y","turn_id":"other"}""")
+        push("tool_call", """{"tool_id":"Z"}""")
+        assertNull(chats.currentTurn(stored)); assertNull(chats.reception(stored))
+        delta("A"); push("tool_call", """{"tool_id":"X","turn_id":"A"}""")
+        assertTrue("identified result before first text", chats.isStreaming(stored))
+        for (id in listOf("Y", "Z")) {
+            push("tool_call", """{"tool_id":"$id","turn_id":"A"}"""); assertFalse(chats.isStreaming(stored)); delta("A")
+        }
+    }
+
+    @Test fun rejoin26ToolsCannotAuthorizeAnAttemptOrCrossIdle() {
+        bind()
+        val chats = graph.chats
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        live.confirm("R", "S", true, "A" to "sa")
+        chats.indicators.pending(destination(), "R")(Stage.Ack)
+        push("tool.start", """{"tool_id":"X","turn_id":"A"}""")
+        push("tool_result", """{"tool_id":"Y","submission_id":"sa"}""")
+        live.confirm("R", "S", true) // voice lane repeats the running resume without its own partial
+        push("message.delta", """{"text":"legacy"}""")
+        assertNull(chats.currentTurn(stored)); assertEquals(Stage.Ack, phase()); assertTrue(chats.isStreaming(stored))
+        push("tool_call", """{"tool_id":"X","turn_id":"A"}""")
+        assertTrue("overlap before reconstruction", chats.isStreaming(stored)); assertNull(chats.currentTurn(stored))
+        push("message.start", """{"submission_id":"sa"}"""); delta("A")
+        push("tool.start", """{"tool_id":"Y","turn_id":"A"}""")
+        assertTrue(chats.isStreaming(stored)); assertEquals(Stage.Ack, phase()); assertNull(chats.reception(stored))
+        live.disconnect()
+        live.confirm("R", "S", true, "A" to "sa")
+        push("tool.start", """{"tool_id":"X","turn_id":"A"}""")
+        live.confirm("R", "S", false); live.confirm("R", "S", true, "A" to "sa")
+        delta("A"); push("tool.start", """{"tool_id":"X","turn_id":"A"}""")
+        assertFalse(chats.isStreaming(stored)); assertNull(chats.reception(stored))
+    }
+
+    @Test fun rejoin26ToolLifetimeAndBound() {
+        val live = SessionListLive({ _, _, _ -> }, {})
+        var epoch = 1
+        fun send(kind: String, payload: String) {
+            val wire = """{"method":"event","params":{"type":"$kind","session_id":"R","payload":$payload}}"""
+            val event = app.hermesandroid.net.parseFrames(wire).single() as app.hermesandroid.net.HermesEvent
+            live.event(event, "default", epoch = epoch)
+        }
+        fun call(id: String, turn: String) = send("tool_call", """{"turn_id":"$turn","tool_id":"$id"}""")
+        fun text(turn: String) = send("message.delta", """{"turn_id":"$turn","text":"reply"}""")
+        live.confirm("R", "S", true, "A" to null); call("X", "A")
+        live.confirm("R", "T", true, "B" to null); text("B"); call("X", "B")
+        assertNull(live.turn("S")); assertNull(live.streaming["T"]); assertEquals("B", live.turn("T")?.id)
+        live.disconnect(); epoch++
+        live.confirm("R", "S", true, "A" to null); call("X", "A")
+        live.disconnect(); epoch++
+        live.confirm("R", "S", true, "A" to null); text("A"); call("X", "A"); assertNull(live.streaming["S"])
+        live.disconnect(); epoch++
+        live.confirm("R", "S", true, "A" to null); call("X", "A"); text("B"); call("X", "B")
+        assertNull(live.streaming["S"]); assertEquals("B", live.turn("S")?.id)
+        live.disconnect(); epoch++
+        live.confirm("R", "S", true, "A" to null)
+        repeat(257) { call("X$it", "A") }; assertNull(live.turn("S"))
+        text("A"); call("X256", "A"); assertEquals(true, live.streaming["S"])
+        call("X0", "A"); assertNull(live.streaming["S"]); assertTrue(live.receipts.isEmpty())
+    }
+
+    @Test fun recheck26ReplayOpenToolStart() = openTool26("tool.start", "tool.complete")
+    @Test fun recheck26ReplayOpenToolCall() = openTool26("tool_call", "tool_result")
+
+    private fun openTool26(start: String, end: String) {
+        bind(); choose(ConversationView.Compact); startTurn("A"); delta("A")
+        fun tool(type: String, call: String, turn: String = "A", profile: String = graph.profile) =
+            push(type, """{"turn_id":"$turn","tool_id":"$call","profile_name":"$profile"}""")
+        val chats = graph.chats
+        val active = requireNotNull(chats.currentTurn(stored))
+        tool(start, "X"); tool(start, "Y"); tool(end, "X"); delta("A")
+        assertTrue(chats.isStreaming(stored)); assertEquals(listOf("reply-rotation"), motionTags())
+        tool(start, "Y")
+        assertTrue("duplicate open $start Y", chats.isStreaming(stored))
+        assertEquals(listOf("reply-rotation"), motionTags()); assertSame(active, chats.currentTurn(stored))
+        tool(end, "Y"); tool(start, "Z", profile = "helper"); assertTrue(chats.isStreaming(stored))
+        tool(start, "Z"); assertFalse(chats.isStreaming(stored)); assertEquals(listOf("work-pulse"), motionTags())
+        assertNull(chats.reception(stored)); finish("A"); startTurn("B"); delta("B")
+        tool(start, "Y", "B"); assertFalse(chats.isStreaming(stored)); assertEquals(listOf("work-pulse"), motionTags())
+    }
+
+    @Test @Config(qualifiers = "it-rIT-w360dp-h800dp-mdpi")
+    fun recheck26QueuedReceiptBesideUncertainAnswer() = uncertainRow26(true)
+
+    @Test @Config(qualifiers = "it-rIT-w360dp-h800dp-mdpi")
+    fun recheck26OwnReceiptIsNotAnotherSubmission() = uncertainRow26(false)
+
+    private fun uncertainRow26(queued: Boolean) {
+        bind()
+        val chats = graph.chats
+        val old = """{"text":"previous","status":"complete"}"""
+        startTurn("old"); push("message.complete", old)
+        val prior = requireNotNull(chats.reception(stored))
+        if (!queued) chats.indicators.pending(destination(), "R")(Stage.Ack)
+        startTurn("A"); delta("A")
+        val active = requireNotNull(chats.currentTurn(stored))
+        if (queued) chats.indicators.pending(destination(), "R")(Stage.Ack)
+        assertEquals(!queued, chats.indicators.ownsOutput(graph.profile, "S", active))
+        push("message.complete", old)
+        assertTrue(active.uncertain.value); assertTrue(chats.isStreaming(stored)); assertEquals(prior, chats.reception(stored))
+        val defects = mutableListOf<String>()
+        fun checkRow(label: String, writing: Boolean) {
+            settle(10)
+            val rows = text(stored.title).filter { !it.boundsInWindow.isEmpty && it.config.getOrNull(SemanticsActions.OnClick) != null }
+            assertEquals(label, if (graph.store.conversations.view == ConversationView.Lane) 2 else 1, rows.size)
+            for (row in rows) {
+                val labels = row.labels()
+                if (labels.count { it == "Sta scrivendo" } != (if (writing) 1 else 0) ||
+                    labels.count { it == "Esito non confermato" } != (if (writing) 1 else 0) ||
+                    labels.count { it == "Ricevuto dal server" } != (if (queued) 1 else 0) ||
+                    labels.count { it == "Conclusa" } != (if (writing) 0 else 1)) defects += "$label $labels"
+            }
+            assertEquals(label, if (writing) listOf("reply-rotation") else emptyList<String>(), motionTags())
+        }
+        for (view in ConversationView.entries) {
+            choose(view)
+            for (layout in if (view == ConversationView.Classic) DrawerLayout.entries else listOf(DrawerLayout.Original)) {
+                graph.store.drawerAppearance = DrawerAppearance(layout, true, true)
+                checkRow("$view/$layout", true)
+                println("RECHECK26 queued=$queued $view/$layout")
+            }
+        }
+        assertEquals(Stage.Ack, chats.indicators.get(graph.profile, "S").send)
+        finish("A"); assertNull(chats.currentTurn(stored)); assertFalse(active.uncertain.value)
+        assertEquals(if (queued) Stage.Ack else null, chats.indicators.get(graph.profile, "S").send)
+        choose(ConversationView.Classic); checkRow("terminal", false)
+        assertTrue(defects.joinToString("\n"), defects.isEmpty())
+    }
+
+    @Test fun review26ReplayedToolCall() = replay26("tool_call", "tool_result")
+    @Test fun review26ReplayedToolStart() = replay26("tool.start", "tool.complete")
+
+    private fun replay26(start: String, result: String) {
+        bind(); choose(ConversationView.Compact); startTurn("A"); delta("A")
+        fun tool(type: String, id: String, turn: String = "A", profile: String = graph.profile) =
+            push(type, """{"turn_id":"$turn","tool_id":"$id","profile_name":"$profile"}""")
+        val chats = graph.chats
+        tool(start, "X"); tool(start, "Y"); assertFalse(chats.isStreaming(stored))
+        tool(result, "X"); delta("A"); tool(result, "Y")
+        for (id in listOf("X", "Y")) {
+            tool(start, id); assertTrue("replay $start $id", chats.isStreaming(stored))
+            assertEquals(listOf("reply-rotation"), motionTags()); assertNull(chats.reception(stored))
+        }
+        tool(result, "Z", profile = "helper"); tool(start, "Z")
+        assertFalse(chats.isStreaming(stored)); assertEquals(listOf("work-pulse"), motionTags())
+        finish("A"); startTurn("B"); delta("B"); tool(start, "X", "B")
+        assertFalse("new turn may reuse an ID", chats.isStreaming(stored))
+    }
+
+    @Test fun review26ReadDrawerDoesNotSerializeUnchangedWatermarks() {
+        val open = mutableStateOf(false)
+        show(true) { Box(Modifier.offset(x = if (open.value) 0.dp else (-800).dp)) { Sidebar(graph) {} } }
+        intercept { """{"messages":[]}""" }
+        val chats = graph.chats
+        chats.sessions += stored
+        chats.sessions.addAll(List(599) { stored.copy(id = "id$it", title = "Item $it") })
+        chats.markAllRead(); graph.route.enterChat(drawer = false)
+        graph.chat.open("S", stored.title, graph.profile); settle()
+        assertTrue(chats.chatSurfaceVisible); assertFalse(chats.isUnread(stored))
+        val field = ChatsState::class.java.getDeclaredField("prefs").apply { isAccessible = true }
+        val prefs = field.get(chats) as android.content.SharedPreferences
+        val writes = mutableListOf<Int>()
+        field.set(chats, object : android.content.SharedPreferences by prefs {
+            override fun edit(): android.content.SharedPreferences.Editor {
+                val delegate = prefs.edit()
+                return object : android.content.SharedPreferences.Editor by delegate {
+                    override fun putString(key: String?, value: String?): android.content.SharedPreferences.Editor {
+                        if (key?.startsWith("seen-v3:") == true) writes += Json.parseToJsonElement(requireNotNull(value)).jsonObject.size
+                        return delegate.putString(key, value)
+                    }
+                }
+            }
+        })
+        try {
+            fun drawer(value: Boolean) { open.value = value; settle(); assertEquals(!value, chats.chatSurfaceVisible) }
+            repeat(3) { drawer(true); drawer(false) }
+            val unchanged = writes.toList(); writes.clear()
+            drawer(true); chats.markUnread(stored); assertTrue(chats.isUnread(stored))
+            drawer(false); assertFalse(chats.isUnread(stored))
+            println("review26 seen unchanged=$unchanged changed=$writes")
+            assertEquals(listOf(600, 600), writes); assertEquals(emptyList<Int>(), unchanged)
+        } finally { field.set(chats, prefs) }
+    }
+
+    @Test fun signal26ToolPairsAndReasoningNeverConsumeAQueuedAttempt() {
+        bind(); choose(ConversationView.Compact)
+        startTurn("A"); delta("A")
+        val chats = graph.chats
+        chats.indicators.pending(destination(), "R", "B")(Stage.Lost)
+        fun event(type: String, id: String, turn: String = "A", profile: String = graph.profile) =
+            push(type, """{"turn_id":"$turn","tool_id":"$id","profile_name":"$profile","text":"private"}""")
+        event("tool_result", "orphan"); event("tool.start", "different", "old"); event("tool_call", "wrong", profile = "helper")
+        assertTrue(chats.isStreaming(stored))
+        event("tool_call", "one"); assertFalse("tool_call must interrupt writing", chats.isStreaming(stored))
+        event("tool.start", "two"); event("tool.complete", "two"); event("tool_result", "one")
+        assertNull(chats.reception(stored)); assertEquals(Stage.Lost, phase())
+        assertEquals(listOf("work-pulse"), motionTags())
+        for (kind in listOf("tool.start", "tool_call", "thinking.delta", "reasoning.delta", "message.reasoning", "message.reasoning.delta", "reasoning.available")) {
+            delta("A"); assertTrue(chats.isStreaming(stored))
+            event(kind, "open-$kind"); assertFalse(kind, chats.isStreaming(stored))
+            push("message.token", """{"turn_id":"A","text":"next"}""")
+            event("tool_result", "open-$kind"); assertTrue(chats.isStreaming(stored))
+            assertEquals(Stage.Lost, phase()); assertEquals(listOf("reply-rotation"), motionTags())
+            assertTrue(text("private").isEmpty())
+        }
+        finish("A"); event("tool.start", "stale"); event("tool_call", "stale"); push("tool.start", "{}")
+        assertFalse(chats.phase(stored).isWorking()); assertEquals(Stage.Lost, phase())
+        val stamp = chats.reception(stored)
+        push("message.start", """{"turn_id":"new","submission_id":"B"}""")
+        delta("new"); event("tool.start", "stale"); finish("A")
+        assertEquals(Stage.Stream, phase()); assertEquals(stamp, chats.reception(stored))
+        push("message.complete", """{"turn_id":"new","status":"interrupted"}""")
+        assertEquals(Stage.Stopped, phase()); assertEquals(stamp, chats.reception(stored))
+        startTurn("C"); delta("C"); push("message.complete", """{"turn_id":"C","status":"error"}""")
+        assertEquals(Stage.Failed, phase()); assertEquals(stamp, chats.reception(stored))
+        assertTrue(motionTags().isEmpty())
+    }
+
+    @Test fun signal26WaitingIsNotRunningAndAnUnconfirmedSendCannotHideOutput() {
+        bind(); choose(ConversationView.Groups)
+        click(text("By status").single())
+        val chats = graph.chats
+        chats.running["S"] = "waiting"; settle()
+        assertTrue(motionTags().isEmpty()); assertTrue("Awaiting approval" in text(stored.title).single().labels())
+        chats.applyFilter(Filter.Running); settle(); assertTrue(text(stored.title).isEmpty())
+        startTurn("A"); delta("A")
+        val answer = chats.indicators.pending(destination(), "R", "B"); settle()
+        assertTrue(text("In progress").isNotEmpty()); assertEquals(Stage.Waiting, phase())
+        assertEquals(listOf("reply-rotation"), motionTags())
+        answer(Stage.Lost); settle(); assertEquals(Stage.Lost, phase())
+        assertTrue(text("In progress").isNotEmpty()); assertEquals(listOf("reply-rotation"), motionTags())
+        choose(ConversationView.Lane)
+        assertEquals(2, text(stored.title).size)
+        assertTrue(text(stored.title).all { "Outcome unconfirmed" in it.labels() && "Reply" in it.labels() })
+        ChatsState::class.java.getDeclaredMethod("resetLive").apply { isAccessible = true }.invoke(chats)
+        push("message.delta", """{"text":"orphan"}"""); settle()
+        assertTrue(text(stored.title).isEmpty()); assertTrue(motionTags().isEmpty()); assertEquals(Stage.Lost, phase())
+    }
+
+    @Test fun signal26UnreadSurvivesNextTurnAndLeavingBehindDrawer() {
+        val drawer = mutableStateOf(false)
+        show(true) { Box(Modifier.offset(x = if (drawer.value) 0.dp else (-800).dp)) { Sidebar(graph) {} } }
+        intercept { """{"messages":[]}""" }
+        val chats = graph.chats
+        chats.sessions += stored
+        graph.route.enterChat(drawer = false)
+        graph.chat.open("S", stored.title, graph.profile); settle()
+        assertTrue(chats.chatSurfaceVisible); assertTrue(graph.chat.isOpen)
+        push("session.info", """{"stored_session_id":"S"}""")
+        startTurn("A"); finish("A"); assertFalse(chats.isUnread(stored))
+        drawer.value = true; settle(); assertFalse(chats.chatSurfaceVisible)
+        startTurn("B"); finish("B"); assertTrue(chats.isUnread(stored))
+        startTurn("C"); delta("C"); assertTrue("next turn must not read B", chats.isUnread(stored))
+        finish("C"); graph.chat.close(); settle()
+        assertTrue("drawer covered the chat", chats.isUnread(stored))
+        chats.markSeen(stored.id); assertFalse(chats.isUnread(stored))
+        chats.markUnread(stored); settle(); assertTrue("Unread" in text(stored.title).single().labels())
+        chats.markAllRead(); settle(); assertFalse("Unread" in text(stored.title).single().labels())
+    }
+
+    @Test fun signal26ClosingCoveredChatDoesNotReadItsLastReply() {
+        show(true) { Sidebar(graph) {} }
+        intercept { """{"messages":[]}""" }
+        graph.route.enterChat(drawer = false)
+        graph.chats.sessions += stored
+        graph.chat.open(stored.id, stored.title); settle()
+        push("session.info", """{"stored_session_id":"S"}""")
+        startTurn("A"); finish("A"); assertTrue(graph.chats.isUnread(stored))
+        graph.chat.close(); assertTrue("closing behind drawer", graph.chats.isUnread(stored))
+    }
+
+    @Test fun signal26LegendExplainsTotalsAndDeliveryInItalian() {
+        show { app.hermesandroid.settings.SettingsScreen(graph, 0.dp) {} }
+        click(text("Appearance").single())
+        assertEquals("activity switch", 1, text("Animate activity icons").size)
+        assertNotNull(text("Animate activity icons").single().config.getOrNull(SemanticsProperties.ToggleableState))
+        val it = host.get().createConfigurationContext(android.content.res.Configuration(host.get().resources.configuration).apply {
+            setLocale(java.util.Locale.ITALIAN)
+        })
+        fun translation(key: String) = it.getString(it.resources.getIdentifier(key, "string", it.packageName))
+        assertEquals("Non letta", translation("v3_unread_row"))
+        assertEquals("Messaggi totali", translation("v3_total"))
+        assertFalse(translation("v3_sending").contains("ACK"))
+    }
+
+    @Test fun signal26SecondChunkFencesAnOlderSnapshotOnlyForItsRow() {
+        show(true) { Sidebar(graph) {} }
+        val chats = graph.chats
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var calls = 0
+        var hold = false
+        val source = object : SessionListSource {
+            override suspend fun catalog(path: String) = Json.parseToJsonElement("""{"sessions":[{"id":"S","title":"Shared"}]}""")
+            override suspend fun rpc(method: String): kotlinx.serialization.json.JsonElement {
+                if (method == "subagent.roster") return Json.parseToJsonElement("""{"sessions":[]}""")
+                check(method == "session.active_list"); calls++
+                if (hold) gate.await()
+                return Json.parseToJsonElement("""{"sessions":[{"id":"R","session_key":"S","status":"idle"},{"id":"D","session_key":"desktop","status":"running"}]}""")
+            }
+        }
+        ChatsState::class.java.getDeclaredField("source").apply { isAccessible = true }.set(chats, source)
+        graph.client.connected.value = true; awaitUi { calls > 0 && chats.sessions.size == 1 }
+        startTurn("A"); delta("A")
+        val at = calls; hold = true; push("subagent.complete", "{}")
+        assertEquals(at + 1, calls)
+        delta("A")
+        gate.complete(Unit); settle()
+        assertTrue("late snapshot", graph.chats.isStreaming(stored))
+        assertEquals("running", chats.running["desktop"]); assertEquals(at + 1, calls)
+        push("subagent.complete", "{}"); assertEquals(at + 2, calls)
+        assertFalse(graph.chats.isStreaming(stored)); assertNull(graph.chats.reception(stored))
+    }
+
+    @Test fun signal26PulseHonorsVisibilityPausePanelsAndOptOutAcrossRestarts() {
+        val visible = mutableStateOf(true)
+        val settings = mutableStateOf(false)
+        val reduced = mutableStateOf(false)
+        show { androidx.compose.runtime.CompositionLocalProvider(app.hermesandroid.ui.theme.LocalReducedMotion provides reduced.value) {
+            if (settings.value) app.hermesandroid.settings.ConversationAppearanceSettings(graph.store)
+            else Box(Modifier.offset(x = if (visible.value) 0.dp else (-800).dp)) { Sidebar(graph) {} }
+        } }
+        graph.chats.sessions += stored
+        push("session.info", """{"stored_session_id":"S","running":true}"""); settle()
+        assertEquals(listOf("work-pulse"), motionTags())
+        visible.value = false; settle(); assertTrue(motionTags().isEmpty())
+        visible.value = true; settle(); assertEquals(listOf("work-pulse"), motionTags())
+        host.pause(); settle(); assertTrue(motionTags().isEmpty()); host.resume(); settle()
+        reduced.value = true; settle(); assertTrue(motionTags().isEmpty())
+        reduced.value = false; settle(); assertEquals(listOf("work-pulse"), motionTags())
+        click(label("Signal key").single()); assertTrue(motionTags().isEmpty())
+        assertTrue(windowsWithText("Reading and other signals").isNotEmpty())
+        settings.value = true; settle()
+        click(text("Animate activity icons").single())
+        val saved = Store(host.get(), false).conversations
+        assertNotEquals(ConversationOptions(), saved)
+        graph.store.conversations = saved
+        settings.value = false; settle(); assertTrue(motionTags().isEmpty())
+        startTurn("A"); delta("A")
+        for (view in ConversationView.entries) {
+            choose(view); assertTrue(motionTags().isEmpty()); assertTrue("Reply" in text(stored.title).first().labels())
+        }
+        settings.value = true; settle(); click(text("Animate activity icons").single())
+        settings.value = false; settle(); assertEquals(listOf("reply-rotation"), motionTags())
+    }
+
+    @Test fun signal26StaleAggregateDuringSecondChunkAndImmediateVisibleRefresh() {
+        val visible = mutableStateOf(false)
+        show(true) { Box(Modifier.offset(x = if (visible.value) 0.dp else (-800).dp)) { Sidebar(graph) {} } }
+        val chats = graph.chats
+        var calls = 0
+        var held: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+        var status = "running"
+        val service = object : SessionListSource {
+            override suspend fun catalog(path: String) = Json.parseToJsonElement("""{"sessions":[{"id":"S","title":"Shared"},{"id":"D","title":"Desktop"}]}""")
+            override suspend fun rpc(method: String): kotlinx.serialization.json.JsonElement {
+                if (method == "subagent.roster") return Json.parseToJsonElement("""{"sessions":[]}""")
+                check(method == "session.active_list"); calls++
+                val result = Json.parseToJsonElement("""{"sessions":[{"id":"R","session_key":"S","status":"$status"},{"id":"RD","session_key":"D","status":"$status"}]}""")
+                held?.await(); return result
+            }
+        }
+        ChatsState::class.java.getDeclaredField("source").apply { isAccessible = true }.set(chats, service)
+        graph.client.connected.value = true; awaitUi { calls > 0 && chats.sessions.size == 2 }
+        val initial = calls
+        choose(ConversationView.Quick); visible.value = true; settle()
+        assertEquals("opening an already loaded drawer", initial + 1, calls)
+        assertTrue("Processing" in text("Desktop").single().labels())
+        host.pause(); settle(); host.resume(); settle(); assertEquals(initial + 2, calls)
+        startTurn("A"); delta("A"); settle()
+        status = "idle"; held = kotlinx.coroutines.CompletableDeferred()
+        push("subagent.complete", "{}"); val at = calls; assertEquals(initial + 3, at)
+        var work = 0
+        chats.drawer.onOrder = { work++ }; chats.drawer.onCountScan = { work++ }; chats.drawer.onFilterScan = { work++ }
+        repeat(30) { delta("A") }; settle(); assertEquals(0, work)
+        held!!.complete(Unit); held = null; settle()
+        assertTrue("stale idle cannot erase text", chats.isStreaming(stored))
+        assertFalse(chats.phase(chats.sessions.single { it.id == "D" }).isWorking())
+        assertEquals(at, calls); assertEquals(listOf("reply-rotation"), motionTags())
+        graph.client.connected.value = false; settle(); assertTrue(motionTags().isEmpty())
+        status = "running"; graph.client.connected.value = true; settle()
+        assertEquals(at + 1, calls); assertFalse(chats.isStreaming(stored))
+        assertTrue("Processing" in text("Desktop").single().labels())
+    }
+
+    @Test fun signal26ReadOnlyChildReceivesItsOwnActivityAndMark() {
+        show(true) { Sidebar(graph) {} }
+        intercept { """{"sessions":[{"id":"parent","title":"Root","profile":"default"},{"id":"child","title":"Needle","profile":"default","source":"subagent","parent_session_id":"parent"}]}""" }
+        val chats = graph.chats
+        chats.refresh(); awaitUi { chats.sessions.size == 2 }
+        chats.markUnread(chats.sessions.single { it.id == "child" })
+        push("session.info", """{"stored_session_id":"child"}"""); startTurn("A"); delta("A")
+        for (view in listOf(ConversationView.Classic, ConversationView.Detail)) {
+            choose(view); chats.onQueryChange("Needle"); settle()
+            val child = text("Needle").single()
+            assertEquals("Open read-only history", child.config.getOrNull(SemanticsActions.OnClick)?.label)
+            assertTrue("$view: ${child.labels()}", "Reply" in child.labels() && "Unread" in child.labels())
+            assertNull(graph.chat.storedId)
+        }
+    }
+
+    @Test fun signal26UnreadWithoutOutcomeSurvivesReloadButNeverSuppliesRuntimeIdle() {
+        bind()
+        val chats = graph.chats
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        val reload = ChatsState::class.java.getDeclaredMethod("loadLocal").apply { isAccessible = true }
+        fun checkUnknown(unread: Boolean) {
+            assertNull(chats.phase(stored))
+            assertEquals(unread, chats.isUnread(stored))
+            assertEquals("B", chats.currentTurn(stored)?.id)
+        }
+        startTurn("A"); finish("A")
+        val received = requireNotNull(chats.reception(stored))
+        startTurn("B"); delta("B")
+        assertTrue(chats.isUnread(stored)); assertTrue(chats.isStreaming(stored))
+        live.active(null, live.version)
+        checkUnknown(true)
+        reload.invoke(chats); checkUnknown(true)
+        chats.markSeen(stored.id); checkUnknown(false)
+        reload.invoke(chats); checkUnknown(false)
+        live.active(Json.parseToJsonElement("""{"sessions":[{"id":"R","session_key":"S","status":"idle"}]}"""), live.version)
+        assertEquals("idle", chats.phase(stored)); assertFalse(chats.isUnread(stored))
+        assertEquals(received, chats.reception(stored)); assertEquals("B", chats.currentTurn(stored)?.id)
+        push("message.complete", """{"turn_id":"B","status":"complete"}""")
+        assertNull(chats.currentTurn(stored)); assertEquals(Stage.Done, phase()); assertTrue(chats.isUnread(stored))
+        reload.invoke(chats); assertEquals("finished", chats.phase(stored)); assertTrue(chats.isUnread(stored))
+        startTurn("C"); live.active(null, live.version); reload.invoke(chats)
+        assertNull(chats.phase(stored)); assertTrue(chats.isUnread(stored))
+        push("message.complete", """{"turn_id":"C","status":"interrupted"}""")
+        assertEquals(Stage.Stopped, phase()); assertTrue(chats.isUnread(stored))
+    }
+
     @Test fun v3BoundaryUnknownDeliverySurvivesDisconnectAndLateAck() {
         bind()
         startTurn("A"); finish("A")

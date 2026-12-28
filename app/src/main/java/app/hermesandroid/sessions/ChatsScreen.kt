@@ -106,6 +106,9 @@ import androidx.annotation.StringRes
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import app.hermesandroid.R
@@ -135,8 +138,10 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
     val s = graph.chats
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
     val resumed = app.hermesandroid.ui.theme.resumeKey()
-    DisposableEffect(s, resumed, open) {
-        s.chatSurfaceVisible = resumed && !open
+    var measured by remember { mutableStateOf(false) }
+    DisposableEffect(s, resumed, open, measured) {
+        s.chatSurfaceVisible = measured && resumed && !open
+        if (s.chatSurfaceVisible) s.markVisibleChatSeen()
         onDispose { s.chatSurfaceVisible = false }
     }
     LaunchedEffect(s, open, lifecycle) {
@@ -148,7 +153,10 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
         val classic = graph.store.conversations.view == ConversationView.Classic
         // Keep a measurable host offscreen, not a second subscriber to every private draft.
         // Presentation owns the list state, query controls and disclosure across re-entry.
-        Box(Modifier.fillMaxSize().onGloballyPositioned { position -> open = position.boundsInWindow().width > 0f }) {
+        Box(Modifier.fillMaxSize().onGloballyPositioned { position ->
+            open = !position.boundsInWindow().isEmpty
+            measured = true
+        }) {
             if (!classic && !(open && resumed)) return@Box
             val eligible by remember(s) { derivedStateOf { s.eligible() } }
             val catalog by remember(s) { derivedStateOf { s.listed } }
@@ -165,7 +173,10 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
                     (presentation.controls.pins == PinMode.First || presentation.controls.pins == PinMode.Mixed)
                 remember(hierarchy, filtered, includeLive) { hierarchy.project(filtered, includeLive) }
             }
-            SidebarContent(graph, presentation, eligible, delegate, open && resumed, onClose)
+            val active = open && resumed && graph.page == null && !graph.showCall && graph.bots.room == null && !delegate.historyOpen
+            CompositionLocalProvider(LocalActivityMotion provides (active && graph.store.conversations.animateActivity)) {
+                SidebarContent(graph, presentation, eligible, delegate, open && resumed, onClose)
+            }
         }
     }
 }
@@ -218,6 +229,7 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
             }
         }
         val controls = presentation.controls
+        CompositionLocalProvider(LocalActivityMotion provides (LocalActivityMotion.current && !profilesSheet && dialog == null)) {
         ConversationList(graph, delegate, waiting, active, connected, lastError, ::go,
             { leaveSearch(); graph.chat.openNew(); onClose() }, { profilesSheet = true }, ::toggleSearch,
             { SearchField(s, profileTitle(profile), searchFocus(focusSearch) { focusSearch = false }) }) { item ->
@@ -226,7 +238,7 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
             if (chat.treeHistoryOnly) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     delegate.Branch(chat)
-                    InlineDelegateRow(chat.title, 0, false, false, {}, delegate.historyAction(chat))
+                    InlineDelegateRow(chat.title, 0, false, false, {}, delegate.historyAction(chat), item)
                 }
             } else SidebarRow(s, chat, item.approval, { dialog = it }, DrawerEntry(chat, 0), appearance,
                 controls.details[key] == true, { if (controls.details.remove(key) == null) controls.details[key] = true },
@@ -237,12 +249,19 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
                 open(chat.id, chat.title, chat.profile)
             }
         }
+        }
         Dialogs(s, dialog) { dialog = null }
         return
     }
+    var legend by remember { mutableStateOf(false) }
+    if (legend) AlertDialog(onDismissRequest = { legend = false },
+        title = { Text(stringResource(R.string.v3_legend)) },
+        text = { Column(Modifier.verticalScroll(rememberScrollState())) { SignalLegend() } },
+        confirmButton = { TextButton(onClick = { legend = false }) { Text(stringResource(android.R.string.ok)) } })
     Column(Modifier.fillMaxSize().then(if(original) Modifier else Modifier.background(c.canvas).imePadding()).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 10.dp, top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Wordmark(stringResource(R.string.app_name), CType.title3, Modifier.weight(1f))
+            CapsuleIcon(AF.Info, stringResource(R.string.v3_legend), tint = c.secondary) { legend = true }
             Box {
                 CapsuleIcon(AF.FilterList, stringResource(R.string.chatsscreen_filters), tint = if (s.filter != Filter.All) c.text else c.secondary, dot = if (graph.requests.isNotEmpty()) c.attention else null) { filterMenu = true }
                 FilterMenu(s, filterMenu) { filterMenu = false }
@@ -283,6 +302,8 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
             }
         }
         val bands = remember(rootsOnly,layout,startOfToday,flat,queried,locale) { drawerBands(rootsOnly,layout,startOfToday,flat,queried,locale) }
+        val allowMotion = LocalActivityMotion.current && !legend && !filterMenu && !profilesSheet && dialog == null
+        CompositionLocalProvider(LocalActivityMotion provides allowMotion) {
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(bottom = 12.dp)) { presentation.rows(this) {
             // Avoid animateItem ghost fade-out/placement glide in the conversation list: live session
             // reorders and band transitions otherwise paint moving/fading rows over neighbor text.
@@ -326,7 +347,8 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
                         if (chat.treeHistoryOnly) {
                             Row(verticalAlignment=Alignment.CenterVertically) {
                                 delegate.Branch(chat)
-                                InlineDelegateRow(chat.title,0,false,false,{},delegate.historyAction(chat))
+                                InlineDelegateRow(chat.title,0,false,false,{},delegate.historyAction(chat),
+                                    s.drawerItem(chat, s.awaiting(chat, waiting)))
                             }
                             return
                         }
@@ -352,6 +374,7 @@ fun Sidebar(graph: AppGraph, onClose: () -> Unit) {
                 }
             }
         } }
+        }
         Divider(inset = 0.dp)
         if (!original) DrawerFooter(layout,profile,graph.avatars[profile],{go(Page.Settings)},{profilesSheet=true},{graph.chat.openNew();onClose()})
         else Row(
@@ -393,7 +416,7 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
     val c = C.colors
     val view = LocalView.current
     val runState = s.phase(row)
-    val isRunning = runState.isWorking() && !needsApproval
+    val projected = item ?: s.drawerItem(row, needsApproval)
     val unread = s.isUnread(row)
     var menu by remember { mutableStateOf(false) }
     // Letting go past the line acts once and the row snaps back at once (an animated reset left it swiped away while
@@ -421,28 +444,31 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
                     )
                 }
                 .combinedClickable(onClick = { Haptic.Light.perform(view); onClick() }, onLongClick = { Haptic.Medium.perform(view); menu = true })
-        val signals = DrawerSignals(needsApproval,unread,runState.takeIf { activeOwner || !it.isWorking() },s.isStarred(row),s.botOf(row),selected,
-            s.liveCount(row).takeIf { activeOwner },s.lastEvent(row),s.liveModel(row))
+        val signals = DrawerSignals(needsApproval,unread,runState,projected.star,s.botOf(row),selected,
+            s.liveCount(row).takeIf { activeOwner },s.lastEvent(row),projected.model,projected)
+        CompositionLocalProvider(LocalActivityMotion provides (LocalActivityMotion.current && !menu)) {
         if (item != null && options != null) ConversationBody(item, options, signals, expanded, toggleDetail, gestures, branch)
         else if(appearance.layout != DrawerLayout.Original) DrawerRowBody(entry,appearance,
             signals,
             expanded,toggleDetail,gestures,branch)
         else Column(if (swipe.dismissDirection != SwipeToDismissBoxValue.Settled) Modifier.background(c.surface) else Modifier) { Row(
-            gestures.padding(horizontal = 22.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+            gestures.padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             branch()
             Icon(sourceStyle(row.source, c).first, null, tint = c.tertiary, modifier = Modifier.size(16.dp))
-            Text(row.title, style = if (unread) CType.callout.medium() else CType.callout, color = if (unread) c.text else c.text.copy(alpha = 0.8f), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-            s.botOf(row)?.let { Text(it, style = CType.footnote.medium(), color = c.secondary, maxLines = 1) }
-            when {
-                needsApproval -> Icon(AF.VerifiedUser, stringResource(R.string.chatsscreen_awaiting_approval), tint = c.attention, modifier = Modifier.size(14.dp))
-                isRunning -> CircularProgressIndicator(Modifier.size(12.dp), color = c.text, strokeWidth = 1.5.dp)
-                unread -> Box(Modifier.size(6.dp).clip(CircleShape).background(c.accent))
-                s.isStarred(row) -> Icon(AF.Star, null, tint = c.tertiary, modifier = Modifier.size(11.dp))
+            Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    if (unread) UnreadDot()
+                    Text(row.title, style = if (unread) CType.callout.medium() else CType.callout, color = if (unread) c.text else c.text.copy(alpha = 0.8f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                signals.bot?.let { Text(it, style = CType.footnote.medium(), color = c.secondary, maxLines = 1) }
+                if (projected.hasMarks) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { RowMarks(projected) }
             }
+            Phase(projected.primary)
         }
         if(appearance.modelPhase || appearance.activityCount) Column(Modifier.padding(horizontal=22.dp)) { DrawerMetadata(row,appearance,signals) }
+        }
         }
         SessionMenu(menu, { menu = false }, s, row, unread, onDialog)
     } }

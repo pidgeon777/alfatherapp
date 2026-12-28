@@ -21,6 +21,7 @@ import app.hermesandroid.push.ensureChannels
 import app.hermesandroid.push.newNotification
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -46,6 +47,12 @@ The app asks the user before sending, paying, buying or deleting. Never type pas
 /** A batch's outcome: the follow-up message for Allfather, the steps taken so far, and a capture when it asked to look. */
 class Step(val text: String, val steps: Int, val shot: ByteArray? = null)
 
+// Per batch, not a mutable callback on the shared accessibility service.
+internal class ActionGuard(val valid: () -> Boolean) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<ActionGuard>
+    suspend fun allowed() = withContext(Dispatchers.Main.immediate) { valid() }
+}
+
 /**
  * Runs Allfather's steps on the phone, asking the user first for the risky ones, and returns the message that shows
  * Allfather what happened and the screen it led to. Shared by the assistant panel, the app's chats and the watch.
@@ -60,10 +67,13 @@ object PhoneAgent {
      * `stepsBefore`: steps already taken in this request. `notify`: also ask before risky steps by notification (it reaches
      * the watch); the assistant's panel is on screen, so the bubble is enough there. Null when control is off.
      */
-    suspend fun run(actions: List<Action>, stepsBefore: Int, notify: Boolean = true, progress: (String) -> Unit = {}): Step? {
+    suspend fun run(actions: List<Action>, stepsBefore: Int, notify: Boolean = true,
+                    authorized: () -> Boolean = { true }, progress: (String) -> Unit = {}): Step? {
         val control = ControlService.instance ?: return null
+        val guard = ActionGuard { ControlService.instance === control && authorized() }
         // Off the main thread: every node read is a call into the app on screen.
-        return withContext(control.worker) {
+        return withContext(control.worker + guard) {
+            if (!guard.allowed()) return@withContext null
             var steps = stepsBefore
             val done = mutableListOf<String>()
             var shot: ByteArray? = null
@@ -73,6 +83,7 @@ object PhoneAgent {
             control.watchChanges(true)
             try {
                 for (a in actions) {
+                    if (!guard.allowed()) return@withContext null
                     if (stopAsked) { done += "The user pressed Stop: stop using the phone and don't try it another way."; break }
                     if (a !is Action.Wait && ++steps > MAX_STEPS) { done += "Step limit ($MAX_STEPS) reached: stopping here."; break }
                     val doing = describe(a, control)
@@ -81,7 +92,14 @@ object PhoneAgent {
                     showDriving(control, step)
                     line = doing.replaceFirstChar { it.uppercase() }
                     show(Bubble(Phase.Working, line, steps))
-                    val o = control.perform(a) { what -> ask(control, what, steps, notify).also { show(Bubble(Phase.Working, line, steps)) } }
+                    if (!guard.allowed() || stopAsked) break
+                    val o = control.perform(a) { what ->
+                        if (!guard.allowed() || stopAsked) return@perform false
+                        val approved = ask(control, what, steps, notify)
+                        if (!guard.allowed() || stopAsked) return@perform false
+                        show(Bubble(Phase.Working, line, steps))
+                        approved
+                    }
                     done += o.said
                     shot = o.shot ?: shot
                     // A capture is for Allfather to look at before going on: it ends the batch, as a failed step does.
@@ -92,6 +110,7 @@ object PhoneAgent {
             }
             // Allfather reads the new screen and thinks of the next steps (or the answer).
             show(Bubble(if (stopAsked) Phase.Stopping else Phase.Thinking, line, steps))
+            if (!guard.allowed() || stopAsked) return@withContext null
             val screen = control.screen()
             Step("[Result: ${done.joinToString(" ")}]\n[Screen now${screen.app?.let { " ($it)" } ?: ""}:\n${screen.text}\n]", steps, shot)
         }
@@ -195,6 +214,10 @@ object PhoneAgent {
     const val EXTRA_STOP = "control_stop"
     @Volatile private var driving = false
     @Volatile private var stopAsked = false
+    // Resetting stopAsked for a new request must never revive an older upload.
+    @Volatile internal var stopToken = Any()
+        private set
+    internal suspend fun canContinue() = kotlin.coroutines.coroutineContext[ActionGuard]?.let { it.allowed() && !stopAsked } ?: true
 
     private fun showDriving(context: Context, step: String) {
         val nm = context.getSystemService(NotificationManager::class.java)
@@ -208,6 +231,7 @@ object PhoneAgent {
 
     fun stop(context: Context) {
         if (!driving) return
+        stopToken = Any()
         stopAsked = true
         pending?.complete(false)
         val stopping = tr(R.string.phoneagent_stopping)

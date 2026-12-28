@@ -34,6 +34,8 @@ import app.hermesandroid.ui.theme.C
 import app.hermesandroid.ui.theme.CType
 import app.hermesandroid.ui.theme.pressable
 import app.hermesandroid.control.Action
+import app.hermesandroid.control.ActionGuard
+import app.hermesandroid.chat.SideRequest
 import app.hermesandroid.control.CONTROL_RULES
 import app.hermesandroid.control.ControlService
 import app.hermesandroid.control.PhoneAgent
@@ -52,53 +54,78 @@ class AssistPanel(private val context: Context, private val close: () -> Unit) {
     private var answer by mutableStateOf("")
     private var status by mutableStateOf(tr(R.string.assistpanel_listening))
     private var busy by mutableStateOf(false)
-    private val voice = ClipVoice(graph, context)
+    private val voice = ClipVoice(graph, context) { request }
     /** Phone control in progress: the step count (risky steps are asked on the control bubble, over the top). */
     private var steps by mutableStateOf(0)
+    private var request: SideRequest? = null
     private val controlling get() = steps > 0
 
     fun start() {
+        request = null
         heard = ""; answer = ""; busy = false; steps = 0
         listen()
     }
 
-    fun stop() { graph.dictation.cancelAssistant(); voice.stop(); steps = 0 }
+    fun stop() { request = null; busy = false; graph.dictation.cancelAssistant(); voice.stop(); steps = 0 }
 
     private fun listen() {
         voice.stop()
         heard = ""; status = tr(R.string.assistpanel_listening)
         // The chat gets ready (connection, session) while you speak, not after.
-        graph.scope.launch { graph.assist.prepare() }
+        val source = SideRequest(graph)
+        graph.scope.launch { graph.assist.prepare(source) }
         graph.dictation.listenOnce(onText = { heard = it }, onFinal = { said ->
             android.util.Log.i("Assist", "heard: ${said.length} chars")
-            if (said.isBlank()) status = graph.dictation.error ?: tr(R.string.assistpanel_not_heard)
+            if (!source.current()) status = tr(R.string.chatstate_stopped)
+            else if (said.isBlank()) status = graph.dictation.error ?: tr(R.string.assistpanel_not_heard)
             else ask(said)
         })
     }
 
     private fun ask(question: String) {
+        voice.stop()
+        request = SideRequest(graph)
         heard = question; answer = ""; status = tr(R.string.assistpanel_thinking); busy = true; steps = 0
         send(prompt(question))
     }
 
     /** One turn; with phone control on, a reply carrying steps runs them and sends back the new screen. */
     private fun send(message: String, image: ByteArray? = null) {
-        graph.scope.launch {
+        val owner = request ?: return
+        graph.scope.launch(ActionGuard { request === owner && owner.current() }) {
+            if (request !== owner) return@launch
             graph.assist.ask(message, image, onText = { soFar, done ->
+                if (request !== owner) return@ask
                 // The steps block is for the app, not for reading: show and speak only the words around it.
                 val words = soFar.substringBefore("```").trim()
                 answer = if (done) parseReply(soFar).say.ifBlank { words } else words
                 if (!done) { status = if (controlling) tr(R.string.assistpanel_step, steps) else tr(R.string.assistpanel_answering); return@ask }
                 val reply = parseReply(soFar)
-                if (reply.actions.isNotEmpty() && ControlService.instance != null) graph.scope.launch { act(reply.actions) }
-                else { status = ""; busy = false; steps = 0; PhoneAgent.finished(answer); voice.feed(answer, final = true) }
-            }, onError = { err -> android.util.Log.w("Assist", "ask: $err"); status = err; busy = false; steps = 0 })
+                if (reply.actions.isNotEmpty() && ControlService.instance != null) {
+                    graph.scope.launch { act(reply.actions, owner) }
+                } else {
+                    PhoneAgent.finished(answer); voice.feed(answer, final = true)
+                    request = null; status = ""; busy = false; steps = 0
+                }
+            }, onError = { err ->
+                if (request === owner) {
+                    request = null; android.util.Log.w("Assist", "ask: $err"); status = err; busy = false; steps = 0
+                }
+            })
         }
     }
 
     /** Runs Allfather's steps (the bubble asks for the risky ones), then shows it the screen they led to. */
-    private suspend fun act(actions: List<Action>) {
-        val step = PhoneAgent.run(actions, steps, notify = false, progress = { status = it }) ?: return
+    private suspend fun act(actions: List<Action>, owner: SideRequest) {
+        fun active() = request === owner && owner.current()
+        val step = PhoneAgent.run(actions, steps, notify = false, authorized = ::active, progress = { line ->
+            graph.scope.launch { if (active()) status = line }
+        })
+        if (request !== owner) return
+        if (step == null || !active()) {
+            request = null; busy = false; steps = 0; status = tr(R.string.chatstate_stopped)
+            return
+        }
         steps = step.steps
         send(step.text, step.shot)
     }

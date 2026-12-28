@@ -52,6 +52,8 @@ import okio.ByteString
 /** `word`: the plugin's machine-readable refusal (`{"detail", "code"}`), when it gave one. */
 class HttpError(val code: Int, message: String, val word: String? = null) : IOException(message)
 class RpcException(val code: Int, message: String) : Exception(message)
+/** Local certainty only. Never use for an outstanding waiter, disconnect or timeout. */
+internal class NotEnqueued : IOException(tr(R.string.hermesclient_no_connection))
 
 data class HermesEvent(val type: String, val sessionId: String, val payload: JsonObject) {
     // Both listeners receive the same delivery. A replay, even byte-identical, is a new delivery.
@@ -154,7 +156,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
     internal data class AuthenticatedOrigin(val device: String, val origin: String, val principal: String)
     @Volatile internal var authenticatedOrigin: AuthenticatedOrigin? = null
         private set
-    private fun origin() = store.activeId.let { id -> store.recordingPrincipal(id)?.let { AuthenticatedOrigin(id,base,it) } }
+    internal fun origin() = store.activeId.let { id -> store.recordingPrincipal(id)?.let { AuthenticatedOrigin(id,base,it) } }
     private var checkedAt = -1L
     private var checkedOrigin: AuthenticatedOrigin? = null
     internal fun matchesOrigin(a: AuthenticatedOrigin): Boolean {
@@ -312,6 +314,25 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
 
     private fun checkDashboard(dashboard: String?) {
         if (dashboard != null && dashboard != store.activeId) throw CancellationException("Dashboard changed")
+    }
+
+    // A side reply may outlive its RPC. Never reauthenticate, redirect or replay
+    // this text. Check the owner again after OkHttp selects cookies and headers.
+    internal suspend fun speech(owner: AuthenticatedOrigin, text: String, valid: () -> Boolean): JsonObject? {
+        val job = currentCoroutineContext().job
+        val revision = store.identityChanges.value
+        fun allowed() = job.isActive && valid() && origin() == owner && store.identityChanges.value == revision
+        val cookies = cookieJar.forSpeech(owner.device, ::allowed) ?: return null
+        val body = buildJsonObject { put("text", text) }.toString().toRequestBody(jsonType)
+        val request = Request.Builder().url(owner.origin + "/api/audio/speak").post(body).build()
+        val client = http.newBuilder().cookieJar(cookies).followRedirects(false).retryOnConnectionFailure(false)
+            .addNetworkInterceptor { chain ->
+                if (!allowed()) throw IOException("Speech owner changed")
+                chain.proceed(chain.request())
+            }.build()
+        val (code, response) = client.newCall(request).readCancellable()
+        if (code !in 200..299 || !allowed()) return null
+        return json.parseToJsonElement(response).obj()
     }
 
     /** One REST call. A 401 means the session died: sign in again with the saved password and retry once. */
@@ -538,7 +559,7 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
         callRpc(method, params, timeoutMs, scoped)
 
     private suspend fun callRpc(method: String, params: JsonObject?, timeoutMs: Long, scoped: Boolean, expectedSocket: WebSocket? = null): JsonElement {
-        val socket = expectedSocket ?: ws ?: throw IOException(tr(R.string.hermesclient_no_connection))
+        val socket = expectedSocket ?: ws ?: throw NotEnqueued()
         val id = nextId.getAndIncrement()
         val waiter = CompletableDeferred<JsonElement>()
         val p = profile
@@ -555,9 +576,9 @@ class HermesClient(private val store: Store, private val scope: CoroutineScope) 
         }
         try {
             synchronized(this) {
-                if (ws !== socket) throw IOException(tr(R.string.hermesclient_no_connection))
+                if (ws !== socket) throw NotEnqueued()
                 pending[id] = waiter
-                if (!socket.send(frame.toString())) throw IOException(tr(R.string.hermesclient_no_connection))
+                if (!socket.send(frame.toString())) throw NotEnqueued()
             }
             return withTimeoutOrNull(timeoutMs) { waiter.await() } ?: throw IOException(tr(R.string.hermesclient_timeout, method))
         } finally {

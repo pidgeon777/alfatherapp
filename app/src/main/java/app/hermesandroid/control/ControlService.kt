@@ -316,6 +316,7 @@ class ControlService : AccessibilityService() {
 
     /** A tap (or a long press) at a point, with the bubble out of the way; true once the system played it. */
     private suspend fun gesture(p: PointF, long: Boolean): Boolean = aside {
+        if (!PhoneAgent.canContinue()) return@aside false
         suspendCancellableCoroutine { c ->
             val stroke = GestureDescription.StrokeDescription(Path().apply { moveTo(p.x, p.y) }, 0, if (long) 700 else 60)
             val sent = dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), object : GestureResultCallback() {
@@ -382,7 +383,8 @@ class ControlService : AccessibilityService() {
         if (Build.VERSION.SDK_INT < 30) return Outcome("This Android version can't take screenshots.", ok = false)
         if (blockedApp(appRoot()?.packageName?.toString())) return Outcome("A banking, payment or password app: no screenshot.", ok = false)
         // ponytail: the assistant's card stays in the capture (bottom of the screen); hide it for a moment if it gets in the way.
-        val bitmap = aside { screenshot() } ?: return Outcome("Couldn't take the screenshot (this screen doesn't allow it).", ok = false)
+        val bitmap = aside { if (PhoneAgent.canContinue()) screenshot() else null }
+            ?: return Outcome("Couldn't take the screenshot (this screen doesn't allow it).", ok = false)
         val scale = minOf(1f, 720f / minOf(bitmap.width, bitmap.height))
         val small = if (scale < 1f) Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt(), (bitmap.height * scale).toInt(), true) else bitmap
         shotScale = 1f / scale

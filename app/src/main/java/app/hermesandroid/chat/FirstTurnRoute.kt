@@ -6,7 +6,7 @@ import kotlinx.serialization.json.*
 
 internal fun acceptedFirstPrompt(ack: JsonObject?, sid: String, canonical: Boolean): Boolean = if(canonical)
     ack?.str("admission_id")?.isNotBlank()==true && ack["ref"].obj()?.str("session_id")==sid && (ack.str("status") in setOf("started","queued") || ack.str("status")=="terminal" && ack.str("outcome")=="completed")
-else ack?.str("status") in setOf("streaming","queued","accepted","ok")
+else ack?.str("status") in setOf("streaming","queued","steered","redirected","accepted","ok")
 
 internal typealias PickRpc = suspend (String, JsonObject) -> JsonElement
 internal data class PickFence(val revision: Long, val generation: Long) {

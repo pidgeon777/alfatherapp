@@ -19,6 +19,7 @@ data class ConversationOptions(
     val view: ConversationView = ConversationView.Classic,
     val model: Boolean = true, val messages: Boolean = true, val time: Boolean = true,
     val format: ReceiptFormat = ReceiptFormat.Relative, val hideDraft: Boolean = false,
+    val animateActivity: Boolean = true,
 )
 
 /** Persist wire IDs, never enum ordinals or translated labels. The original is not concept 01. */

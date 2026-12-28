@@ -4,6 +4,14 @@ import android.os.Looper
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import app.hermesandroid.AppGraph
+import app.hermesandroid.R
+import app.hermesandroid.assist.AssistPanel
+import app.hermesandroid.watch.WatchBridge
+import app.hermesandroid.control.PhoneAgent
+import app.hermesandroid.control.Action
+import app.hermesandroid.control.ActionGuard
+import app.hermesandroid.control.ControlService
+import app.hermesandroid.control.Screen
 import app.hermesandroid.sessions.Stage
 import app.hermesandroid.sessions.SessionRow
 import app.hermesandroid.sessions.Filter
@@ -13,14 +21,17 @@ import app.hermesandroid.voice.LiveCall
 import app.hermesandroid.login.ConnectionAttempt
 import app.hermesandroid.login.ConnectionForm
 import app.hermesandroid.login.VerifiedConnection
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import okhttp3.ResponseBody.Companion.toResponseBody
+import app.hermesandroid.net.PersistentCookieJar
 import app.hermesandroid.net.Store
 import app.hermesandroid.net.bindFixtureTicket
 import app.hermesandroid.net.str
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
 import org.junit.After
 import org.junit.Assert.*
@@ -45,6 +56,8 @@ class DictationDeliveryTest {
     private val looper get() = shadowOf(Looper.getMainLooper())
     private val frames = mutableListOf<JsonObject>()
     private var refuseReply = false
+    private var refuseSubmit = false
+    private var refused = 0
     private fun connect(epoch: Int = 1) {
         val client = graph.client
         val socket = object : okhttp3.WebSocket {
@@ -53,6 +66,7 @@ class DictationDeliveryTest {
             override fun send(text: String): Boolean {
                 val frame = Json.parseToJsonElement(text).jsonObject
                 if (refuseReply && "result" in frame) return false
+                if (refuseSubmit && frame.str("method") == "prompt.submit") { refused++; return false }
                 frames += frame
                 return true
             }
@@ -1072,6 +1086,2678 @@ class DictationDeliveryTest {
         checkFresh("default", "S", "other")
         connect(epoch = 2)
         checkFresh("default", "S", "R")
+    }
+
+    // Dashboard /messages returns physical row IDs, not the WebSocket turn/submission IDs.
+    private val prior = """{"id":1,"session_id":"S","role":"user","active":1,"content":"repeat"},{"id":2,"session_id":"S","role":"assistant","active":1,"content":"previous","finish_reason":"stop"}"""
+    private val ask = """{"id":3,"session_id":"S","role":"user","active":1,"content":"repeat"}"""
+    private val tools = """{"id":4,"session_id":"S","role":"assistant","active":1,"content":"working","tool_calls":[{"id":"lookup","function":{"name":"search"}}],"finish_reason":"tool_calls"},{"id":5,"session_id":"S","role":"tool","active":1,"tool_call_id":"lookup","content":"found"}"""
+    private val answer = """{"id":6,"session_id":"S","role":"assistant","active":1,"content":"answer","finish_reason":"stop"}"""
+    private val complete get() = "$prior,$ask,$tools,$answer"
+    private val historyRow = SessionRow("S", "Global", null, 1.0, "chat", false)
+    private fun item() = graph.chats.conversation(historyRow, graph.profile, emptySet(), emptySet())
+    private fun pendingStage() = graph.chats.indicators.get(graph.profile, "S").send
+
+    @Test fun relay26CanonicalResumeWrongRuntime() = relayResume("R", false)
+    @Test fun relay26CanonicalResumeWrongRuntimeUpload() = relayResume("R", true)
+    @Test fun relay26CanonicalResumeMatchingUpload() = relayResume("S", true)
+    @Test fun relay26DashboardSeparateRuntimeUpload() = relayResume("R", true, dashboard = true)
+
+    private fun relayResume(runtime: String, upload: Boolean, dashboard: Boolean = false) {
+        stubCatalog(); if (dashboard) connect() else canonical()
+        chat.open("S", "Global", "default"); looper.idle()
+        val resume = calls("session.resume").single()
+        assertEquals("S", resume["params"]!!.jsonObject.str("session_id"))
+        val input = TextFieldValue("keep", TextRange(1, 3))
+        val files = if (upload) listOf(fenceFile()) else emptyList()
+        chat.draftField = input; chat.attachments.addAll(files); chat.send(); looper.idle()
+        assertEquals("keep", chat.pendingSend)
+        reply(resume, if (dashboard) """{"session_id":"R","resumed":"S","session_key":"S","running":false}"""
+            else snapshot("S", false).replaceFirst("\"session_id\":\"S\"", "\"session_id\":\"$runtime\""))
+        if (upload) awaitPublication { calls("file.attach").isNotEmpty() || chat.draft == "keep" }
+        val uploads = calls("file.attach")
+        if (runtime == "S" || dashboard) {
+            assertEquals(runtime, uploads.single()["params"]!!.jsonObject.str("session_id"))
+            reply(uploads.single(), """{"path":"fixture"}""")
+            assertEquals(runtime, finalCalls().single()["params"]!!.jsonObject.str("session_id"))
+            assertEquals(runtime, chat.runtimeId)
+        } else {
+            assertEquals("before effects: upload, submit, runtime, binding", listOf(0, 0, null, null),
+                listOf(uploads.size, finalCalls().size, chat.runtimeId, chat.requestBinding()))
+            assertEquals("S", chat.storedId); assertNull(chat.pendingSend)
+            assertEquals(input, chat.draftField); assertEquals(files, chat.attachments.toList())
+            assertTrue(calls("session.mutate").isEmpty() && calls("config.set").isEmpty())
+        }
+    }
+
+    @Test fun relay26VoiceFirstReferenceThenSame() = relayReference("/fixture")
+    @Test fun relay26VoiceFirstReferenceThenChanged() = relayReference("/other")
+    @Test fun relay26VoiceFirstReferenceThenVoice() = relayReference("/fixture", voice = true)
+    @Test fun relay26VoiceChangedReferenceAfterResume() = relayReference("/other", voice = true)
+
+    private fun relayReference(next: String, voice: Boolean = false) {
+        stubCatalog(); canonical(); chat.openNew(); chat.draft = "first: "
+        val create = snapshot("S", false).replace("\"profile_id\":\"/fixture\",", "")
+        val first = sendDictation("words")
+        reply(calls("session.create").single(), create)
+        fun ack(n: Int, profile: String): String {
+            assertEquals(n, finalCalls().size)
+            val submit = finalCalls().last(); val p = submit["params"]!!.jsonObject
+            assertEquals("prompt.submit", submit.str("method")); assertEquals("S", p.str("session_id"))
+            val id = requireNotNull(p.str("submission_id"))
+            reply(submit, """{"status":"started","admission_id":"receipt$n","ref":{"profile_id":"$profile","session_id":"S"}}""")
+            return id
+        }
+        assertEquals(first, ack(1, "/fixture"))
+        val recoveries = chat.dictationDelivery.recoveries
+        assertEquals("first receipt", listOf(Stage.Ack, "", 0), listOf(pendingStage(), chat.draft, recoveries.size))
+        emit("message.complete", """{"turn_id":"A","submission_id":"$first","text":"final"}""", "S")
+        assertFalse(chat.running); assertNull(pendingStage()); chat.draft = "second"
+        if (voice) { sendDictation(" words"); reply(calls("session.resume").single(), create) }
+        else { chat.send(); looper.idle() }
+        assertNotEquals(first, ack(2, next)); val valid = next == "/fixture"
+        assertEquals(if (valid) Stage.Ack else Stage.Lost, pendingStage())
+        assertEquals(if (valid) "" else "second", chat.draft)
+        assertEquals(if (voice && !valid) listOf(RecoveryReason.UnknownOutcome) else emptyList(), chat.dictationDelivery.recoveries.map { it.reason })
+        assertEquals(2, finalCalls().size)
+    }
+
+    @Test fun relay26TurnReceiptBeforeB() = relayReceipt("early")
+    @Test fun relay26TurnReferenceBeforeB() = relayReceipt("early", nested = true)
+    @Test fun relay26TurnReceiptDuringB() = relayReceipt("during")
+    @Test fun relay26TurnReceiptAfterB() = relayReceipt("late")
+    @Test fun relay26TurnReferenceAfterBVoice() = relayReceipt("late", nested = true, voice = true)
+    @Test fun relay26TurnReceiptAfterA() = relayReceipt("late", matching = true)
+
+    @Test fun relay26TurnReferenceConflict() {
+        historyChat(); chat.draft = "repeat"; chat.send(); looper.idle()
+        val submit = finalCalls().single()
+        reply(submit, """{"status":"streaming","turn_id":"A","ref":{"turn_id":"B","user_row_id":3}}""")
+        refreshHistory(complete); assertEquals(Stage.Lost, pendingStage()); assertEquals("repeat", chat.draft)
+        assertEquals(listOf(submit), finalCalls()); assertNull(item().received)
+    }
+
+    private fun relayReceipt(order: String, nested: Boolean = false, voice: Boolean = false, matching: Boolean = false) {
+        historyChat()
+        if (voice) { sendDictation("repeat"); reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":false}""") }
+        else { chat.draft = "repeat"; chat.send(); looper.idle() }
+        val rpc = finalCalls().single(); val p = rpc["params"]!!.jsonObject
+        assertEquals("repeat", p.str("text")); assertFalse("submission_id" in p)
+        fun ack() = reply(rpc, if (nested) """{"status":"streaming","ref":{"turn_id":"A","session_id":"R"}}"""
+            else """{"status":"streaming","turn_id":"A"}""")
+        val id = if (matching) "A" else "B"
+        if (order == "early") ack()
+        emit("message.start", """{"turn_id":"$id"}"""); awaitTail()
+        if (order == "during") ack()
+        emit("message.delta", """{"turn_id":"$id","text":"other"}""")
+        val visible = item(); assertEquals(Stage.Stream, visible.primary)
+        emit("message.complete", """{"turn_id":"$id","text":"other"}"""); awaitTail()
+        if (order == "late") ack()
+        assertNotNull(item().received); assertTrue(chat.messages.any { it.text == "other" })
+        if (!matching) {
+            assertEquals("B is not A", listOf(Stage.Ack, Stage.Ack), listOf(pendingStage(), item().delivery))
+            if (order != "late") assertEquals(Stage.Ack, visible.delivery)
+            emit("message.start", """{"turn_id":"A"}"""); awaitTail()
+            emit("message.delta", """{"turn_id":"A","text":"mine"}""")
+            assertEquals(Stage.Stream, item().stage); assertNull(item().delivery)
+            emit("message.complete", """{"turn_id":"A","text":"mine"}"""); awaitTail()
+        }
+        assertNull(pendingStage()); assertEquals(listOf(rpc), finalCalls()); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
+    }
+
+    @Test fun flow27ReclaimText() = heldUpload(false)
+    @Test fun flow27ReclaimVoice() = heldUpload(true)
+    @Test fun flow27ReclaimVoiceBeforeSubmit() = heldUpload(true, single = true)
+    @Test fun flow27ReclaimAway() = heldUpload(true, away = true)
+    @Test fun flow27ReclaimReattach() = heldUpload(true, away = true, reattach = true)
+    @Test fun flow27OtherProfile() = heldUpload(true, foreign = "profile")
+    @Test fun flow27OtherRuntime() = heldUpload(false, foreign = "runtime")
+    @Test fun flow27AwayOtherStored() = heldUpload(true, away = true, foreign = "stored")
+
+    @Test fun route27S1Manual() = heldUpload(false, aggregate = true)
+    @Test fun route27S1ManualLast() = heldUpload(false, single = true, aggregate = true)
+    @Test fun route27S1Same() = heldUpload(false, foreign = "same", aggregate = true)
+    @Test fun route27S1Missing() = heldUpload(false, foreign = "empty", aggregate = true)
+    @Test fun route27S1Invalid() = heldUpload(false, foreign = "invalid", aggregate = true)
+    @Test fun route27S1Stale() = heldUpload(false, foreign = "stale", aggregate = true)
+
+    private fun activeRoute(runtime: String, mode: String? = null) {
+        looper.idleFor(java.time.Duration.ofMillis(200))
+        val list = calls("session.active_list"); assertEquals(1, list.size)
+        if (mode == "stale") emit("session.info", """{"stored_session_id":"U","running":true}""", "Q")
+        val sid = if (mode == "same") "S" else "T"
+        val row = """{"id":"$runtime","session_key":"$sid","status":"running","profile_name":"default"}"""
+        val rows = when (mode) { "empty" -> ""; "invalid" -> "$row,{}"; else -> row }
+        reply(list.single(), """{"sessions":[$rows]}""")
+        val chats = graph.chats
+        val live = chats.javaClass.getDeclaredField("live").apply { isAccessible = true }.get(chats) as app.hermesandroid.sessions.SessionListLive
+        assertEquals("accepted binding", mode == null, live.stored(runtime) == "T")
+    }
+
+    private fun heldUpload(voice: Boolean, single: Boolean = false, away: Boolean = false,
+                           reattach: Boolean = false, foreign: String? = null, aggregate: Boolean = false) {
+        historyChat()
+        val epoch = graph.connectedEpoch
+        val resume = """{"session_id":"R","resumed":"S","running":false}"""
+        val first = fenceFile()
+        val files = if (single) listOf(first) else listOf(first, first.copy(name = "second.txt"))
+        val original = TextFieldValue("keep: ", TextRange(6))
+        chat.draftField = original; chat.attachments.addAll(files)
+        if (voice) { sendDictation("voice"); reply(calls("session.resume").last(), resume) }
+        else { chat.send(); looper.idle() }
+        val upload = awaitFileAttach()
+        assertEquals("R", upload["params"]!!.jsonObject.str("session_id")); assertEquals("R", chat.runtimeId)
+        if (away) { chat.openNew(); chat.draft = "B"; looper.idle() }
+        if (aggregate) activeRoute("R", foreign) else when (foreign) {
+            "profile" -> emit("session.reclaimed", """{"profile_name":"other"}""")
+            "runtime" -> emit("session.reclaimed", "{}", "T")
+            "stored" -> emit("session.reclaimed", """{"stored_session_id":"T"}""")
+            else -> emit("session.reclaimed", """{"session_id":"R","stored_session_id":"S","profile_name":"default"}""", "")
+        }
+        if (reattach) {
+            chat.open("S", "Global", "default"); looper.idle(); reply(calls("session.resume").last(), resume)
+            assertEquals("R", chat.runtimeId)
+        }
+        val delivery = chat.dictationDelivery
+        assertTrue(delivery.recoveries.isEmpty())
+        reply(upload, """{"ref_text":"@file:first"}""")
+        awaitPublication { calls("file.attach").size > 1 || finalCalls().isNotEmpty() ||
+            if (voice) delivery.recoveries.isNotEmpty() else chat.draftField == original }
+        assertEquals(epoch, graph.connectedEpoch)
+        if (foreign == null) {
+            assertEquals("revoked upload and submit", listOf(1, 0), listOf(calls("file.attach").size, finalCalls().size))
+            if (aggregate) assertNull(chat.requestBinding())
+            if (voice) {
+                val recoveries = delivery.recoveries
+                assertEquals(listOf(RecoveryReason.CheckChat), recoveries.map { it.reason })
+                assertEquals("keep: voice", recoveries.single().result.text)
+                assertEquals(files, recoveries.single().result.attachments())
+            }
+            if (away && !reattach) { assertEquals("B", chat.draft); assertTrue(chat.attachments.isEmpty()) }
+            else { assertEquals(original, chat.draftField); assertEquals(files, chat.attachments.toList()) }
+            if (reattach) {
+                chat.attachments.clear(); chat.draft = "fresh"; chat.send(); looper.idle()
+                assertEquals(1, finalCalls().size); val fresh = finalCalls().single()
+                assertEquals("fresh", fresh["params"]!!.jsonObject.str("text")); reply(fresh, """{"status":"streaming"}""")
+                assertEquals(Stage.Ack, pendingStage()); assertEquals(listOf(fresh), finalCalls())
+            }
+        } else {
+            assertEquals(2, calls("file.attach").size); val next = calls("file.attach").last()
+            assertEquals("second.txt", next["params"]!!.jsonObject.str("name")); reply(next, """{"ref_text":"@file:second"}""")
+            assertEquals(1, finalCalls().size); val submit = finalCalls().single()
+            assertEquals("R", submit["params"]!!.jsonObject.str("session_id"))
+            assertTrue(submit["params"]!!.jsonObject.str("text")!!.endsWith("@file:first\n@file:second"))
+            reply(submit, """{"status":"streaming"}"""); assertTrue(delivery.recoveries.isEmpty())
+            if (away) assertEquals("B", chat.draft)
+        }
+    }
+
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun flow27ComposerStop() = stopUpload("composer")
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun flow27BubbleStop() = stopUpload("bubble")
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun flow27NotificationStop() = stopUpload("notification")
+
+    private fun stopUpload(source: String) {
+        stubCatalog()
+        val service = org.robolectric.Robolectric.buildService(ControlService::class.java).get()
+        val fake = org.robolectric.shadow.api.Shadow.extract<InertService>(service)
+        ControlService.instance = service
+        try {
+            val id = controlRequest(); assertEquals(listOf("screen"), fake.effects)
+            val epoch = graph.connectedEpoch
+            fun follow(send: String, turn: String) {
+                reply(finalCalls().last(), """{"status":"started","submission_id":"$send","admission_id":"$turn","ref":{"session_id":"S"}}""")
+                val batch = "```actions\n[{\"action\":\"look\"}]\n```"
+                emit("message.complete", buildJsonObject { put("turn_id", turn); put("submission_id", send); put("text", batch) }.toString(), "S")
+                assertEquals(listOf("look", "watch:false", "screen"), fake.effects.takeLast(3))
+                assertTrue(chat.running)
+            }
+            follow(id, "A"); assertEquals(1, calls("image.attach_bytes").size)
+            when (source) {
+                "composer" -> chat.stop()
+                "bubble" -> PhoneAgent.stopFromBubble()
+                else -> PhoneAgent.stop(service)
+            }
+            looper.idle()
+            if (source == "composer") {
+                val interrupt = calls("session.interrupt").single()
+                assertEquals("S", interrupt["params"]!!.jsonObject.str("session_id")); reply(interrupt, "{}")
+            }
+            reply(calls("image.attach_bytes").single(), "{}")
+            assertEquals("no hidden submit after $source", 1, finalCalls().size)
+            assertFalse(chat.running); chat.draft = "fresh"; chat.send(); looper.idle()
+            assertEquals(2, finalCalls().size); val next = requireNotNull(finalCalls().last()["params"]!!.jsonObject.str("submission_id"))
+            assertNotEquals(id, next); follow(next, "B"); assertEquals(2, calls("image.attach_bytes").size)
+            reply(calls("image.attach_bytes").last(), "{}")
+            assertEquals(3, finalCalls().size); assertEquals("hidden", finalCalls().last()["params"]!!.jsonObject.str("display_kind"))
+            assertEquals(epoch, graph.connectedEpoch)
+        } finally { ControlService.instance = null }
+    }
+
+    @Test fun flow27SteeredQueued() = queueReceipt("""{"status":"steered"}""", valid = true)
+    @Test fun flow27RedirectedQueued() = queueReceipt("""{"status":"redirected"}""", valid = true)
+    @Test fun flow27SteeredVoice() = submitStatus("steered", voice = true)
+    @Test fun flow27RedirectedVoice() = submitStatus("redirected", voice = true)
+    @Test fun flow27RedirectedWrongSession() = submitStatus("redirected", wrong = true)
+    @Test fun flow27SteeredCanonical() = submitStatus("steered", modern = true)
+    @Test fun flow27RedirectedCanonicalVoice() = submitStatus("redirected", modern = true, voice = true)
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun flow27SteeredText() = submitStatus("steered", control = true)
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun flow27RedirectedText() = submitStatus("redirected", control = true)
+
+    private fun submitStatus(status: String, voice: Boolean = false, modern: Boolean = false,
+                             wrong: Boolean = false, control: Boolean = false) {
+        stubCatalog()
+        if (control) { InertReceiver.texts.clear(); InertReceiver.enabled = true; assertTrue(PhoneAgent.available) }
+        if (modern) canonical() else connect()
+        chat.openNew()
+        if (voice) sendDictation("words") else { chat.draft = "words"; chat.send(); looper.idle() }
+        reply(calls("session.create").single(), if (modern) snapshot("S", false) else """{"session_id":"R","stored_session_id":"S"}""")
+        assertEquals(1, finalCalls().size); val rpc = finalCalls().single()
+        assertEquals("prompt.submit", rpc.str("method")); assertEquals(Stage.Waiting, pendingStage())
+        val sid = if (modern) "S" else if (wrong) "T" else "R"
+        // Dashboard may omit all echoes; retain a stamped case for the local-grant boundary.
+        reply(rpc, if (voice && !modern) """{"status":"$status"}""" else
+            """{"status":"$status","turn_id":"A","admission_id":"receipt","ref":{"session_id":"$sid"}}""")
+        val valid = !modern && !wrong
+        assertEquals("prompt.submit $status", if (valid) Stage.Ack else Stage.Lost, pendingStage())
+        assertEquals(if (valid || voice) "" else "words", chat.draft); assertNull(item().received)
+        assertEquals(if (voice && !valid) 1 else 0, chat.dictationDelivery.recoveries.size)
+        if (control) {
+            assertEquals(1, chat.messages.count { it.role == Role.User && it.text == "words" })
+            emit("message.complete", """{"turn_id":"A","text":"plain"}""")
+            assertTrue(InertReceiver.texts.isEmpty())
+        }
+        assertEquals(listOf(rpc), finalCalls())
+    }
+
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun flow27DirectEarly() = directBeforeAck("own")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun flow27DirectSubmissionOnly() = directBeforeAck("submission")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun flow27DirectRejected() = directBeforeAck("reject")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun flow27DirectOther() = directBeforeAck("other")
+
+    private fun directBeforeAck(mode: String) {
+        stubCatalog(); InertReceiver.texts.clear(); InertReceiver.enabled = true
+        val id = controlRequest(); val call = finalCalls().single()
+        val send = if (mode == "other") "foreign" else id
+        assertEquals(Stage.Waiting, pendingStage()); assertNull(item().received)
+        fun end() = emit("message.complete", if (mode == "submission") """{"submission_id":"$send","text":"owned"}"""
+            else """{"turn_id":"A","submission_id":"$send","text":"owned"}""", "S")
+        end(); val before = item(); val stage = pendingStage()
+        assertTrue(InertReceiver.texts.isEmpty()); assertEquals(1, chat.messages.count { it.text == "owned" })
+        val status = if (mode == "reject") "rejected" else "started"
+        reply(call, """{"status":"$status","submission_id":"$id","admission_id":"receipt","ref":{"session_id":"S"}}""")
+        val expected = when (mode) { "reject" -> Stage.Lost; "other" -> Stage.Ack; else -> null }
+        val after = item()
+        assertEquals("direct terminal before replay ($mode)",
+            listOf(if (mode == "other") Stage.Waiting else null, mode != "other", expected, before.received, null),
+            listOf(stage, before.received != null, pendingStage(), after.received, after.delivery))
+        assertEquals(if (mode == "reject") "question" else "", chat.draft)
+        val spoken = if (expected == null) listOf("owned") else emptyList()
+        assertEquals(spoken, InertReceiver.texts); end()
+        assertEquals(after.received, item().received); assertEquals(expected, pendingStage())
+        assertEquals(1, chat.messages.count { it.text == "owned" }); assertEquals(spoken, InertReceiver.texts)
+        assertEquals(listOf(call), finalCalls())
+    }
+
+    @Test fun owner27S1Replacement() = aggregateVoice("replace")
+    @Test fun owner27S1OnlyAttachment() = aggregateVoice("single")
+    @Test fun owner27S1Stale() = aggregateVoice("stale")
+    @Test fun owner27S1Invalid() = aggregateVoice("invalid")
+    @Test fun owner27S1Omitted() = aggregateVoice("empty")
+    @Test fun owner27S1Foreign() = aggregateVoice("foreign")
+    @Test fun owner27S1Failure() = aggregateVoice("failure")
+    @Test fun owner27S1Same() = aggregateVoice("same")
+
+    private fun aggregateVoice(mode: String) {
+        historyChat()
+        val epoch = graph.connectedEpoch
+        val resume = """{"session_id":"R","resumed":"S","running":false}"""
+        val first = fenceFile()
+        val files = if (mode == "single") listOf(first) else listOf(first, first.copy(name = "two.txt"))
+        chat.attachments.addAll(files)
+        val job = sendDictation("original")
+        assertEquals(2, calls("session.resume").size); reply(calls("session.resume").last(), resume)
+        val upload = awaitFileAttach()
+        assertEquals("R", upload.getValue("params").jsonObject.str("session_id"))
+        chat.openNew(); chat.draft = "unrelated"; looper.idle(); assertNull(chat.runtimeId)
+        val chats = graph.chats
+        val live = chats.javaClass.getDeclaredField("live").apply { isAccessible = true }.get(chats) as app.hermesandroid.sessions.SessionListLive
+        assertEquals("S", live.stored("R"))
+        looper.idleFor(java.time.Duration.ofMillis(200))
+        assertEquals(1, calls("session.active_list").size)
+        val call = calls("session.active_list").single()
+        val before = live.version
+        if (mode == "stale") emit("session.info", """{"stored_session_id":"U","running":true}""", "Q")
+        assertEquals(mode == "stale", before != live.version)
+        val sid = if (mode == "same") "S" else "T"
+        val profile = if (mode == "foreign") "helper" else "default"
+        val row = """{"id":"R","session_key":"$sid","status":"running","profile_name":"$profile"}"""
+        when (mode) {
+            "failure" -> reply(call, """{"code":503,"message":"offline"}""", "error")
+            "invalid" -> reply(call, """{"sessions":[$row,{}]}""")
+            "empty" -> reply(call, """{"sessions":[]}""")
+            else -> reply(call, """{"sessions":[$row]}""")
+        }
+        val revoked = mode == "replace" || mode == "single"
+        assertEquals(revoked, live.stored("R") == "T"); assertEquals(epoch, graph.connectedEpoch)
+        val delivery = chat.dictationDelivery
+        assertTrue(delivery.recoveries.isEmpty()); reply(upload, """{"ref_text":"@file:first"}""")
+        awaitPublication { calls("file.attach").size > 1 || finalCalls().isNotEmpty() || delivery.recoveries.isNotEmpty() }
+        assertNull(chat.runtimeId); assertEquals("unrelated", chat.draft)
+        assertEquals("$mode after first attachment", listOf(if (revoked) 1 else 2, 0),
+            listOf(calls("file.attach").size, finalCalls().size))
+        if (revoked) {
+            val saved = DeviceChatMemory(app).recoveries().filter { it.jobId == job }
+            assertEquals(1, saved.size); val copy = saved.single()
+            assertEquals(ComposerSlot.Stored("S"), copy.origin.address.slot); assertEquals(RecoveryReason.CheckChat, copy.reason)
+            assertEquals("original", copy.result.text); assertEquals(files, copy.result.attachments())
+            chat.open("S", "Global", "default"); looper.idle(); reply(calls("session.resume").last(), resume)
+            assertEquals(files, chat.attachments.toList()); chat.attachments.clear(); chat.draft = ""
+            sendDictation("fresh"); reply(calls("session.resume").last(), resume)
+        } else {
+            val second = calls("file.attach").last(); assertEquals("R", second.getValue("params").jsonObject.str("session_id"))
+            reply(second, """{"ref_text":"@file:second"}""")
+        }
+        assertEquals(1, finalCalls().size); val sent = finalCalls().single()
+        val params = sent.getValue("params").jsonObject
+        assertEquals("R", params.str("session_id")); assertEquals("prompt.submit", sent.str("method"))
+        if (revoked) assertEquals("fresh", params.str("text")) else assertTrue(params.str("text").orEmpty().contains("original"))
+        reply(sent, """{"status":"streaming"}"""); assertEquals(Stage.Ack, pendingStage())
+        assertEquals(if (revoked) listOf(job) else emptyList(), DeviceChatMemory(app).recoveries().map { it.jobId })
+    }
+
+    @Test fun route27L1FirstInterim() = interimQueue(false)
+    @Test fun route27L1RepeatedStart() = interimQueue(true)
+    private fun interimQueue(repeatStart: Boolean) {
+        stubCatalog(); connect(); chat.open("S", "Global", "default"); looper.idle()
+        reply(calls("session.resume").single(), """{"session_id":"R","resumed":"S","running":true}""")
+        assertTrue(chat.running); assertNull(graph.chats.currentTurn(historyRow))
+        emit("message.interim", """{"turn_id":"A","segment":0,"text":"note"}""")
+        assertEquals("note", chat.messages.lastOrNull()?.text); assertNull(item().received)
+        chat.busyAction = BusyAction.Queue; chat.draft = "B"; chat.send(); looper.idle()
+        assertEquals(1, finalCalls().size); val call = finalCalls().single(); val p = call.getValue("params").jsonObject
+        assertEquals(listOf("prompt.submit", "B", "R", JsonPrimitive(true), null),
+            listOf(call.str("method"), p.str("text"), p.str("session_id"), p["queued"], p["submission_id"]))
+        reply(call, """{"status":"queued"}"""); assertEquals(Stage.Ack, pendingStage())
+        if (repeatStart) emit("message.start", """{"turn_id":"A"}""")
+        emit("message.delta", """{"turn_id":"A","segment":1,"offset":0,"text":"first"}""")
+        val active = item(); assertEquals(Stage.Stream, active.primary)
+        emit("message.complete", """{"turn_id":"A","text":"first"}""")
+        assertEquals("earlier interim cannot acquire B", listOf(Stage.Ack, Stage.Ack, true, false),
+            listOf(active.delivery, pendingStage(), item().received != null, chat.running))
+        emit("message.start", """{"turn_id":"B"}"""); emit("message.delta", """{"turn_id":"B","text":"second"}""")
+        assertEquals(Stage.Stream, item().primary); assertNull(item().delivery)
+        emit("message.complete", """{"turn_id":"B","text":"second"}""")
+        assertNull(pendingStage()); assertEquals(Stage.Done, item().primary); assertEquals(listOf(call), finalCalls())
+        assertEquals(listOf("note", "first", "second"), chat.transcript.filter { it.role == Role.Assistant }.map { it.text })
+    }
+
+    @Test fun owner27L1StartText() = queueDuringTool(false, "start")
+    @Test fun owner27L1DeltaText() = queueDuringTool(false, "delta")
+    @Test fun owner27L1StartVoice() = queueDuringTool(true, "start")
+    @Test fun owner27L1DeltaVoice() = queueDuringTool(true, "delta")
+    @Test fun owner27L1Interim() = queueDuringTool(false, "interim")
+    @Test fun owner27L1Different() = queueDuringTool(false, "different")
+
+    private fun queueDuringTool(voice: Boolean, first: String) {
+        historyChat()
+        emit("message.start", """{"turn_id":"A","submission_id":"sa"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":0,"text":"ans"}""")
+        val key = chat.messages.last().key
+        emit("tool.start", """{"turn_id":"A","tool_id":"X","name":"lookup"}""")
+        assertEquals(Role.Tool, chat.messages.last().role); assertEquals(Stage.Busy, item().primary)
+        graph.client.connected.value = false; looper.idle(); val before = reads.get()
+        connect(2); androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+        awaitPublication { reads.get() == before + 1 }; awaitTail()
+        val running = """{"session_id":"R2","resumed":"S","running":true}"""
+        assertEquals(2, calls("session.resume").size); reply(calls("session.resume").last(), running)
+        assertTrue(chat.running); assertNull(graph.chats.currentTurn(historyRow)); assertNull(item().received)
+        chat.busyAction = BusyAction.Queue
+        if (voice) { sendDictation("B"); reply(calls("session.resume").last(), running) }
+        else { chat.draft = "B"; chat.send(); looper.idle() }
+        assertEquals(1, finalCalls().size); val call = finalCalls().single(); val p = call.getValue("params").jsonObject
+        assertEquals(listOf("prompt.submit", "B", "R2", JsonPrimitive(true), null),
+            listOf(call.str("method"), p.str("text"), p.str("session_id"), p["queued"], p["submission_id"]))
+        reply(call, """{"status":"queued"}"""); assertEquals(Stage.Ack, pendingStage())
+        if (first != "different") {
+            if (first == "start") emit("message.start", """{"turn_id":"A"}""", "R2")
+            if (first == "interim") emit("message.interim", """{"turn_id":"A","segment":0,"already_streamed":true}""", "R2")
+            emit("message.delta", """{"turn_id":"A","text":"after"}""", "R2")
+            val active = item(); val identity = graph.chats.currentTurn(historyRow)?.submission
+            assertNull(active.received); assertEquals(Stage.Stream, active.primary)
+            emit("message.complete", """{"turn_id":"A","text":"after"}""", "R2")
+            assertEquals("A must not acquire B ($first voice=$voice)", listOf("sa", Stage.Ack, Stage.Ack, true, false),
+                listOf(identity, active.delivery, pendingStage(), item().received != null, chat.running))
+            assertEquals(listOf("ans"), chat.messages.filter { it.key == key }.map { it.text })
+            assertEquals(1, chat.transcript.count { it.text == "after" })
+        }
+        emit("message.start", """{"turn_id":"B"}""", "R2")
+        emit("message.delta", """{"turn_id":"B","text":"own"}""", "R2")
+        assertEquals(Stage.Ack, pendingStage()); assertNull(item().delivery); assertEquals(Stage.Stream, item().primary)
+        emit("message.complete", """{"turn_id":"B","text":"own"}""", "R2")
+        assertNull(pendingStage()); assertEquals(Stage.Done, item().primary); assertFalse(chat.running)
+        assertEquals(1, chat.transcript.count { it.text == "own" }); assertEquals(listOf(call), finalCalls())
+    }
+
+    @Test fun scope27RebindIdle() = voiceRebind(false)
+    @Test fun scope27RebindRunning() = voiceRebind(true, single = true)
+    @Test fun scope27RebindReturn() = voiceRebind(false, back = true)
+    @Test fun scope27OtherRuntime() = voiceRebind(true, runtime = "Q")
+    @Test fun scope27OtherProfile() = voiceRebind(false, profile = "helper")
+
+    private fun voiceRebind(running: Boolean, single: Boolean = false, back: Boolean = false,
+                            runtime: String = "R", profile: String = "default") {
+        historyChat()
+        val epoch = graph.connectedEpoch
+        val resume = """{"session_id":"R","resumed":"S","running":false}"""
+        val first = fenceFile()
+        val files = if (single) listOf(first) else listOf(first, first.copy(name = "second.txt"))
+        val original = TextFieldValue("keep: ", TextRange(6))
+        chat.draftField = original; chat.attachments.addAll(files)
+        val job = sendDictation("voice"); reply(calls("session.resume").last(), resume)
+        val upload = awaitFileAttach()
+        assertEquals("R", upload.getValue("params").jsonObject.str("session_id"))
+        chat.open("T", "Other", profile); looper.idle()
+        val next = calls("session.resume").last()
+        assertEquals("T", next.getValue("params").jsonObject.str("session_id"))
+        reply(next, """{"session_id":"$runtime","resumed":"T","info":{"profile_name":"$profile"},"running":$running}""")
+        val binding = requireNotNull(chat.requestBinding())
+        assertEquals(listOf("T", profile, runtime, epoch, running),
+            listOf(binding.stored, binding.profile, binding.runtime, binding.epoch, chat.running))
+        chat.openNew(); chat.draft = "B"; looper.idle(); assertNull(chat.runtimeId)
+        fun reopen() {
+            chat.open("S", "Global", "default"); looper.idle(); reply(calls("session.resume").last(), resume)
+            assertEquals("R", chat.runtimeId); assertEquals(original, chat.draftField); assertEquals(files, chat.attachments.toList())
+        }
+        if (back) reopen()
+        val delivery = chat.dictationDelivery
+        assertTrue(delivery.recoveries.isEmpty()); reply(upload, """{"ref_text":"@file:first"}""")
+        awaitPublication { calls("file.attach").size > 1 || finalCalls().isNotEmpty() || delivery.recoveries.isNotEmpty() }
+        assertEquals(epoch, graph.connectedEpoch)
+        if (!back) { assertEquals("B", chat.draft); assertTrue(chat.attachments.isEmpty()) }
+        if (profile != "default" || runtime != "R") {
+            assertEquals(2, calls("file.attach").size); reply(calls("file.attach").last(), """{"ref_text":"@file:second"}""")
+            val sent = finalCalls().single(); assertEquals("R", sent.getValue("params").jsonObject.str("session_id"))
+            reply(sent, """{"status":"streaming"}"""); assertTrue(delivery.recoveries.isEmpty()); return
+        }
+        assertEquals("no RPC after incompatible binding", listOf(1, 0), listOf(calls("file.attach").size, finalCalls().size))
+        val saved = DeviceChatMemory(app).recoveries().single()
+        assertEquals(job, saved.jobId); assertEquals(RecoveryReason.CheckChat, saved.reason)
+        assertEquals(ComposerSlot.Stored("S"), saved.origin.address.slot)
+        assertEquals("keep: voice", saved.result.text); assertEquals(files, saved.result.attachments())
+        assertEquals(job, delivery.recoveries.single().jobId)
+        if (!back) reopen()
+        chat.attachments.clear(); chat.draft = ""; sendDictation("fresh"); reply(calls("session.resume").last(), resume)
+        val fresh = finalCalls().single(); assertEquals("fresh", fresh.getValue("params").jsonObject.str("text"))
+        reply(fresh, """{"status":"streaming"}"""); assertEquals(Stage.Ack, pendingStage())
+        assertEquals(job, delivery.recoveries.single().jobId)
+    }
+
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun scope27DirectConflict() = scopedTerminal("Z")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun scope27DirectMatch() = scopedTerminal("A")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun scope27DirectWithoutTurn() = scopedTerminal(null)
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun scope27DirectForeign() = scopedTerminal("Z", foreign = true)
+
+    private fun scopedTerminal(turn: String?, foreign: Boolean = false) {
+        stubCatalog(); InertReceiver.texts.clear(); InertReceiver.enabled = true
+        val id = controlRequest(); val call = finalCalls().single()
+        val submission = if (foreign) "other" else id
+        fun end() = emit("message.complete", """{"turn_id":"A","submission_id":"$submission","text":"owned"}""", "S")
+        end(); val received = item().received
+        assertEquals(!foreign, received != null); assertEquals(if (foreign) Stage.Waiting else null, pendingStage())
+        assertTrue(InertReceiver.texts.isEmpty())
+        val stamp = turn?.let { ",\"turn_id\":\"$it\"" }.orEmpty()
+        reply(call, """{"status":"started","submission_id":"$id"$stamp,"admission_id":"receipt","ref":{"session_id":"S"}}""")
+        val conflict = !foreign && turn == "Z"
+        val expected = when { foreign -> Stage.Ack; conflict -> Stage.Lost; else -> null }
+        fun checkState() {
+            val row = item()
+            assertEquals("terminal vs submit $turn", listOf(expected, expected ?: Stage.Done, received, null),
+                listOf(pendingStage(), row.primary, row.received, row.delivery))
+            assertEquals(if (conflict) "question" else "", chat.draft)
+            assertEquals(if (expected == null) listOf("owned") else emptyList<String>(), InertReceiver.texts)
+            assertEquals(listOf(call), finalCalls()); assertEquals(1, chat.messages.count { it.text == "owned" })
+        }
+        checkState(); end(); checkState()
+        if (conflict) {
+            emit("message.complete", """{"turn_id":"Z","submission_id":"$id","text":"owned"}""", "S")
+            checkState(); assertEquals(Stage.Lost, graph.chats.indicators.nextSocket().get(graph.profile, "S").send)
+        }
+    }
+
+    @Test fun scope27QueuedTextAfterResume() = afterResumeQueue(false)
+    @Test fun scope27QueuedVoiceAfterResume() = afterResumeQueue(true)
+
+    private fun afterResumeQueue(voice: Boolean) {
+        historyChat(); historySend(lost = false)
+        emit("message.start", """{"turn_id":"A","submission_id":"sa"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":0,"text":"ans"}""")
+        val key = chat.messages.last().key
+        graph.client.connected.value = false; looper.idle(); val before = reads.get()
+        history = "$prior,$ask"; connect(2); androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+        awaitPublication { reads.get() == before + 1 }; awaitTail(); assertNull(chat.runtimeId)
+        val running = """{"session_id":"R2","resumed":"S","running":true}"""
+        reply(calls("session.resume").last(), running); assertTrue(chat.running)
+        chat.busyAction = BusyAction.Queue
+        if (voice) { sendDictation("B"); reply(calls("session.resume").last(), running) }
+        else { chat.draft = "B"; chat.send(); looper.idle() }
+        val sent = finalCalls(); assertEquals(2, sent.size)
+        val p = sent.last().getValue("params").jsonObject
+        assertEquals(listOf("B", "R2", JsonPrimitive(true)), listOf(p.str("text"), p.str("session_id"), p["queued"]))
+        reply(sent.last(), """{"status":"queued"}"""); assertEquals(Stage.Ack, pendingStage())
+        assertEquals("ans", chat.messages.single { it.key == key }.text); assertFalse(chat.messages.any { it.rowId == 6L })
+        refreshHistory(rejoinPage); val requests = reads.get()
+        fun checkRows() {
+            assertEquals(Stage.Ack, pendingStage()); assertEquals(sent, finalCalls())
+            assertEquals(1, chat.messages.count { it.role == Role.User && it.text == "B" })
+            rejoinRow(key)
+        }
+        checkRows(); assertNull(item().received)
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":3,"text":"wer"}""", "R2")
+        assertEquals(requests, reads.get()); assertNull(item().received); assertEquals(Stage.Ack, item().delivery)
+        val suffix = chat.messages.filter { it.role == Role.Assistant && it.rowId != 2L }.map { Triple(it.key, it.text, it.rowId) }
+        val gate = java.util.concurrent.CountDownLatch(1); holdHistory = gate
+        try {
+            emit("message.complete", rejoinEnd, "R2")
+            assertEquals(Stage.Ack, pendingStage()); assertNotNull(item().received)
+            val end = chat.messages.filter { it.role == Role.Assistant && it.rowId != 2L }.map { Triple(it.key, it.text, it.rowId) }
+            assertEquals("before corrective REST", List(2) { listOf(Triple(key, "answer", 6L)) }, listOf(suffix, end))
+            checkRows()
+        } finally { holdHistory = null; gate.countDown() }
+        awaitTail(); checkRows(); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
+    }
+
+    @Test fun scope27BeforeStartCall() = beforeStartTool("tool_call", "tool_result")
+    @Test fun scope27BeforeStartTool() = beforeStartTool("tool.start", "tool.complete")
+
+    private fun beforeStartTool(start: String, result: String) {
+        historyChat(); chat.open("S", "Global", "default"); looper.idle()
+        reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":true}""")
+        awaitPublication { reads.get() == 2 && !chat.offline && chat.messages.any { it.rowId == 2L } }
+        assertTrue(chat.running); assertNull(graph.chats.currentTurn(historyRow))
+        fun stamp(turn: String) = """{"turn_id":"$turn","tool_id":"X","name":"lookup"}"""
+        emit(result, stamp("A")); assertNull(graph.chats.currentTurn(historyRow))
+        emit("message.start", """{"turn_id":"A"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","text":"ans"}"""); val key = chat.messages.last().key
+        emit(start, stamp("A")); assertEquals(Stage.Stream, item().primary)
+        emit("message.delta", """{"turn_id":"A","text":"wer"}""")
+        for (rows in listOf(chat.messages.toList(), chat.transcript.toList())) {
+            assertEquals("result before first start", listOf(key to "answer"),
+                rows.filter { it.role == Role.Assistant && it.rowId != 2L }.map { it.key to it.text })
+            assertFalse(rows.any { it.toolId == "X" && !it.done })
+        }
+        emit("message.complete", """{"turn_id":"A","text":"answer"}"""); awaitTail()
+        emit("message.start", """{"turn_id":"B"}"""); awaitTail(); emit(start, stamp("B"))
+        assertEquals(Stage.Busy, item().primary); assertEquals(1, chat.messages.count { it.toolId == "X" && !it.done })
+        emit(result, """{"turn_id":"B","tool_id":"X","name":"lookup","result":"fresh"}""")
+        assertEquals("fresh", chat.transcript.last { it.toolId == "X" }.result)
+        assertTrue(finalCalls().isEmpty())
+    }
+
+    // Keep QuickChat, RPC framing, the event dispatcher and both owners real. No location
+    // client, sync, screen, speaker or wearable transport in this sandbox.
+    @org.robolectric.annotation.Implements(className = "app.hermesandroid.location.LocationSync", isInAndroidSdk = false)
+    class NoLocation {
+        @org.robolectric.annotation.Implementation fun __constructor__(g: AppGraph, c: android.content.Context) {}
+        @org.robolectric.annotation.Implementation fun watch() {}
+        @org.robolectric.annotation.Implementation fun onMessage() {}
+    }
+    @org.robolectric.annotation.Implements(className = "app.hermesandroid.phone.PhoneSync", isInAndroidSdk = false)
+    class NoPhone {
+        @org.robolectric.annotation.Implementation fun __constructor__(g: AppGraph, c: android.content.Context) {}
+        @org.robolectric.annotation.Implementation fun watchCalendar() {}
+        @org.robolectric.annotation.Implementation fun sync(reason: String, force: Boolean): kotlinx.coroutines.Job? = null
+    }
+    @org.robolectric.annotation.Implements(className = "app.hermesandroid.assist.ClipVoice", isInAndroidSdk = false)
+    class NoVoice {
+        val spoken = mutableListOf<String>()
+        @org.robolectric.annotation.Implementation fun feed(text: String, final: Boolean) { spoken += text }
+    }
+    @org.robolectric.annotation.Implements(className = "app.hermesandroid.watch.WatchBridge", isInAndroidSdk = false)
+    class NoWear {
+        val replies = mutableListOf<Triple<String, String, Boolean>>()
+        val audio = mutableListOf<kotlinx.coroutines.channels.ReceiveChannel<String>>()
+        @org.robolectric.annotation.Implementation
+        fun voice(node: String, ch: kotlinx.coroutines.channels.ReceiveChannel<String>): kotlinx.coroutines.Job {
+            audio += ch; return kotlinx.coroutines.Job()
+        }
+        @org.robolectric.annotation.Implementation
+        fun send(node: String, t: String, done: Boolean, error: String?, audio: Boolean) { replies += Triple(node, t, done) }
+    }
+
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S2Panel() = sideRequest(false, "stop")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S2Watch() = sideRequest(true, "stop")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S2WatchMissing() = sideRequest(true, "missing")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S2PanelRetry() = sideRequest(false, "retry")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S2WatchSubmitted() = sideRequest(true, "submitted")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S2AllowedRetry() = sideRequest(true, "allowed")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S3Panel() = sideRequest(false, "late")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S3Watch() = sideRequest(true, "late")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S3WatchError() = sideRequest(true, "error")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S3WatchActions() = sideRequest(true, "actions")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S3PanelUpload() = sideRequest(false, "replace")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun owner27S3Reuse() = sideRequest(true, "reuse")
+
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S2WatchWait() = sideRequest(true, "waitDashboard")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S2PanelWait() = sideRequest(false, "waitAccount")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S2Prepare() = sideRequest(false, "waitPrepare")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S2WatchAction() = sideRequest(true, "actionAccount")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S2PanelAction() = sideRequest(false, "actionEndpoint")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S2Stored() = sideRequest(true, "change")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S3WatchReplay() = sideRequest(true, "replay")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S3PanelReplay() = sideRequest(false, "replay")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S3Legacy() = sideRequest(true, "legacy")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S3Early() = sideRequest(true, "early")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S3Rejected() = sideRequest(false, "denied")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S3AfterAck() = sideRequest(true, "afterAck")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun route27S3MissingStamp() = sideRequest(false, "missingStamp")
+
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun guard27L2WatchTimeout() = sideRequest(true, "anonymousEnd")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun guard27L2PanelTimeout() = sideRequest(false, "anonymousEnd")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun guard27L2CorrelatedWins() = sideRequest(true, "identifiedEnd")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, NoVoice::class, NoWear::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.assist", "app.hermesandroid.watch"])
+    fun guard27L2Replacement() = sideRequest(false, "replaceEnd")
+
+    private fun sideRequest(watch: Boolean, mode: String) {
+        stubCatalog(); connect()
+        val service = org.robolectric.Robolectric.buildService(ControlService::class.java).get()
+        val panel = AssistPanel(app) {}
+        panel.javaClass.getDeclaredField("graph").apply { isAccessible = true }.set(panel, graph)
+        val bridge = WatchBridge(graph, app)
+        fun field(o: Any, key: String) = o.javaClass.getDeclaredField(key).apply { isAccessible = true }.get(o)
+        fun state(key: String) = (field(panel, "$key\$delegate") as androidx.compose.runtime.State<*>).value
+        fun busy() = if (watch) field(bridge, "answering") else state("busy")
+        fun shadow(obj: Any) = org.robolectric.shadow.api.Shadow.extract<Any>(obj)
+        assertTrue(shadow(graph.location) is NoLocation); assertTrue(shadow(graph.phone) is NoPhone)
+        assertTrue(shadow(service) is InertService); val fake = shadow(service) as InertService
+        assertTrue(shadow(bridge) is NoWear); val sink = shadow(bridge) as NoWear
+        val voice = requireNotNull(field(panel, "voice")); assertTrue(shadow(voice) is NoVoice)
+        val spoken = (shadow(voice) as NoVoice).spoken
+        fun ask(id: String) {
+            if (watch) bridge.ask(id, """{"q":"$id","speak":true}""")
+            else panel.javaClass.getDeclaredMethod("ask", String::class.java).apply { isAccessible = true }.invoke(panel, id)
+            looper.idle(); assertEquals(true, busy())
+        }
+        fun create(id: String) = reply(calls("session.create").last(), """{"session_id":"$id","stored_session_id":"s$id"}""")
+        fun JsonObject.params() = getValue("params").jsonObject
+        fun ack(id: String? = null) = reply(finalCalls().last(), if (id == null) """{"status":"streaming"}"""
+            else """{"status":"streaming","turn_id":"$id"}""")
+        fun missing(upload: JsonObject) = reply(upload, """{"code":404,"message":"session not found"}""", "error")
+        val action = buildJsonObject { put("turn_id", "A"); put("text", "```actions\n[{\"action\":\"look\"}]\n```") }.toString()
+        val ok = """{"text":"own answer"}"""
+        val a = """{"turn_id":"A","text":"older answer must stay private. "}"""
+        val bAnswer = """{"turn_id":"B","text":"own answer"}"""
+        ControlService.instance = service
+        try {
+            if (mode.startsWith("wait")) {
+                graph.client.connected.value = false; looper.idle()
+                if (mode == "waitPrepare") { graph.scope.launch { graph.assist.prepare() }; looper.idle() } else ask("A")
+                assertTrue(calls("session.create").isEmpty())
+                when (mode) {
+                    "waitDashboard" -> {
+                        val next = store.commitConnection(null, VerifiedConnection("https://other.invalid", "account-a", "fixture", "", "", "", ""), true)
+                        graph.javaClass.getDeclaredMethod("setActiveDashboard", String::class.java).apply { isAccessible = true }.invoke(graph, next)
+                    }
+                    "waitPrepare" -> store.baseUrl = "https://different.invalid"
+                    else -> store.username = "account-b"
+                }
+                connect(2)
+                assertEquals("no old RPC on new connection", listOf(0, 0, 0, false),
+                    listOf(calls("session.create").size, calls("session.resume").size, finalCalls().size, busy()))
+                return
+            }
+            ask("A"); assertEquals(listOf("screen"), fake.effects); assertEquals(1, calls("session.create").size); create("R")
+            assertEquals(1, finalCalls().size); assertEquals("R", finalCalls().last().params().str("session_id"))
+            if (mode == "denied") {
+                emit("message.complete", action); reply(finalCalls().last(), """{"status":"rejected"}""")
+                assertEquals(listOf("screen"), fake.effects); assertFalse(busy() as Boolean); assertTrue(calls("image.attach_bytes").isEmpty()); return
+            }
+            // Reuse is a positive control only when the receipt and reply share a turn ID.
+            ack(if (mode == "legacy") null else "A")
+            assertEquals(true, busy()); assertEquals(if (watch) 1 else 0, sink.audio.size)
+            if (mode in setOf("anonymousEnd", "identifiedEnd", "replaceEnd")) {
+                emit("message.complete", buildJsonObject { put("text", "private\n```actions\n[{\"action\":\"look\"}]\n```") }.toString())
+                assertEquals(true, busy()); assertTrue(sink.replies.isEmpty()); assertTrue(spoken.isEmpty())
+                if (mode == "identifiedEnd") emit("message.complete", """{"turn_id":"A","text":"valid"}""")
+                if (mode == "replaceEnd") { ask("B"); create("N"); ack("B") }
+                looper.idleFor(java.time.Duration.ofSeconds(35))
+                if (mode == "replaceEnd") {
+                    assertEquals(true, busy()); emit("message.complete", bAnswer, "N")
+                    assertEquals(listOf("own answer"), spoken); assertEquals(false, busy()); return
+                }
+                assertEquals("bounded legacy end", false, busy())
+                emit("message.complete", action)
+                assertEquals(listOf("screen"), fake.effects); assertTrue(calls("image.attach_bytes").isEmpty())
+                assertEquals(1, finalCalls().size); assertTrue(spoken.isEmpty())
+                if (watch) {
+                    assertEquals(listOf(true), sink.replies.map { it.third })
+                    if (mode == "identifiedEnd") assertEquals("valid", sink.replies.single().second)
+                    else { assertFalse(sink.replies.single().second.contains("private")); assertTrue(sink.audio.single().tryReceive().isClosed) }
+                } else { assertEquals("", state("answer")); assertFalse((state("status") as String).isBlank()) }
+                return
+            }
+            if (mode == "actionAccount" || mode == "actionEndpoint") {
+                val batch = "```actions\n[{\"action\":\"wait\",\"ms\":100},{\"action\":\"look\"}]\n```"
+                emit("message.complete", buildJsonObject { put("turn_id", "A"); put("text", batch) }.toString())
+                assertEquals(listOf("screen", "watch:true", "wait"), fake.effects)
+                if (watch) store.username = "account-b" else store.baseUrl = "https://different.invalid"
+                connect(2); fake.resume.complete(Unit); looper.idle()
+                assertEquals(listOf("screen", "watch:true", "wait", "watch:false"), fake.effects)
+                assertEquals(false, busy()); assertTrue(calls("image.attach_bytes").isEmpty()); assertEquals(1, finalCalls().size)
+                assertTrue(calls("session.resume").isEmpty()); assertEquals(1, calls("session.create").size); return
+            }
+            if (mode in setOf("change", "legacy", "replay", "early", "afterAck", "missingStamp")) {
+                val previous = if (mode == "legacy") ok else a
+                emit("message.complete", previous); assertEquals(false, busy())
+                if (mode == "change") { store.username = "account-b"; connect(2) }
+                ask("B"); val fresh = mode == "change" || mode == "legacy"
+                assertEquals("never resume another owner", 0, calls("session.resume").size)
+                if (fresh) { assertEquals("fresh runtime", 2, calls("session.create").size); create("N") }
+                val sid = if (fresh) "N" else "R"
+                assertEquals(2, finalCalls().size); assertEquals(sid, finalCalls().last().params().str("session_id"))
+                assertTrue(finalCalls().last().params().str("text")!!.endsWith("\nB"))
+                val effects = fake.effects.toList(); val before = sink.replies.toList(); val words = spoken.toList()
+                fun untouched() = assertEquals("no delivery or actions before proof", listOf(true, "", effects, before, words),
+                    listOf(busy(), if (watch) field(bridge, "text") else state("answer"), fake.effects, sink.replies, spoken))
+                if (mode == "missingStamp") {
+                    ack(); emit("message.complete", action); emit("message.complete", ok)
+                    assertEquals(false, busy()); assertEquals(words, spoken); assertEquals(effects, fake.effects); return
+                }
+                if (mode != "afterAck" && mode != "early") { emit("message.delta", previous); emit("message.complete", previous); untouched() }
+                if (mode == "early") { emit("message.complete", bAnswer, sid); untouched() }
+                ack(if (fresh) null else "B")
+                if (mode != "early") {
+                    if (!fresh) { emit("message.delta", ok); emit("message.complete", ok); untouched() }
+                    emit("message.delta", previous); emit("message.complete", action); emit("message.complete", previous); untouched()
+                    val next = if (fresh) ok else bAnswer
+                    emit("message.delta", next, sid); emit("message.complete", next, sid)
+                }
+                assertEquals(false, busy()); assertEquals(effects, fake.effects); assertEquals(2, finalCalls().size)
+                if (watch) {
+                    assertEquals(listOf("own answer"), sink.replies.filter { it.first == "B" && it.third }.map { it.second })
+                    assertEquals("own answer", sink.audio.last().tryReceive().getOrNull()); assertTrue(sink.audio.last().tryReceive().isClosed)
+                } else assertEquals(words + "own answer", spoken)
+                return
+            }
+            val overlap = mode in setOf("late", "error", "actions")
+            if (mode == "reuse") {
+                emit("message.complete", a); assertEquals(false, busy()); assertEquals(1, sink.replies.count { it.third })
+            } else if (!overlap) {
+                emit("message.complete", action)
+                assertEquals(listOf("screen", "watch:true", "look", "watch:false", "screen"), fake.effects)
+                val uploads = calls("image.attach_bytes"); assertEquals(1, uploads.size); val upload = uploads.single()
+                assertEquals("AQ==", upload.params().str("content_base64")); assertEquals("R", upload.params().str("session_id"))
+                assertEquals(1, finalCalls().size); assertEquals(true, busy())
+                if (mode == "retry" || mode == "allowed") { missing(upload); assertEquals(2, calls("session.create").size) }
+                if (mode == "allowed") {
+                    create("Q"); assertEquals(2, calls("image.attach_bytes").size); reply(calls("image.attach_bytes").last(), "{}")
+                    assertEquals(2, finalCalls().size); assertEquals("Q", finalCalls().last().params().str("session_id")); ack()
+                    emit("message.complete", ok, "Q"); assertEquals(false, busy()); assertEquals(1, sink.replies.count { it.third }); return
+                }
+                if (mode == "submitted") { reply(upload, "{}"); assertEquals(2, finalCalls().size); ack("follow") }
+                if (mode == "replace") ask("B") else PhoneAgent.stopFromBubble()
+                looper.idle()
+                when (mode) {
+                    "missing" -> missing(upload)
+                    "retry" -> create("Q")
+                    "submitted" -> emit("message.complete", action)
+                    else -> reply(upload, "{}")
+                }
+                if (mode != "replace") {
+                    assertEquals("stop $mode watch=$watch", listOf(if (mode == "submitted") 2 else 1, 1, if (mode == "retry") 2 else 1, false, 1),
+                        listOf(finalCalls().size, calls("image.attach_bytes").size, calls("session.create").size, busy(), fake.effects.count { it == "look" }))
+                    if (watch) {
+                        assertEquals(listOf("A"), sink.replies.filter { it.third }.map { it.first }); assertNull(field(bridge, "clips"))
+                        assertTrue(sink.audio.first().tryReceive().isClosed)
+                    } else { assertEquals(0, state("steps")); assertEquals(app.getString(R.string.chatstate_stopped), state("status")) }
+                }
+            }
+            if (mode != "replace") ask("B")
+            val creates = calls("session.create").size
+            if (creates > (if (mode == "retry") 2 else 1)) create("N")
+            val expected = if (mode == "submitted") 3 else 2
+            assertEquals("no previous upload may submit", expected, finalCalls().size)
+            val b = finalCalls().last().params(); assertTrue(b.str("text").orEmpty().endsWith("\nB")); ack(if (mode == "reuse") "B" else null)
+            val runtime = requireNotNull(b.str("session_id")); val effects = fake.effects.toList()
+            val before = sink.replies.toList(); val words = spoken.toList()
+            if (mode == "reuse") assertEquals("R", runtime) else {
+                if (mode == "late") emit("message.delta", """{"text":"older answer must stay private. "}""")
+                if (mode == "error") emit("error", """{"error":"old"}""")
+                emit("message.complete", action); emit("message.complete", action)
+                assertEquals("old events to B ($mode)", listOf(true, "", effects, before, words),
+                    listOf(busy(), if (watch) field(bridge, "text") else state("answer"), fake.effects, sink.replies, spoken))
+                assertNotEquals("R", runtime)
+            }
+            val next = if (mode == "reuse") bAnswer else ok
+            emit("message.delta", next, runtime); emit("message.complete", next, runtime); emit("message.complete", action, runtime)
+            assertEquals(false, busy()); assertEquals(effects, fake.effects); assertEquals(expected, finalCalls().size)
+            if (watch) {
+                assertEquals(listOf("own answer"), sink.replies.filter { it.first == "B" && it.third }.map { it.second })
+                val ch = sink.audio.last(); assertEquals("own answer", ch.tryReceive().getOrNull()); assertTrue(ch.tryReceive().isClosed)
+            } else { assertEquals("own answer", state("answer")); assertEquals(listOf("own answer"), spoken) }
+        } finally { ControlService.instance = null }
+    }
+
+    @Test @Config(sdk = [33], shadows = [NoLocation::class, NoPhone::class], instrumentedPackages = ["app.hermesandroid.location", "app.hermesandroid.phone"])
+    fun guard27S2ResumeRedirectImage() = sideAttachment(true, "redirect", true)
+    @Test @Config(sdk = [33], shadows = [NoLocation::class, NoPhone::class], instrumentedPackages = ["app.hermesandroid.location", "app.hermesandroid.phone"])
+    fun guard27S2ResumeRedirectText() = sideAttachment(true, "redirect", false)
+    @Test @Config(sdk = [33], shadows = [NoLocation::class, NoPhone::class], instrumentedPackages = ["app.hermesandroid.location", "app.hermesandroid.phone"])
+    fun guard27S2CreateProtocol() = sideAttachment(false, "protocol", false)
+    @Test @Config(sdk = [33], shadows = [NoLocation::class, NoPhone::class], instrumentedPackages = ["app.hermesandroid.location", "app.hermesandroid.phone"])
+    fun guard27S2CreateMissingStored() = sideAttachment(false, "missing", true)
+    @Test @Config(sdk = [33], shadows = [NoLocation::class, NoPhone::class], instrumentedPackages = ["app.hermesandroid.location", "app.hermesandroid.phone"])
+    fun guard27S2Canonical() = sideAttachment(true, "valid", true)
+    @Test @Config(sdk = [33], shadows = [NoLocation::class, NoPhone::class], instrumentedPackages = ["app.hermesandroid.location", "app.hermesandroid.phone"])
+    fun guard27S2Dashboard() = sideAttachment(true, "dashboard", false)
+
+    private fun sideAttachment(resume: Boolean, mode: String, image: Boolean) {
+        stubCatalog(); canonical()
+        val quick = graph.assist
+        if (resume) {
+            graph.scope.launch { quick.prepare() }; looper.idle()
+            reply(calls("session.create").single(), snapshot("S", false)); assertEquals("S", quick.storedId)
+            connect(2)
+        }
+        val dashboard = mode == "dashboard"
+        graph.client.javaClass.getDeclaredField("sessionAuthority").apply { isAccessible = true }.setBoolean(graph.client, !dashboard)
+        val errors = mutableListOf<String>(); val owner = SideRequest(graph)
+        graph.scope.launch(ActionGuard(owner::current)) {
+            quick.ask("question", if (image) byteArrayOf(1) else null, { _, _ -> fail("unexpected text") }, { errors += it })
+        }
+        looper.idle()
+        val request = calls(if (resume) "session.resume" else "session.create").single()
+        if (resume) assertEquals("S", request.getValue("params").jsonObject.str("session_id"))
+        val valid = snapshot("S", false)
+        reply(request, when (mode) {
+            "dashboard" -> """{"session_id":"R","resumed":"S","session_key":"S"}"""
+            "redirect" -> valid.replace("\"session_id\":\"S\"", "\"session_id\":\"R\"")
+            "missing" -> valid.replace("\"stored_session_id\":\"S\",", "")
+            "protocol" -> valid.replace("hermes-gateway-v1", "other")
+            else -> valid
+        })
+        val uploads = calls("image.attach_bytes")
+        if (dashboard || mode == "valid") {
+            assertEquals(if (image) 1 else 0, uploads.size)
+            if (image) { assertEquals("S", uploads.single().getValue("params").jsonObject.str("session_id")); reply(uploads.single(), "{}") }
+            assertEquals(if (dashboard) "R" else "S", finalCalls().single().getValue("params").jsonObject.str("session_id"))
+            assertTrue(errors.isEmpty())
+        } else {
+            assertEquals("refuse before upload and prompt: $mode", listOf(0, 0, 1), listOf(uploads.size, finalCalls().size, errors.size))
+            assertNull(quick.storedId)
+        }
+    }
+
+    @Test fun fence27S1LoginFirst() = reconnectCookies(false, "fresh")
+    @Test fun fence27S1IdenticalLogin() = reconnectCookies(false, "original")
+    @Test fun fence27S1SpeechFirst() = reconnectCookies(true, "fresh")
+
+    private fun reconnectCookies(speechFirst: Boolean, replacement: String) {
+        val url = okhttp3.Request.Builder().url("https://fixture.invalid/").build().url
+        fun cookies(label: String) = listOf("hermes_session_at", "hermes_session_rt").map {
+            requireNotNull(okhttp3.Cookie.parse(url, "$it=$label; Path=/; HttpOnly"))
+        }
+        fun serialized(label: String) = cookies(label).joinToString("\n")
+        val id = store.activeId
+        store.cookies = serialized("original")
+        val login = java.util.concurrent.FutureTask {
+            store.commitConnection(id, VerifiedConnection(store.baseUrl, store.username, store.password,
+                "", "", serialized(replacement), ""), true)
+        }
+        val writer = Thread(login)
+        // Stop the speech editor immediately before the real apply. A racing login
+        // must either finish or be waiting on this writer, not on a timer.
+        val context = object : android.content.ContextWrapper(app) {
+            override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences {
+                val real = super.getSharedPreferences(name, mode)
+                if (name != "hermes") return real
+                return object : android.content.SharedPreferences by real {
+                    override fun edit(): android.content.SharedPreferences.Editor {
+                        val editor = real.edit()
+                        return object : android.content.SharedPreferences.Editor by editor {
+                            override fun putString(key: String?, value: String?) = apply { editor.putString(key, value) }
+                            override fun apply() {
+                                if (speechFirst && writer.state == Thread.State.NEW) {
+                                    val threads = java.lang.management.ManagementFactory.getThreadMXBean()
+                                    val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                                    writer.start()
+                                    while (!login.isDone && threads.getThreadInfo(writer.id)?.lockOwnerId != Thread.currentThread().id) {
+                                        check(System.nanoTime() < deadline); Thread.yield()
+                                    }
+                                }
+                                editor.apply()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val reader = Store(context, false)
+        val jar = PersistentCookieJar(reader)
+        val issued = requireNotNull(jar.forSpeech(id) { true })
+        assertEquals(cookies("original"), issued.loadForRequest(url))
+        val revision = reader.identityChanges.value
+        // Keep reload behind the jar monitor and the main looper paused throughout.
+        synchronized(jar) {
+            if (speechFirst) issued.saveFromResponse(url, cookies("late")) else writer.start()
+            assertEquals(id, login.get(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(revision, reader.identityChanges.value)
+            if (!speechFirst) issued.saveFromResponse(url, cookies("late"))
+            assertEquals("same-slot login owns storage", serialized(replacement), store.cookies)
+            assertTrue("retired speech grant", issued.loadForRequest(url).isEmpty())
+            assertEquals("live jar before explicit reload", cookies(replacement), jar.loadForRequest(url))
+            jar.reload()
+        }
+        assertEquals(cookies(replacement), jar.loadForRequest(url))
+        requireNotNull(jar.forSpeech(id) { true }).saveFromResponse(url, cookies("next"))
+        assertEquals(serialized("next"), reader.cookies); assertEquals(cookies("next"), jar.loadForRequest(url))
+    }
+
+    @Test fun pair27S1Switch() = speechCookies("switch")
+    @Test fun pair27S1Return() = speechCookies("return")
+    @Test fun pair27S1Principal() = speechCookies("principal")
+    @Test fun pair27S1Stop() = speechCookies("stop")
+    @Test fun pair27S1Rotate() = speechCookies("rotate")
+
+    // Exercise OkHttp's actual cookie bridge, not an interceptor returning before it.
+    private fun speechCookies(mode: String) {
+        val release = java.util.concurrent.CountDownLatch(1)
+        val live = java.util.concurrent.atomic.AtomicBoolean(true)
+        val seconds = java.util.concurrent.TimeUnit.SECONDS
+        val names = listOf("hermes_session_at", "hermes_session_rt")
+        fun pair(label: String) = names.map { "$it=$label" }
+        MockWebServer().use { server ->
+            server.dispatcher = object : mockwebserver3.Dispatcher() {
+                override fun dispatch(request: mockwebserver3.RecordedRequest): MockResponse {
+                    check(release.await(15, seconds))
+                    return MockResponse.Builder().apply {
+                        for (cookie in pair("rotated")) addHeader("Set-Cookie", "$cookie; Path=/; HttpOnly")
+                    }.body("{}").build()
+                }
+            }
+            server.start()
+            val url = server.url("/")
+            fun slot(label: String): String {
+                val id = store.addDashboard()
+                store.baseUrl = url.toString(); store.username = label; store.password = "fixture"
+                store.cookies = pair(label).joinToString("\n") { "$it; Path=/; HttpOnly" }
+                return id
+            }
+            val b = slot("B"); val a = slot("A")
+            val client = graph.client
+            val owner = requireNotNull(client.origin())
+            val http = client.javaClass.getDeclaredField("http").apply { isAccessible = true }.get(client) as okhttp3.OkHttpClient
+            fun memory() = http.cookieJar.loadForRequest(url).map { "${it.name}=${it.value}" }.sorted()
+            fun stored() = store.cookies.lines().map { it.substringBefore(';') }.sorted()
+            fun select(id: String) { store.activeId = id; client.switchDashboard() }
+            runBlocking {
+                val answer = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    client.speech(owner, "fixture") { live.get() }
+                }
+                try {
+                    val request = server.takeRequest(5, seconds)
+                    assertEquals("/api/audio/speak", request?.url?.encodedPath)
+                    assertEquals(pair("A"), request?.headers?.get("Cookie")?.split("; ")?.sorted())
+                    when (mode) {
+                        "switch", "return" -> {
+                            select(b); assertEquals(pair("B"), memory())
+                            if (mode == "return") select(a)
+                        }
+                        "principal" -> store.username = "other"
+                        "stop" -> live.set(false)
+                    }
+                } finally { release.countDown() }
+                val response = answer.await()
+                val active = memory()
+                select(b); val diskB = stored(); val reloadedB = memory()
+                select(a); val diskA = stored(); val reloadedA = memory()
+                val expectedA = pair(if (mode == "rotate") "rotated" else "A")
+                assertEquals("$mode: live jar, B disk/reload, A disk/reload",
+                    listOf(if (mode == "switch") pair("B") else expectedA, pair("B"), pair("B"), expectedA, expectedA),
+                    listOf(active, diskB, reloadedB, diskA, reloadedA))
+                assertEquals(mode == "rotate", response != null)
+                assertEquals(1, server.requestCount)
+            }
+        }
+    }
+
+    // Both real speech queues reach an in-memory OkHttp interceptor. No response contains audio.
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.watch"])
+    fun guard27S1WatchDashboard() = heldSpeech(true, "dashboard")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.watch"])
+    fun guard27S1PanelAccount401() = heldSpeech(false, "account401")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.watch"])
+    fun guard27S1PanelEndpoint() = heldSpeech(false, "endpoint")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.watch"])
+    fun guard27S1WatchReplaced() = heldSpeech(true, "replace")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.watch"])
+    fun guard27S1PanelStop() = heldSpeech(false, "stop")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.watch"])
+    fun guard27S1WatchAllowed() = heldSpeech(true, "allowed")
+    @Test @Config(sdk = [33], shadows = [InertService::class, NoLocation::class, NoPhone::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.location", "app.hermesandroid.phone", "app.hermesandroid.watch"])
+    fun guard27S1PanelAllowed() = heldSpeech(false, "allowed")
+
+    private fun heldSpeech(watch: Boolean, mode: String) {
+        val release = java.util.concurrent.CountDownLatch(1)
+        val requests = java.util.concurrent.CopyOnWriteArrayList<Pair<String, String>>()
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val r = chain.request(); var code = 200
+            if (r.url.encodedPath == "/api/audio/speak") {
+                val data = okio.Buffer(); requireNotNull(r.body).writeTo(data)
+                requests += r.url.host to Json.parseToJsonElement(data.readUtf8()).jsonObject.str("text").orEmpty()
+                if (requests.size == 1) {
+                    check(release.await(15, java.util.concurrent.TimeUnit.SECONDS))
+                    if (mode == "account401") code = 401
+                }
+            } else if (r.url.encodedPath.startsWith("/auth/")) requests += r.url.host to "reauth"
+            okhttp3.Response.Builder().request(r).protocol(okhttp3.Protocol.HTTP_1_1).code(code).message("fixture").body("{}".toResponseBody()).build()
+        }.build()
+        graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.set(graph.client, http)
+        connect()
+        val bridge = WatchBridge(graph, app); val panel = AssistPanel(app) {}
+        fun field(o: Any, key: String) = o.javaClass.getDeclaredField(key).apply { isAccessible = true }
+        val voice = field(panel, "voice").get(panel)!!
+        field(panel, "graph").set(panel, graph); field(voice, "graph").set(voice, graph)
+        val sink = org.robolectric.shadow.api.Shadow.extract<InertWatchTransport>(bridge)
+        val first = "First synthetic sentence."; val second = "Second synthetic sentence."
+        try {
+            if (watch) bridge.ask("A", """{"q":"one","speak":true}""")
+            else panel.javaClass.getDeclaredMethod("ask", String::class.java).apply { isAccessible = true }.invoke(panel, "one")
+            looper.idle(); reply(calls("session.create").single(), """{"session_id":"R","stored_session_id":"S"}""")
+            reply(finalCalls().single(), """{"status":"streaming","turn_id":"A"}""")
+            val playback = field(bridge, "playback").get(bridge)
+            emit("message.complete", """{"turn_id":"A","text":"$first $second"}""")
+            val job = (if (watch) playback else field(voice, "worker").get(voice)) as kotlinx.coroutines.Job
+            awaitPublication { requests.isNotEmpty() }
+            assertEquals(listOf("fixture.invalid" to first), requests.toList())
+            if (watch) assertEquals(listOf("A" to true), sink.terminal)
+            when (mode) {
+                "dashboard" -> {
+                    val next = store.commitConnection(null, VerifiedConnection("https://other.invalid", "account-b", "fixture", "", "", "", ""), true)
+                    graph.javaClass.getDeclaredMethod("setActiveDashboard", String::class.java).apply { isAccessible = true }.invoke(graph, next)
+                }
+                "endpoint" -> store.baseUrl = "https://changed.invalid"
+                "account401" -> store.username = "account-b"
+                "stop" -> field(PhoneAgent, "stopToken").set(PhoneAgent, Any())
+                "replace" -> { bridge.ask("B", """{"q":"two","speak":false}"""); looper.idle(); assertEquals(2, finalCalls().size) }
+            }
+            release.countDown(); awaitPublication { job.isCompleted }
+            assertEquals("voice $mode", (if (mode == "allowed") listOf(first, second) else listOf(first)).map { "fixture.invalid" to it }, requests.toList())
+        } finally { release.countDown() }
+    }
+
+    // Keep both phone callers, the actions parser and PhoneAgent real. No QuickChat transport,
+    // wearable messages, audio, accessibility effects or device services leave this sandbox.
+    @org.robolectric.annotation.Implements(className = "app.hermesandroid.chat.QuickChat", isInAndroidSdk = false)
+    class InertQuick {
+        companion object { val replies = mutableListOf<(String, Boolean) -> Unit>() }
+        @org.robolectric.annotation.Implementation
+        suspend fun ask(text: String, image: ByteArray?, onText: (String, Boolean) -> Unit, onError: (String) -> Unit) {
+            replies += onText
+        }
+    }
+
+    @org.robolectric.annotation.Implements(className = "app.hermesandroid.watch.WatchBridge", isInAndroidSdk = false)
+    class InertWatchTransport {
+        val terminal = mutableListOf<Pair<String, Boolean>>()
+        @org.robolectric.annotation.Implementation
+        fun send(node: String, t: String, done: Boolean, error: String?, audio: Boolean) {
+            if (done) terminal += node to audio
+        }
+    }
+
+    @Test @Config(sdk = [33], shadows = [InertService::class, InertQuick::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.chat", "app.hermesandroid.watch"])
+    fun scope27PanelWait() = callerStop(false, false)
+    @Test @Config(sdk = [33], shadows = [InertService::class, InertQuick::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.chat", "app.hermesandroid.watch"])
+    fun scope27PanelConfirm() = callerStop(false, true)
+    @Test @Config(sdk = [33], shadows = [InertService::class, InertQuick::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.chat", "app.hermesandroid.watch"])
+    fun scope27WatchWait() = callerStop(true, false)
+    @Test @Config(sdk = [33], shadows = [InertService::class, InertQuick::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.chat", "app.hermesandroid.watch"])
+    fun scope27WatchConfirm() = callerStop(true, true)
+    @Test @Config(sdk = [33], shadows = [InertService::class, InertQuick::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.chat", "app.hermesandroid.watch"])
+    fun scope27PanelReplaced() = callerStop(false, false, replace = true)
+    @Test @Config(sdk = [33], shadows = [InertService::class, InertQuick::class, InertWatchTransport::class],
+        instrumentedPackages = ["app.hermesandroid.control", "app.hermesandroid.chat", "app.hermesandroid.watch"])
+    fun scope27WatchReplaced() = callerStop(true, false, replace = true)
+
+    private fun callerStop(watch: Boolean, confirm: Boolean, replace: Boolean = false) {
+        val service = org.robolectric.Robolectric.buildService(ControlService::class.java).get()
+        val fake = org.robolectric.shadow.api.Shadow.extract<InertService>(service)
+        val bridge = WatchBridge(graph, app)
+        val transport = org.robolectric.shadow.api.Shadow.extract<InertWatchTransport>(bridge)
+        val panel = AssistPanel(app) {}
+        fun field(owner: Any, name: String) = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)
+        fun state(name: String) = (field(panel, "$name\$delegate") as androidx.compose.runtime.State<*>).value
+        fun request(id: String) {
+            if (watch) bridge.ask(id, """{"q":"fixture","speak":true}""")
+            else panel.javaClass.getDeclaredMethod("ask", String::class.java).apply { isAccessible = true }.invoke(panel, id)
+            looper.idle()
+        }
+        fun busy() = if (watch) field(bridge, "answering") else state("busy")
+        val calls = InertQuick.replies; calls.clear()
+        assertNotNull(org.robolectric.shadow.api.Shadow.extract<InertQuick>(if (watch) field(bridge, "chat")!! else app.graph.assist))
+        ControlService.instance = service
+        try {
+            request("old"); assertEquals(true, busy()); assertEquals(1, calls.size)
+            val old = field(bridge, "clips") as? kotlinx.coroutines.channels.Channel<*>
+            assertEquals(watch, old != null); fake.effects.clear()
+            val first = if (confirm) "back" else "wait"
+            calls.single()("```actions\n[{\"action\":\"$first\",\"ms\":100},{\"action\":\"look\"}]\n```", true)
+            looper.idle()
+            val effects = listOf("watch:true", if (confirm) "ask" else "wait")
+            assertEquals(effects, fake.effects); assertEquals(true, busy())
+            PhoneAgent.stopFromBubble(); looper.idle()
+            if (replace) { request("new"); assertEquals(2, calls.size); fake.effects.clear() }
+            val current = field(bridge, "clips")
+            fake.resume.complete(Unit); looper.idle()
+            assertEquals(if (replace) listOf("watch:false") else effects + "watch:false", fake.effects)
+            assertEquals(if (replace) 2 else 1, calls.size); assertTrue(finalCalls().isEmpty())
+            if (watch) {
+                val expected = if (replace) emptyList() else listOf("old" to false)
+                assertEquals("watch owner, audio queue and terminal", listOf(replace, replace, expected),
+                    listOf(busy(), field(bridge, "clips") != null, transport.terminal))
+                assertTrue(requireNotNull(old).tryReceive().isClosed)
+                if (replace) { assertNotSame(old, current); assertSame(current, field(bridge, "clips")) }
+            } else {
+                assertEquals("assistant request released", replace, busy()); assertEquals(0, state("steps"))
+                assertEquals(app.getString(if (replace) R.string.assistpanel_thinking
+                    else R.string.chatstate_stopped), state("status"))
+            }
+        } finally { ControlService.instance = null; calls.clear() }
+    }
+
+    @Test fun flow27SecondPageText() = secondPage(false)
+    @Test fun flow27SecondPageVoice() = secondPage(true)
+    @Test fun flow27SecondPageAfterStart() = secondPage(false, true)
+
+    private fun secondPage(voice: Boolean, start: Boolean = false) {
+        historyChat(); chat.draft = "repeat"; chat.send(); looper.idle()
+        reply(finalCalls().single(), """{"status":"streaming"}""")
+        emit("message.start", """{"turn_id":"A","submission_id":"sa"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":0,"text":"ans"}""")
+        val key = chat.messages.last().key; chat.busyAction = BusyAction.Queue
+        if (voice) { sendDictation("B"); reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":true}""") }
+        else { chat.draft = "B"; chat.send(); looper.idle() }
+        val sent = finalCalls(); assertEquals(2, sent.size); val params = sent.last()["params"]!!.jsonObject
+        assertEquals("B", params.str("text")); assertEquals(JsonPrimitive(true), params["queued"])
+        reply(sent.last(), """{"status":"queued"}"""); assertEquals(Stage.Ack, pendingStage())
+        graph.client.connected.value = false; looper.idle(); val readsBefore = reads.get()
+        history = "$prior,$ask"; connect(2); androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+        awaitPublication { reads.get() == readsBefore + 1 }; awaitTail(); assertNull(chat.runtimeId)
+        reply(calls("session.resume").last(), """{"session_id":"R2","resumed":"S","running":true}""")
+        assertEquals("R2", chat.runtimeId); assertEquals("ans", chat.messages.single { it.key == key }.text)
+        if (start) { emit("message.start", """{"turn_id":"A"}""", "R2"); awaitTail() }
+        refreshHistory(rejoinPage); val afterPage = reads.get()
+        fun verify() {
+            rejoinRow(key); assertEquals(Stage.Lost, pendingStage()); assertEquals(sent, finalCalls())
+            assertEquals(1, chat.messages.count { it.role == Role.User && it.text == "B" })
+        }
+        val published = chat.messages.filter { it.rowId == 6L }.map { it.key }
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":3,"text":"wer"}""", "R2")
+        assertEquals("original key at second publication", listOf(key), published)
+        verify(); assertEquals(afterPage, reads.get()); assertNull(item().received)
+        emit("message.complete", rejoinEnd, "R2"); verify(); awaitTail(); verify(); assertNotNull(item().received)
+    }
+
+    @Test fun flow27LateToolStart() = lateStart("tool.start", "tool.complete")
+    @Test fun flow27LateToolCall() = lateStart("tool_call", "tool_result")
+
+    private fun lateStart(start: String, result: String) {
+        historyChat(); emit("message.start", """{"turn_id":"A"}"""); awaitTail()
+        fun stamp(t: String) = """"turn_id":"$t","tool_id":"X","name":"lookup""""
+        emit(result, """{${stamp("A")},"result":"early"}""")
+        emit("message.delta", """{"turn_id":"A","text":"ans"}"""); val key = chat.messages.last().key
+        emit(start, "{${stamp("A")}}"); assertEquals(Stage.Stream, item().primary)
+        emit("message.delta", """{"turn_id":"A","text":"wer"}""")
+        for (rows in listOf(chat.messages.toList(), chat.transcript.toList())) {
+            assertEquals("late start does not split answer", listOf(key to "answer"),
+                rows.filter { it.role == Role.Assistant && it.rowId != 2L }.map { it.key to it.text })
+            assertFalse(rows.any { it.toolId == "X" && !it.done })
+        }
+        emit("message.complete", """{"turn_id":"A","text":"answer"}"""); awaitTail()
+        emit("message.start", """{"turn_id":"B"}"""); awaitTail()
+        emit(start, "{${stamp("B")}}"); assertEquals(Stage.Busy, item().primary)
+        assertEquals(1, chat.messages.count { it.toolId == "X" && !it.done })
+        emit(result, """{${stamp("B")},"result":"fresh"}""")
+        assertEquals("fresh", chat.transcript.last { it.toolId == "X" }.result)
+        emit(result, """{"turn_id":"B","tool_id":"P","name":"todo","result":"kept"}""")
+        assertEquals(listOf("kept"), chat.messages.filter { it.toolId == "P" }.map { it.result })
+    }
+
+    @Test fun relay26UnrelatedIdenticalText() = relayHistory("503")
+    @Test fun relay26UnrelatedIdenticalVoice() = relayHistory("503", voice = true)
+    @Test fun relay26LostWithoutReply() = relayHistory("disconnect")
+    @Test fun relay26UnstampedReceiptAfterDetach() = relayHistory("plain")
+    @Test fun relay26BoundPhysicalRowAfterDetach() = relayHistory("physical")
+    @Test fun relay26BoundTurnAfterDetach() = relayHistory("turn")
+    @Test fun relay26ForeignTurnAfterDetach() = relayHistory("other")
+    @Test fun relay26MissingTurnAfterDetach() = relayHistory("absent")
+
+    private fun relayHistory(mode: String, voice: Boolean = false) {
+        historyChat()
+        if (mode == "503") historySend(voice) else {
+            chat.draft = "repeat"; chat.send(); looper.idle()
+            val rpc = finalCalls().single()
+            assertEquals("repeat", rpc["params"]!!.jsonObject.str("text"))
+            when (mode) {
+                "disconnect" -> assertEquals(Stage.Waiting, pendingStage())
+                "plain" -> reply(rpc, """{"status":"streaming"}""")
+                "physical" -> reply(rpc, """{"status":"streaming","ref":{"user_row_id":3}}""")
+                else -> reply(rpc, """{"status":"streaming","ref":{"turn_id":"A"}}""")
+            }
+            if (mode != "disconnect") assertEquals(Stage.Ack, pendingStage())
+            reconnectHistory()
+        }
+        val sent = finalCalls(); assertEquals(1, sent.size)
+        val recovery = chat.dictationDelivery.recoveries.toList(); val draft = chat.draftField
+        if (voice) assertEquals("repeat", recovery.single().result.text) else if (mode == "503") assertEquals("repeat", chat.draft)
+        val stamp = if (mode == "other") "B" else "A"
+        val rows = if (mode == "turn" || mode == "other") complete.replace("\"id\":3", "\"id\":3,\"turn_id\":\"$stamp\"") else complete
+        repeat(2) { refreshHistory(rows) }
+        assertEquals(listOf("repeat", "answer"), chat.messages.filter { it.rowId == 3L || it.rowId == 6L }.map { it.text })
+        assertNull(item().received); assertEquals(sent, finalCalls()); assertEquals(draft, chat.draftField)
+        assertEquals(recovery, chat.dictationDelivery.recoveries.toList())
+        assertEquals("correlation $mode", if (mode == "physical" || mode == "turn") null else Stage.Lost, pendingStage())
+    }
+
+    @Test fun relay26IncompletePageWithQueuedText() = relayPartial(false)
+    @Test fun relay26IncompletePageWithQueuedVoice() = relayPartial(true)
+    @Test fun relay26IncompletePageBeforeResume() = relayPartial(false, pageFirst = true)
+
+    private fun relayPartial(voice: Boolean, pageFirst: Boolean = false) {
+        historyChat(); chat.draft = "repeat"; chat.send(); looper.idle()
+        reply(finalCalls().single(), """{"status":"streaming"}""")
+        assertEquals(Stage.Ack, pendingStage())
+        emit("message.start", """{"turn_id":"A","submission_id":"sa"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":0,"text":"ans"}""")
+        val key = chat.messages.last().key; chat.busyAction = BusyAction.Queue
+        if (voice) { sendDictation("B"); reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":true}""") }
+        else { chat.draft = "B"; chat.send(); looper.idle() }
+        val sent = finalCalls(); assertEquals(2, sent.size)
+        val p = sent.last()["params"]!!.jsonObject
+        assertEquals("B", p.str("text")); assertEquals("R", p.str("session_id")); assertEquals(JsonPrimitive(true), p["queued"])
+        reply(sent.last(), """{"status":"queued"}"""); assertEquals(Stage.Ack, pendingStage())
+        graph.client.connected.value = false; looper.idle(); val before = reads.get()
+        val gate = java.util.concurrent.CountDownLatch(1); holdHistory = gate; history = "$prior,$ask"
+        try {
+            connect(2); androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+            awaitPublication { reads.get() == before + 1 }
+            if (pageFirst) { gate.countDown(); awaitTail(); assertNull(chat.runtimeId) }
+            reply(calls("session.resume").last(), """{"session_id":"R2","resumed":"S","running":true}""")
+        } finally { holdHistory = null; gate.countDown() }
+        awaitTail(); assertEquals("R2", chat.runtimeId); assertEquals(Stage.Lost, pendingStage())
+        assertEquals("B", chat.messages.last().text); assertEquals("ans", chat.messages.single { it.key == key }.text)
+        emit("message.start", """{"turn_id":"A"}""", "R2")
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":3,"text":"wer"}""", "R2")
+        for (rows in listOf(chat.messages.toList(), chat.transcript.toList()))
+            assertEquals("suffix behind B", listOf(key to "answer"), rows.filter { it.role == Role.Assistant && it.rowId != 2L }.map { it.key to it.text })
+        assertEquals(before + 1, reads.get()); assertEquals(Stage.Lost, item().delivery)
+        history = rejoinPage; emit("message.complete", rejoinEnd, "R2"); awaitTail(); rejoinRow(key)
+        assertNotNull(item().received); assertEquals(Stage.Lost, pendingStage()); assertEquals(sent, finalCalls())
+        assertEquals(1, chat.messages.count { it.role == Role.User && it.text == "B" })
+    }
+
+    private fun fenceFile(): Attachment {
+        val f = java.io.File(app.cacheDir, "proof.txt").apply { writeText("fixture") }
+        return Attachment(android.net.Uri.fromFile(f), f.name, "text/plain", f.length())
+    }
+
+    @Test fun fence26CreateAliases() = invalidCreate(""""stored_session_id":"S","session_key":"T"""")
+    @Test fun fence26CreateUpload() = invalidCreate(""""stored_session_id":"S","session_key":"T"""", true)
+    @Test fun fence26CreateBlank() = invalidCreate(""""stored_session_id":" """")
+    @Test fun fence26CreateProfile() = invalidCreate(""""stored_session_id":"S","profile_name":"helper"""")
+    @Test fun fence26CreateInfoStored() = invalidCreate(""""stored_session_id":"S","info":{"resumed":"T"}""")
+    @Test fun fence26CreateInfoRuntime() = invalidCreate(""""stored_session_id":"S","info":{"session_id":"Q"}""")
+    @Test fun fence26CreateInfoProfile() = invalidCreate(""""info":{"profile":"helper"}""")
+    @Test fun fence26CreateCanonical() = invalidCreate(""""stored_session_id":"S","info":{"desktop_protocol":"hermes-gateway-v1"}""", modern = true)
+
+    private fun invalidCreate(fields: String, upload: Boolean = false, modern: Boolean = false) {
+        if (modern) canonical() else connect()
+        chat.openNew(); val original = TextFieldValue("keep", TextRange(1, 3))
+        chat.draftField = original
+        val files = if (upload) listOf(fenceFile()) else emptyList()
+        chat.attachments.addAll(files); chat.send(); looper.idle()
+        assertEquals(1, calls("session.create").size)
+        reply(calls("session.create").first(), """{"session_id":"R",$fields}""")
+        if (upload) awaitPublication { chat.draft == "keep" || calls("file.attach").isNotEmpty() }
+        assertEquals("no upload/submit/migration for $fields", listOf(0, 0, null, null, original, files),
+            listOf(calls("file.attach").size, finalCalls().size, chat.runtimeId, chat.storedId, chat.draftField, chat.attachments.toList()))
+        chat.close(); chat.restoreDeviceChat(); looper.idle()
+        assertNull(chat.storedId); assertEquals(original, chat.draftField); assertEquals(files, chat.attachments.toList())
+    }
+
+    @Test fun anchor26TextCreateConflict() = invalidCreate(""""stored_session_id":"S","profile_id":"/one","info":{"profile_id":"/two"}""", true)
+    @Test fun anchor26TextResumeProfile() = conflict(false, false, false)
+    @Test fun anchor26TextResumeEpochUpload() = conflict(false, false, true)
+    @Test fun anchor26VoiceCreateProfile() = conflict(true, true, false)
+    @Test fun anchor26VoiceCreateEpochUpload() = conflict(true, true, true)
+    @Test fun anchor26VoiceResumeProfile() = conflict(true, false, false)
+    @Test fun anchor26VoiceResumeEpochUpload() = conflict(true, false, true)
+
+    private fun conflict(voice: Boolean, create: Boolean, upload: Boolean) {
+        connect(); if (create) chat.openNew() else chat.open("S", "Global", "default")
+        looper.idle()
+        val original = TextFieldValue("keep", TextRange(1, 3))
+        val files = if (upload) listOf(fenceFile()) else emptyList()
+        chat.draftField = original; chat.attachments.addAll(files)
+        if (voice) sendDictation("voice") else { chat.send(); looper.idle(); assertEquals("keep", chat.pendingSend) }
+        val requests = calls(if (create) "session.create" else "session.resume")
+        assertEquals(if (voice && !create) 2 else 1, requests.size)
+        val nested = if (upload) """"authority_epoch":5""" else """"profile_id":"/other""""
+        reply(requests.last(), """{"session_id":"R","stored_session_id":"S","running":false,"profile_id":"/fixture","authority_epoch":4,"info":{"profile_name":"default",$nested}}""")
+        if (upload) awaitPublication { calls("file.attach").isNotEmpty() || if (voice) chat.dictationDelivery.recoveries.isNotEmpty() else chat.draft == "keep" }
+        assertEquals("no binding, migration or effects", listOf(null, if (create) null else "S", 0, 0, 0, 0),
+            listOf(chat.runtimeId, chat.storedId, calls("session.mutate").size, calls("config.set").size, calls("file.attach").size, finalCalls().size))
+        assertEquals(original, chat.draftField); assertEquals(files, chat.attachments.toList()); assertNull(chat.pendingSend)
+        if (voice) assertEquals(1, chat.dictationDelivery.recoveries.size)
+    }
+
+    @Test fun anchor26SameProfileOnSecondSubmit() = secondReference("/fixture")
+    @Test fun anchor26ChangedProfileOnSecondSubmit() = secondReference("/other")
+
+    private fun secondReference(second: String) {
+        canonical(); chat.openNew(); chat.draft = "first"; chat.send(); looper.idle()
+        reply(calls("session.create").single(), """{"session_id":"S","stored_session_id":"S","revision":4,"execution_generation":2,"info":{"profile_name":"default","desktop_protocol":"hermes-gateway-v1"}}""")
+        fun acknowledge(n: Int, profile: String): String {
+            assertEquals(n, finalCalls().size)
+            val call = finalCalls().last(); val params = call["params"]!!.jsonObject
+            assertEquals("S", params.str("session_id")); assertFalse(params.str("submission_id").isNullOrBlank())
+            reply(call, """{"admission_id":"receipt$n","ref":{"profile_id":"$profile","session_id":"S"},"status":"started","outcome":null}""")
+            return params.str("submission_id")!!
+        }
+        val id = acknowledge(1, "/fixture"); assertEquals("", chat.draft)
+        emit("message.complete", """{"turn_id":"A","submission_id":"$id","text":"final"}""", "S")
+        assertFalse(chat.running); chat.draft = "second"; chat.send(); looper.idle()
+        assertNotEquals(id, acknowledge(2, second)); assertEquals(1, calls("session.create").size)
+        assertEquals(if (second == "/fixture") "" else "second", chat.draft)
+    }
+
+    @Test fun fence26CreateLegacyOmission() {
+        connect(); chat.openNew(); chat.draft = "words"; chat.send(); looper.idle()
+        reply(calls("session.create").single(), """{"session_id":"R"}""")
+        assertEquals(1, finalCalls().size); assertEquals("R", finalCalls().first()["params"]!!.jsonObject.str("session_id"))
+        reply(finalCalls().first(), "{}"); assertEquals("", chat.draft)
+    }
+
+    // Replace the entire service in the sandbox. Only plain, inert strings reach finished().
+    @org.robolectric.annotation.Implements(className = "app.hermesandroid.control.PhoneAgent", isInAndroidSdk = false)
+    class InertReceiver {
+        companion object { val texts = mutableListOf<String>(); var enabled = false }
+        @org.robolectric.annotation.Implementation fun getAvailable() = enabled
+        @org.robolectric.annotation.Implementation fun screenBlock(): String? = null
+        @org.robolectric.annotation.Implementation fun finished(say: String) { texts.add(say) }
+    }
+
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun fence26ControlReselectedPhysicalAnswer() {
+        InertReceiver.texts.clear(); InertReceiver.enabled = false
+        val key = rejoinPartial(false)
+        emit("message.delta", """{"text":"unattributed"}""", "R2")
+        InertReceiver.enabled = true
+        assertTrue("inert receiver installed", PhoneAgent.available)
+        emit("message.complete", rejoinEnd, "R2"); awaitTail()
+        assertEquals(listOf(key), chat.messages.filter { it.rowId == 6L }.map { it.key })
+        assertEquals("unattributed", chat.messages.last { it.role == Role.Assistant }.text)
+        assertEquals("no grant on the new attachment", emptyList<String>(), InertReceiver.texts)
+    }
+
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun fence26ControlOwnedOnce() = inertControl("own")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun fence26ControlForeign() = inertControl("foreign")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun fence26ControlAnonymous() = inertControl("anonymous")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun fence26ControlRejected() = inertControl("rejected")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun fence26ControlWrongProfile() = inertControl("profile")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun fence26ControlError() = inertControl("error")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun fence26ControlChangedOwner() = inertControl("owner")
+
+    private fun inertControl(mode: String) {
+        InertReceiver.texts.clear(); InertReceiver.enabled = true
+        assertTrue("sandbox receiver", PhoneAgent.available)
+        canonical(); chat.openNew(); chat.draft = "question"; chat.send(); looper.idle()
+        reply(calls("session.create").single(), snapshot("S", false))
+        assertEquals(1, finalCalls().size)
+        val id = finalCalls().first()["params"]!!.jsonObject.str("submission_id")!!
+        val status = if (mode == "rejected") "rejected" else "started"
+        reply(finalCalls().first(), """{"status":"$status","submission_id":"$id","admission_id":"receipt","ref":{"session_id":"S"}}""")
+        if (mode == "owner") store.baseUrl = "https://different.invalid"
+        val send = if (mode == "foreign") "other" else id
+        val end = buildJsonObject {
+            put("text", "final")
+            if (mode != "anonymous") { put("turn_id", "A"); put("submission_id", send) }
+            if (mode == "profile") put("profile_name", "other")
+            if (mode == "error") put("status", "error")
+        }
+        repeat(2) { emit("message.complete", end.toString(), "S") }
+        emit("message.complete", """{"turn_id":"Z","text":"unrelated"}""", "S")
+        assertEquals(mode, if (mode == "own") listOf("final") else emptyList<String>(), InertReceiver.texts)
+        assertEquals(1, finalCalls().size)
+    }
+
+    private fun controlRequest(): String {
+        assertTrue("sandbox service installed", PhoneAgent.available)
+        canonical(); chat.openNew(); chat.draft = "question"; chat.send(); looper.idle()
+        reply(calls("session.create").single(), snapshot("S", false))
+        assertEquals(1, finalCalls().size)
+        return requireNotNull(finalCalls().first()["params"]!!.jsonObject.str("submission_id"))
+    }
+
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun anchor26TerminalFirst() = orderedControl("terminal")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun anchor26ReceiptFirst() = orderedControl("receipt")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun anchor26RejectedAfterTerminal() = orderedControl("reject")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun anchor26ReboundAfterTerminal() = orderedControl("rebind")
+    @Test @Config(shadows = [InertReceiver::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun anchor26ConflictingTurnAfterTerminal() = orderedControl("conflict")
+
+    private fun orderedControl(mode: String) {
+        InertReceiver.texts.clear(); InertReceiver.enabled = true
+        val id = controlRequest(); val call = finalCalls().first()
+        fun terminal() = emit("message.complete", """{"turn_id":"A","submission_id":"$id","text":"owned"}""", "S")
+        fun ack() {
+            val status = if (mode == "reject") "rejected" else "started"
+            val turn = if (mode == "conflict") "Z" else "A"
+            reply(call, """{"status":"$status","submission_id":"$id","turn_id":"$turn","admission_id":"receipt","ref":{"session_id":"S"}}""")
+        }
+        if (mode == "receipt") ack() else terminal()
+        assertTrue("one proof is not enough", InertReceiver.texts.isEmpty())
+        if (mode == "rebind") connect(2)
+        if (mode == "receipt") terminal() else ack()
+        val expected = if (mode == "terminal" || mode == "receipt") listOf("owned") else emptyList()
+        assertEquals(mode, expected, InertReceiver.texts)
+        terminal(); emit("message.complete", """{"turn_id":"Z","text":"other"}""", "S")
+        assertEquals(expected, InertReceiver.texts); assertEquals(listOf(call), finalCalls())
+    }
+
+    // Keep the actual batch and approval coroutine; substitute every service operation.
+    @org.robolectric.annotation.Implements(className = "app.hermesandroid.control.ControlService", isInAndroidSdk = false)
+    class InertService {
+        val effects = mutableListOf<String>()
+        val resume = kotlinx.coroutines.CompletableDeferred<Unit>()
+        @org.robolectric.annotation.Implementation fun getWorker(): kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.Main.immediate
+        @org.robolectric.annotation.Implementation fun watchChanges(on: Boolean) { effects += "watch:$on" }
+        @org.robolectric.annotation.Implementation fun showBubble() {}
+        @org.robolectric.annotation.Implementation fun screen(): Screen { effects += "screen"; return Screen(null, "", false) }
+        @org.robolectric.annotation.Implementation suspend fun perform(a: Action, ask: suspend (String) -> Boolean): ControlService.Outcome {
+            when (a) {
+                is Action.Wait -> { effects += "wait"; resume.await() }
+                Action.Look -> { effects += "look"; return ControlService.Outcome("fake", shot = byteArrayOf(1)) }
+                else -> { effects += "ask"; if (ask("fixture")) effects += "approved" }
+            }
+            return ControlService.Outcome("fake")
+        }
+    }
+
+    // Separate sandbox from the PhoneAgent singleton shadow used by the plain-text tests.
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun anchor26RevokeDuringWait() = batch("wait")
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun anchor26RevokeDuringApproval() = batch("ask")
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun anchor26RevokeDuringAttachment() = batch("attach")
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun anchor26ApprovedBatch() = batch("allow")
+
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun relay26ReclaimWait() = relayBatch("wait")
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun relay26ReclaimApproval() = relayBatch("ask")
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun relay26OtherRuntime() = relayBatch("other")
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun relay26StopAttachment() = relayBatch("stop")
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun relay26ReclaimAttachment() = relayBatch("attachment")
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun route27S1Control() = relayBatch("aggregate")
+    @Test @Config(sdk = [33], shadows = [InertService::class], instrumentedPackages = ["app.hermesandroid.control"])
+    fun route27S1ControlWait() = relayBatch("aggregateWait")
+
+    private fun relayBatch(mode: String) {
+        stubCatalog()
+        val service = org.robolectric.Robolectric.buildService(ControlService::class.java).get()
+        val fake = org.robolectric.shadow.api.Shadow.extract<InertService>(service)
+        ControlService.instance = service
+        try {
+            val id = controlRequest(); assertEquals(listOf("screen"), fake.effects); fake.effects.clear()
+            val binding = requireNotNull(chat.requestBinding()); val epoch = graph.connectedEpoch
+            fun start(send: String, turn: String, first: String) {
+                reply(finalCalls().last(), """{"status":"started","submission_id":"$send","admission_id":"$turn","ref":{"session_id":"S"}}""")
+                val text = "```actions\n[{\"action\":\"$first\",\"ms\":100},{\"action\":\"look\"}]\n```"
+                emit("message.complete", buildJsonObject { put("turn_id", turn); put("submission_id", send); put("text", text) }.toString(), "S")
+            }
+            val ask = mode == "ask"; val early = ask || mode == "wait" || mode == "aggregateWait"
+            start(id, "A", if (ask) "back" else "wait")
+            val before = listOf("watch:true", if (ask) "ask" else "wait")
+            assertEquals(before, fake.effects)
+            if (mode == "aggregateWait") activeRoute("S")
+            else if (early || mode == "other") emit("session.reclaimed", "{}", if (early) "S" else "T")
+            if (ask) PhoneAgent.answerFromBubble(true) else fake.resume.complete(Unit)
+            looper.idle(); assertEquals(epoch, graph.connectedEpoch)
+            assertEquals("effects after suspension", if (early) before + "watch:false" else before + listOf("look", "watch:false", "screen"), fake.effects)
+            assertEquals(if (early) 0 else 1, calls("image.attach_bytes").size)
+            if (!early) {
+                assertEquals(1, finalCalls().size)
+                if (mode == "stop") PhoneAgent.stopFromBubble()
+                if (mode == "attachment") emit("session.reclaimed", """{"session_id":"S"}""", "")
+                if (mode == "aggregate") activeRoute("S")
+                reply(calls("image.attach_bytes").single(), "{}")
+            }
+            assertEquals("hidden follow-up", if (mode == "other") 2 else 1, finalCalls().size)
+            assertEquals(if (early || mode == "attachment" || mode == "aggregate") null else binding, chat.requestBinding())
+            assertEquals(epoch, graph.connectedEpoch)
+            if (mode == "stop") {
+                assertFalse(chat.running); chat.draft = "fresh"; chat.send(); looper.idle()
+                assertEquals(2, finalCalls().size)
+                val next = requireNotNull(finalCalls().last()["params"]!!.jsonObject.str("submission_id"))
+                assertNotEquals(id, next); start(next, "B", "wait")
+                assertEquals(2, calls("image.attach_bytes").size); reply(calls("image.attach_bytes").last(), "{}")
+                assertEquals(3, finalCalls().size)
+            }
+            if (mode == "other" || mode == "stop") assertEquals("hidden", finalCalls().last()["params"]!!.jsonObject.str("display_kind"))
+        } finally { ControlService.instance = null }
+    }
+
+    private fun batch(mode: String) {
+        val service = org.robolectric.Robolectric.buildService(ControlService::class.java).get()
+        val fake = org.robolectric.shadow.api.Shadow.extract<InertService>(service)
+        ControlService.instance = service
+        try {
+            val id = controlRequest(); assertEquals(listOf("screen"), fake.effects); fake.effects.clear()
+            reply(finalCalls().first(), """{"status":"started","submission_id":"$id","admission_id":"a","ref":{"session_id":"S"}}""")
+            val first = if (mode == "ask" || mode == "allow") "back" else "wait"
+            val text = "```actions\n[{\"action\":\"$first\",\"ms\":100},{\"action\":\"look\"}]\n```"
+            emit("message.complete", buildJsonObject { put("turn_id", "A"); put("submission_id", id); put("text", text) }.toString(), "S")
+            val before = listOf("watch:true", if (first == "back") "ask" else "wait")
+            assertEquals("suspended in service", before, fake.effects)
+            val revoke = mode == "wait" || mode == "ask"
+            if (revoke) connect(2)
+            if (first == "back") PhoneAgent.answerFromBubble(true) else fake.resume.complete(Unit)
+            looper.idle()
+            val expected = if (revoke) before + "watch:false" else before + (if (first == "back") listOf("approved") else emptyList()) + listOf("look", "watch:false", "screen")
+            assertEquals("no effect beyond revocation", expected, fake.effects)
+            assertEquals(if (revoke) 0 else 1, calls("image.attach_bytes").size)
+            if (!revoke) {
+                if (mode == "attach") connect(2)
+                reply(calls("image.attach_bytes").first(), "{}")
+            }
+            assertEquals("follow-up", if (mode == "allow") 2 else 1, finalCalls().size)
+        } finally { ControlService.instance = null }
+    }
+
+    @Test fun fence26QueuedRejected() = queueReceipt("""{"status":"rejected"}""")
+    @Test fun fence26QueuedWrongRef() = queueReceipt("""{"status":"queued","ref":{"session_id":"T"}}""")
+    @Test fun fence26QueuedWrongRow() = queueReceipt("""{"status":"queued","user_row_id":4,"ref":{"user_row_id":5}}""")
+    @Test fun fence26QueuedError() = queueReceipt("""{"status":"queued","error":"no"}""")
+    @Test fun fence26QueuedRpcError() = queueReceipt("""{"code":403,"message":"SESSION_NOT_OWNED"}""", rpc = true)
+    @Test fun fence26QueuedAccepted() = queueReceipt("""{"status":"queued","ref":{"session_id":"R"}}""", valid = true)
+
+    private fun queueReceipt(ack: String, rpc: Boolean = false, valid: Boolean = false) {
+        historyChat(); emit("message.start", """{"turn_id":"A"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","text":"ans"}"""); val a = chat.messages.last().key
+        val file = fenceFile(); chat.attachments += file; chat.draft = "B"; chat.send(BusyAction.Queue)
+        awaitPublication { calls("file.attach").isNotEmpty() }
+        reply(calls("file.attach").single(), """{"path":"fixture"}""")
+        assertEquals(1, finalCalls().size); val b = finalCalls().first()
+        assertEquals(JsonPrimitive(true), b["params"]!!.jsonObject["queued"])
+        assertNull(graph.chats.indicators.proof(graph.profile, "S"))
+        reply(b, ack, if (rpc) "error" else "result")
+        val state = listOf(chat.running, pendingStage(), chat.draft, chat.attachments.toList())
+        emit("message.delta", """{"turn_id":"A","text":"wer"}""")
+        assertEquals("A must retain its segment", listOf("answer"), chat.messages.filter { it.key == a }.map { it.text })
+        assertEquals("running, delivery, draft and file", if (valid) listOf(true, Stage.Ack, "", emptyList<Attachment>())
+            else listOf(true, Stage.Lost, "B", listOf(file)), state)
+        assertEquals(if (valid) 1 else 0, chat.messages.count { it.role == Role.User && it.text.startsWith("B") })
+        assertEquals(listOf(b), finalCalls())
+    }
+
+    @Test fun fence26WithoutPage() {
+        connect(); chat.openNew(); chat.draft = "B"; chat.send(); looper.idle()
+        reply(calls("session.create").single(), """{"session_id":"R","stored_session_id":"S"}""")
+        reply(finalCalls().single(), """{"status":"rejected"}""")
+        assertEquals(listOf(Stage.Lost, "B"), listOf(pendingStage(), chat.draft))
+    }
+
+    @Test fun fence26RefusedText() = refusal(false, "false")
+    @Test fun fence26RefusedVoice() = refusal(true, "false")
+    @Test fun fence26AbsentSocket() = refusal(false, "missing")
+    @Test fun fence26RejectedText() = refusal(false, "403")
+    @Test fun fence26RejectedVoice() = refusal(true, "403")
+    @Test fun fence26RejectedResult() = refusal(false, "result")
+    @Test fun fence26AmbiguousText() = refusal(false, "503")
+    @Test fun fence26AmbiguousVoice() = refusal(true, "503")
+
+    private fun refusal(voice: Boolean, mode: String) {
+        historyChat(); refuseSubmit = mode == "false"
+        val socket = graph.client.javaClass.getDeclaredField("ws").apply { isAccessible = true }
+        val old = socket.get(graph.client)
+        if (mode == "missing") socket.set(graph.client, null)
+        if (voice) {
+            sendDictation("repeat"); reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":false}""")
+        } else { chat.draft = "repeat"; chat.send(); looper.idle() }
+        if (mode == "missing") socket.set(graph.client, old)
+        assertEquals(if (refuseSubmit) 1 else 0, refused); refuseSubmit = false
+        val transmitted = mode != "false" && mode != "missing"
+        assertEquals(if (transmitted) 1 else 0, finalCalls().size)
+        if (transmitted) {
+            val sent = finalCalls().first(); assertEquals("repeat", sent["params"]!!.jsonObject.str("text"))
+            if (mode == "result") reply(sent, """{"status":"rejected"}""")
+            else reply(sent, """{"code":$mode,"message":"${if (mode == "403") "SESSION_NOT_OWNED" else "unavailable"}"}""", "error")
+        }
+        assertEquals(Stage.Lost, pendingStage()); val framesBefore = finalCalls()
+        val recovery = chat.dictationDelivery.recoveries.toList()
+        if (voice) assertEquals(listOf("repeat"), recovery.map { it.result.text }) else assertEquals("repeat", chat.draft)
+        refreshHistory(complete); val afterPage = pendingStage()
+        emit("message.start", """{"turn_id":"remote"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"remote","text":"visible"}""")
+        val during = item(); val owns = graph.chats.indicators.ownsOutput(graph.profile, "S", graph.chats.currentTurn(historyRow))
+        emit("message.complete", """{"turn_id":"remote","text":"visible"}"""); awaitTail()
+        refreshHistory(complete); assertNotNull(item().received); assertEquals(Stage.Stream, during.primary)
+        assertTrue(chat.messages.any { it.text == "visible" }); assertEquals(framesBefore, finalCalls())
+        assertEquals(recovery, chat.dictationDelivery.recoveries.toList()); if (!voice) assertEquals("repeat", chat.draft)
+        assertEquals("REST, live ownership, delivery, final",
+            listOf(Stage.Lost, false, Stage.Lost, Stage.Lost), listOf(afterPage, owns, during.delivery, pendingStage()))
+        chat.draft = "new"; chat.send(); looper.idle(); assertEquals(framesBefore.size + 1, finalCalls().size)
+        reply(finalCalls().last(), """{"status":"streaming"}"""); assertEquals(Stage.Ack, pendingStage())
+        emit("message.start", """{"turn_id":"fresh"}"""); awaitTail()
+        emit("message.complete", """{"turn_id":"fresh","text":"new answer"}"""); awaitTail(); assertNull(pendingStage())
+    }
+    @Volatile private var history = prior
+    @Volatile private var owner = """"session_id":"S","profile":"default""""
+    @Volatile private var holdHistory: java.util.concurrent.CountDownLatch? = null
+    private val reads = java.util.concurrent.atomic.AtomicInteger()
+
+    private fun awaitPublication(ready: () -> Boolean) {
+        val end = System.nanoTime() + 8_000_000_000L
+        do { looper.idle(); if (ready()) return; Thread.sleep(5) } while (System.nanoTime() < end)
+        fail("History did not settle: ${reads.get()} reads, rows ${chat.messages.map { it.rowId }}")
+    }
+
+    private fun historyChat() {
+        val http = okhttp3.OkHttpClient.Builder().addInterceptor { chain ->
+            val url = chain.request().url
+            val body = if (url.encodedPath == "/api/sessions/S/messages" && url.queryParameter("order") == "latest" &&
+                url.queryParameter("offset") == "0") {
+                val rows = history
+                val count = Json.parseToJsonElement("[$rows]").jsonArray.size
+                val payload = """{$owner,"messages":[$rows],"pagination":{"limit":${url.queryParameter("limit")},"offset":0,"order":"latest","returned":$count}}"""
+                val gate = holdHistory
+                reads.incrementAndGet()
+                gate?.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                payload
+            } else """{"sessions":[]}"""
+            okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                .code(200).message("OK").body(body.toResponseBody()).build()
+        }.build()
+        graph.client.javaClass.getDeclaredField("http").apply { isAccessible = true }.set(graph.client, http)
+        connect(); attachShared("default"); graph.chats.sessions += historyRow
+        awaitPublication { chat.messages.any { it.rowId == 2L } && !chat.offline }
+        assertEquals(1, reads.get())
+    }
+
+    private fun awaitTail() {
+        val job = chat.javaClass.getDeclaredField("tailFlight").apply { isAccessible = true }.get(chat) as kotlinx.coroutines.Job
+        awaitPublication { job.isCompleted }
+    }
+
+    private fun refreshHistory(rows: String) {
+        history = rows
+        val before = reads.get()
+        emit("sessions.changed", "{}", ""); awaitTail()
+        assertEquals(before + 1, reads.get())
+    }
+
+    private fun historySend(voice: Boolean = false, lost: Boolean = true) {
+        if (voice) {
+            sendDictation("repeat")
+            reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":false}""")
+        } else { chat.draft = "repeat"; chat.send(); looper.idle() }
+        val submit = finalCalls().last()
+        val params = submit.getValue("params").jsonObject
+        assertEquals("prompt.submit", submit.str("method")); assertEquals("R", params.str("session_id"))
+        assertEquals("repeat", params.str("text")); assertFalse("submission_id" in params)
+        if (lost) reply(submit, """{"code":503,"message":"lost"}""", "error")
+        // Positive history controls bind this exact RPC to the physical user row.
+        else reply(submit, """{"status":"streaming","user_row_id":3}""")
+        assertEquals(if (lost) Stage.Lost else Stage.Ack, pendingStage())
+    }
+
+    @Test fun recheck26RejectedText() = rpcError26(false, 403)
+    @Test fun recheck26RejectedVoice() = rpcError26(true, 403)
+    @Test fun recheck26RejectedTextDetached() = rpcError26(false, 403, true)
+    @Test fun recheck26RejectedVoiceDetached() = rpcError26(true, 403, true)
+    @Test fun recheck26InvalidParams() = rpcError26(false, -32602)
+    @Test fun recheck26AmbiguousText() = rpcError26(false, 503)
+    @Test fun recheck26AmbiguousVoiceDetached() = rpcError26(true, 503, true)
+
+    private fun rpcError26(voice: Boolean, code: Int, detach: Boolean = false) {
+        historyChat()
+        if (voice) {
+            sendDictation("repeat")
+            reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":false}""")
+        } else { chat.draft = "repeat"; chat.send(); looper.idle() }
+        val submit = finalCalls().single()
+        assertEquals("prompt.submit", submit.str("method"))
+        assertEquals("R", submit.getValue("params").jsonObject.str("session_id"))
+        assertEquals("repeat", submit.getValue("params").jsonObject.str("text"))
+        assertNotNull(graph.chats.indicators.proof(graph.profile, "S"))
+        val error = when (code) { 403 -> "SESSION_NOT_OWNED"; 503 -> "lost"; else -> "Invalid params" }
+        reply(submit, """{"code":$code,"message":"$error"}""", "error")
+        assertEquals(Stage.Lost, pendingStage())
+        val recovery = chat.dictationDelivery.recoveries.toList()
+        if (voice) assertEquals("repeat", recovery.single().result.text) else assertEquals("repeat", chat.draft)
+        if (detach) reconnectHistory()
+        refreshHistory(complete); refreshHistory(complete)
+        assertEquals("answer", chat.messages.single { it.rowId == 6L }.text)
+        assertEquals(listOf(submit), finalCalls()); assertNull(item().received)
+        assertEquals(recovery, chat.dictationDelivery.recoveries.toList())
+        if (!voice) assertEquals("repeat", chat.draft)
+        assertEquals("RPC $code cannot be inferred from identical rows", Stage.Lost, pendingStage())
+    }
+
+    @Test fun recheck26PendingSendBeforeConflictingResume() {
+        historyChat(); chat.close(); chat.open("S", "Global", "default"); looper.idle()
+        awaitPublication { reads.get() >= 2 && !chat.offline && chat.messages.any { it.rowId == 2L } }
+        chat.draft = "repeat"; chat.send(); looper.idle()
+        assertEquals("repeat", chat.pendingSend)
+        reply(calls("session.resume").last(), """{"session_id":"R","resumed":"T","running":false}""")
+        assertTrue("do not flush to a rotated destination", finalCalls().isEmpty())
+        assertNull(chat.pendingSend); assertEquals("repeat", chat.draft); assertNull(pendingStage())
+        assertNull(graph.chats.indicators.proof(graph.profile, "S"))
+    }
+
+    @Test fun recheck26ResumeAnotherStoredId() = resumeEvidence26(""""resumed":"T"""", false)
+    @Test fun recheck26ResumeConflictingInfo() = resumeEvidence26(""""resumed":"S","info":{"session_key":"T"}""", false)
+    @Test fun recheck26ResumeMatchingStoredId() = resumeEvidence26(""""resumed":"S"""", true)
+
+    private fun resumeEvidence26(evidence: String, valid: Boolean) {
+        historyChat(); chat.close(); chat.open("S", "Global", "default"); looper.idle()
+        val resume = calls("session.resume").last()
+        assertEquals("S", resume.getValue("params").jsonObject.str("session_id"))
+        reply(resume, """{"session_id":"R",$evidence,"running":false}""")
+        awaitPublication { reads.get() >= 2 && !chat.offline && chat.messages.any { it.rowId == 2L } }
+        chat.draft = "repeat"; chat.send(); looper.idle()
+        val sent = finalCalls().toList()
+        sent.singleOrNull()?.let {
+            assertEquals("R", it.getValue("params").jsonObject.str("session_id"))
+            reply(it, """{"status":"streaming"}""")
+        }
+        val stage = pendingStage()
+        val proof = graph.chats.indicators.proof(graph.profile, "S")
+        graph.client.connected.value = false; looper.idle(); connect(2)
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+        reply(calls("session.resume").last(), """{"session_id":"R2","resumed":"S","running":false}""")
+        assertEquals("R2", chat.runtimeId); awaitTail()
+        val detached = pendingStage()
+        refreshHistory(complete)
+        assertEquals("answer", chat.messages.single { it.rowId == 6L }.text)
+        assertNull(item().received); assertEquals(if (valid) Stage.Lost else null, pendingStage()); assertEquals(sent, finalCalls())
+        assertEquals(if (valid) listOf(1, Stage.Ack, true, Stage.Lost) else listOf(0, null, false, null),
+            listOf(sent.size, stage, proof != null, detached))
+        if (!valid) assertEquals("repeat", chat.draft)
+    }
+
+    private val rejoinPage get() = "$prior,$ask,$answer"
+
+    @Test fun anchor26QueuedBeforeDisconnectText() = beforeDisconnect(false)
+    @Test fun anchor26QueuedBeforeDisconnectVoice() = beforeDisconnect(true)
+
+    private fun beforeDisconnect(voice: Boolean) {
+        historyChat(); historySend(lost = false)
+        emit("message.start", """{"turn_id":"A","submission_id":"sa"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":0,"text":"ans"}""")
+        val key = chat.messages.last().key; assertEquals("ans", chat.messages.last().text)
+        chat.busyAction = BusyAction.Queue
+        if (voice) { sendDictation("B"); reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":true}""") }
+        else { chat.draft = "B"; chat.send(); looper.idle() }
+        assertEquals(2, finalCalls().size); val b = finalCalls().last()
+        assertEquals(buildJsonObject {
+            put("session_id", "R"); put("text", "B"); put("queued", true)
+            if (voice) put("profile", "default")
+        }, b["params"])
+        reply(b, """{"status":"queued"}"""); assertEquals(Stage.Ack, pendingStage())
+        graph.client.connected.value = false; looper.idle(); val before = reads.get()
+        val gate = java.util.concurrent.CountDownLatch(1); holdHistory = gate; history = rejoinPage
+        try {
+            connect(2); androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+            awaitPublication { reads.get() == before + 1 }
+            reply(calls("session.resume").last(), """{"session_id":"R2","resumed":"S","running":true}""")
+            assertEquals("R2", chat.runtimeId); assertTrue(chat.running); assertEquals(Stage.Lost, pendingStage())
+        } finally { holdHistory = null; gate.countDown() }
+        awaitTail()
+        val rows = mutableListOf<List<Triple<Long,String,Long?>>>()
+        fun capture() {
+            for (list in listOf(chat.messages.toList(), chat.transcript.toList()))
+                rows += list.filter { it.role == Role.Assistant && it.rowId != 2L }.map { Triple(it.key, it.text, it.rowId) }
+            assertEquals(Stage.Lost, pendingStage()); assertEquals(Stage.Lost, item().delivery)
+        }
+        capture(); emit("message.start", """{"turn_id":"A"}""", "R2")
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":3,"text":"wer"}""", "R2")
+        capture(); assertEquals(before + 1, reads.get())
+        val next = java.util.concurrent.CountDownLatch(1); holdHistory = next
+        try {
+            emit("message.complete", rejoinEnd, "R2"); capture(); assertNotNull(item().received)
+            assertEquals("one physical answer before refresh", List(6) { listOf(Triple(key, "answer", 6L)) }, rows)
+        } finally { holdHistory = null; next.countDown() }
+        awaitTail(); rejoinRow(key); assertEquals(Stage.Lost, pendingStage()); assertEquals(2, finalCalls().size)
+        assertEquals(1, chat.messages.count { it.role == Role.User && it.text == "B" })
+    }
+
+    @Test fun anchor26ReplayAndPartialSuffix() {
+        historyChat(); emit("message.start", """{"turn_id":"A"}"""); awaitTail()
+        fun chunk(offset: Int, text: String) = emit("message.delta", """{"turn_id":"A","segment":0,"offset":$offset,"text":"$text"}""")
+        chunk(0, "ans"); emit("tool.start", """{"turn_id":"A","tool_id":"X","name":"search"}""")
+        assertEquals(Stage.Busy, item().primary); chunk(0, "ans")
+        val replay = item().primary
+        assertEquals(listOf("previous", "ans"), chat.messages.filter { it.role == Role.Assistant }.map { it.text })
+        chunk(1, "nswer"); assertEquals(Stage.Stream, item().primary)
+        assertEquals(listOf("previous", "ans", "wer"), chat.messages.filter { it.role == Role.Assistant }.map { it.text })
+        assertEquals(Stage.Busy, replay)
+    }
+
+    @Test fun anchor26RejectBehindTool() {
+        historyChat(); emit("message.start", """{"turn_id":"A"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","text":"first"}""")
+        chat.draft = "B"; chat.send(BusyAction.Queue); looper.idle()
+        assertEquals(1, finalCalls().size); val b = finalCalls().first()
+        assertEquals(JsonPrimitive(true), b["params"]!!.jsonObject["queued"])
+        emit("tool.start", """{"turn_id":"A","tool_id":"X","name":"search"}""")
+        emit("tool.complete", """{"turn_id":"A","tool_id":"X","result":"ok"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","text":"ans"}""")
+        val key = chat.messages.last().key; assertEquals("ans", chat.messages.last().text)
+        reply(b, """{"status":"rejected"}""")
+        emit("message.delta", """{"turn_id":"A","text":"wer"}""")
+        assertTrue(chat.running); assertEquals(Stage.Lost, pendingStage()); assertEquals("B", chat.draft)
+        assertFalse(chat.messages.any { it.role == Role.User && it.text == "B" })
+        assertEquals(listOf("answer"), chat.messages.filter { it.key == key }.map { it.text })
+        assertEquals(listOf("previous", "first", "answer"), chat.messages.filter { it.role == Role.Assistant }.map { it.text })
+        assertEquals(listOf(b), finalCalls())
+    }
+
+    @Test fun fence26HeldTextEarly() = heldQueue(false, false)
+    @Test fun fence26HeldTextLate() = heldQueue(false, true)
+    @Test fun fence26HeldVoiceEarly() = heldQueue(true, false)
+    @Test fun fence26HeldVoiceLate() = heldQueue(true, true)
+
+    private fun heldQueue(voice: Boolean, late: Boolean) {
+        historyChat(); historySend(lost = false)
+        emit("message.start", """{"turn_id":"A","submission_id":"sa"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":0,"text":"ans"}""")
+        val key = chat.messages.last().key; assertEquals("ans", chat.messages.last().text)
+        graph.client.connected.value = false; looper.idle()
+        val gate = java.util.concurrent.CountDownLatch(1); val before = reads.get()
+        history = rejoinPage; holdHistory = gate
+        val b: JsonObject
+        try {
+            connect(2); androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+            awaitPublication { reads.get() == before + 1 }
+            val running = """{"session_id":"R2","resumed":"S","running":true}"""
+            reply(calls("session.resume").last(), running); assertTrue(chat.running)
+            chat.busyAction = BusyAction.Queue
+            if (voice) { sendDictation("B"); reply(calls("session.resume").last(), running) }
+            else { chat.draft = "B"; chat.send(); looper.idle() }
+            assertEquals(2, finalCalls().size); b = finalCalls().last()
+            assertEquals(buildJsonObject {
+                put("session_id", "R2"); put("text", "B"); put("queued", true)
+                if (voice) put("profile", "default")
+            }, b["params"])
+            if (!late) reply(b, """{"status":"queued"}""")
+            assertFalse(chat.messages.any { it.rowId == 6L })
+        } finally { holdHistory = null; gate.countDown() }
+        awaitTail(); val pending = if (late) Stage.Waiting else Stage.Ack
+        val observed = mutableListOf<List<Triple<Long,String,Long?>>>()
+        fun capture() {
+            assertEquals(pending, pendingStage()); assertEquals(before + 1, reads.get())
+            for (rows in listOf(chat.messages.toList(), chat.transcript.toList()))
+                observed += rows.filter { it.role == Role.Assistant && it.rowId != 2L }.map { Triple(it.key, it.text, it.rowId) }
+        }
+        capture(); emit("message.start", """{"turn_id":"A"}""", "R2")
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":3,"text":"wer"}""", "R2")
+        capture(); assertEquals(pending, item().delivery); assertNull(item().received)
+        val next = java.util.concurrent.CountDownLatch(1); holdHistory = next
+        try {
+            emit("message.complete", rejoinEnd, "R2")
+            assertEquals(pending, pendingStage()); assertNotNull(item().received)
+            observed += chat.messages.filter { it.role == Role.Assistant && it.rowId != 2L }.map { Triple(it.key, it.text, it.rowId) }
+            assertEquals("A at publication, suffix and terminal before refresh", List(5) { listOf(Triple(key, "answer", 6L)) }, observed)
+        } finally { holdHistory = null; next.countDown() }
+        awaitTail(); if (late) reply(b, """{"status":"queued"}""")
+        rejoinRow(key); assertEquals(Stage.Ack, pendingStage()); assertEquals(2, finalCalls().size)
+        assertEquals(1, chat.messages.count { it.role == Role.User && it.text == "B" })
+        emit("message.start", """{"turn_id":"B"}""", "R2"); awaitTail()
+        emit("message.delta", """{"turn_id":"B","text":"ans B"}""", "R2")
+        emit("message.complete", """{"turn_id":"B","text":"ans B"}""", "R2"); awaitTail()
+        assertEquals(listOf("previous", "answer", "ans B"), chat.messages.filter { it.role == Role.Assistant }.map { it.text })
+        assertNull(pendingStage()); assertTrue(chat.dictationDelivery.recoveries.isEmpty())
+    }
+
+    @Test fun fence26ReuseStart() = reuseTool("tool.start", "tool.complete", false)
+    @Test fun fence26ReuseCall() = reuseTool("tool_call", "tool_result", false)
+    @Test fun fence26ReuseStartWithHistory() = reuseTool("tool.start", "tool.complete", true)
+    @Test fun fence26ReuseCallWithHistory() = reuseTool("tool_call", "tool_result", true)
+
+    private fun reuseTool(start: String, result: String, historic: Boolean) {
+        historyChat()
+        if (historic) refreshHistory(complete)
+        val call = if (historic) "lookup" else "X"
+        val expected = mutableListOf<String>(); if (historic) expected += "found"
+        for (t in listOf("A", "B")) {
+            emit("message.start", """{"turn_id":"$t"}"""); awaitTail()
+            emit("message.delta", """{"turn_id":"$t","text":"before$t"}""")
+            val stamp = """"turn_id":"$t","tool_id":"$call","name":"search""""
+            emit(start, "{$stamp}"); assertEquals(Stage.Busy, item().primary)
+            emit(result, """{$stamp,"result":"result$t"}"""); expected += "result$t"
+            emit("message.delta", """{"turn_id":"$t","text":"after$t"}""")
+            emit(start, "{$stamp}"); assertEquals(Stage.Stream, item().primary)
+            emit("message.delta", """{"turn_id":"$t","text":"!"}""")
+            assertEquals("independent results for $t", expected, chat.messages.filter { it.toolId == call }.map { it.result })
+            assertEquals(listOf("before$t", "after$t!"), chat.messages.filter { it.role == Role.Assistant }.takeLast(2).map { it.text })
+            emit("message.complete", """{"turn_id":"$t","text":"after$t!"}"""); awaitTail()
+            assertEquals("results after REST $t", expected, chat.transcript.filter { it.toolId == call }.map { it.result })
+            assertEquals(expected.size, chat.messages.filter { it.toolId == call }.map { it.key }.distinct().size)
+        }
+        assertTrue(finalCalls().isEmpty())
+    }
+
+    @Test fun fence26NetworkWork() {
+        historyChat(); emit("message.start", """{"turn_id":"A"}"""); awaitTail()
+        val count = reads.get(); val wire = frames.size; assertTrue(count > 1 && wire > 0)
+        repeat(16) { i ->
+            emit("tool.start", """{"turn_id":"A","tool_id":"x$i"}"""); assertEquals(Stage.Busy, item().primary)
+            emit("message.delta", """{"turn_id":"A","text":"part$i"}"""); assertEquals(Stage.Stream, item().primary)
+        }
+        println("FENCE26 network cycles=16 control=$count,$wire extraGET=${reads.get()-count} extraFrames=${frames.size-wire}")
+        assertEquals(count, reads.get()); assertEquals(wire, frames.size)
+    }
+    private val rejoinEnd = """{"turn_id":"A","submission_id":"sa","text":"answer","persisted_turn":{"final_assistant_row_id":6}}"""
+
+    // Both lanes start on reconnect. Hold the actual captured REST reply until the
+    // requested point, rather than treating an RPC receipt as a publication barrier.
+    private fun rejoinPartial(historyFirst: Boolean, startFirst: Boolean = false, reasoning: Boolean = false): Long {
+        historyChat(); historySend(lost = false)
+        emit("message.start", """{"turn_id":"A","submission_id":"sa"}"""); awaitTail()
+        if (reasoning) emit("reasoning.delta", """{"turn_id":"A","text":"trace"}""")
+        val trace = if (reasoning) chat.messages.last().also { assertEquals("trace", it.reasoning) }.key else null
+        emit("message.delta", """{"turn_id":"A","segment":0,"offset":0,"text":"ans"}""")
+        val prefix = chat.messages.last()
+        if (reasoning) assertEquals(trace, prefix.key)
+        assertEquals("ans", prefix.text); assertEquals(Stage.Ack, pendingStage())
+        graph.client.connected.value = false; looper.idle()
+        history = rejoinPage
+        val before = reads.get()
+        val gate = java.util.concurrent.CountDownLatch(1)
+        holdHistory = gate
+        try {
+            connect(2); androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+            awaitPublication { reads.get() == before + 1 }
+            assertEquals(2, calls("session.resume").size); assertEquals(Stage.Lost, pendingStage())
+            if (historyFirst) {
+                gate.countDown(); awaitTail(); assertNull(chat.runtimeId); assertNull(pendingStage())
+                rejoinRow(prefix.key)
+            }
+            reply(calls("session.resume").last(), """{"session_id":"R2","resumed":"S","running":true}""")
+            assertTrue(chat.running); assertEquals("R2", chat.runtimeId); assertNull(graph.chats.currentTurn(historyRow))
+            if (startFirst) emit("message.start", """{"submission_id":"sa"}""", "R2")
+        } finally { holdHistory = null; gate.countDown() }
+        awaitTail(); assertNull(pendingStage()); assertNull(item().received); assertTrue(chat.running)
+        assertEquals(before + 1, reads.get())
+        if (!startFirst) assertNull(graph.chats.currentTurn(historyRow))
+        return prefix.key
+    }
+
+    private fun rejoinRow(key: Long) {
+        for (rows in listOf(chat.messages.toList(), chat.transcript.toList())) {
+            assertEquals(listOf(key), rows.filter { it.rowId == 6L }.map { it.key })
+            assertEquals(listOf(key), rows.filter { it.text == "answer" }.map { it.key })
+            assertEquals(6L, rows.single { it.key == key }.rowId)
+            assertEquals(listOf("previous", "answer"), rows.filter { it.role == Role.Assistant }.map { it.text })
+        }
+    }
+
+    @Test fun rejoin26ResumeHistoryStart() = rejoinDelivery(false)
+    @Test fun rejoin26HistoryResumeStart() = rejoinDelivery(true)
+    @Test fun rejoin26ResumeStartHistory() = rejoinDelivery(false, startFirst = true)
+    @Test fun rejoin26ResumeHistoryTerminal() = rejoinDelivery(false, direct = true)
+    @Test fun rejoin26HistoryResumeTerminal() = rejoinDelivery(true, direct = true)
+
+    private fun rejoinDelivery(historyFirst: Boolean, startFirst: Boolean = false, direct: Boolean = false) {
+        val key = rejoinPartial(historyFirst, startFirst, reasoning = !direct)
+        val before = chat.messages.filter { it.role == Role.Assistant }.map { Triple(it.key, it.text, it.rowId) }
+        if (!direct) {
+            rejoinRow(key); refreshHistory(rejoinPage); rejoinRow(key)
+            emit("message.start", """{"turn_id":"A"}""", "R2")
+            val turn = requireNotNull(graph.chats.currentTurn(historyRow))
+            assertEquals("A", turn.id); assertEquals("sa", turn.submission); assertTrue(chat.running)
+            rejoinRow(key); assertNull(item().received)
+            val count = reads.get(); val wire = frames.size
+            repeat(64) {
+                emit("message.delta", """{"turn_id":"A","segment":0,"offset":3,"text":"wer"}""", "R2")
+                assertSame(turn, graph.chats.currentTurn(historyRow))
+            }
+            awaitTail(); assertEquals(count, reads.get()); assertEquals(wire, frames.size)
+            assertEquals(Stage.Stream, item().primary); rejoinRow(key); assertNull(item().received)
+            println("REJOIN26 historyFirst=$historyFirst startFirst=$startFirst tokens=64 extraGET=${reads.get() - count} extraFrames=${frames.size - wire}")
+        }
+        // Inspect before the automatic tail can mask duplicate physical rows.
+        val gate = java.util.concurrent.CountDownLatch(1); holdHistory = gate
+        try {
+            emit("message.complete", rejoinEnd, "R2")
+            val receipt = requireNotNull(item().received)
+            assertFalse(chat.running); assertNull(graph.chats.currentTurn(historyRow)); rejoinRow(key)
+            emit("message.complete", rejoinEnd, "R2"); assertEquals(receipt, item().received); rejoinRow(key)
+        } finally { holdHistory = null; gate.countDown() }
+        awaitTail(); rejoinRow(key); refreshHistory(rejoinPage); rejoinRow(key)
+        assertEquals(before, chat.messages.filter { it.role == Role.Assistant }.map { Triple(it.key, it.text, it.rowId) })
+        assertEquals(1, finalCalls().size)
+    }
+
+    @Test fun rejoin26HistoryFirstTextEarlyAck() = rejoinQueue(true, false, false)
+    @Test fun rejoin26HistoryFirstTextLateAck() = rejoinQueue(true, false, true)
+    @Test fun rejoin26HistoryFirstVoiceEarlyAck() = rejoinQueue(true, true, false)
+    @Test fun rejoin26HistoryFirstVoiceLateAck() = rejoinQueue(true, true, true)
+    @Test fun rejoin26ResumeFirstTextLateAck() = rejoinQueue(false, false, true)
+    @Test fun rejoin26ResumeFirstVoiceEarlyAck() = rejoinQueue(false, true, false)
+
+    private fun rejoinQueue(historyFirst: Boolean, voice: Boolean, late: Boolean) {
+        val key = rejoinPartial(historyFirst)
+        val chats = graph.chats
+        val first = finalCalls().single()
+        chat.busyAction = BusyAction.Queue
+        if (voice) {
+            sendDictation("B"); assertEquals(3, calls("session.resume").size)
+            reply(calls("session.resume").last(), """{"session_id":"R2","resumed":"S","running":true}""")
+        } else { chat.draft = "B"; chat.send(); looper.idle() }
+        val submit = finalCalls().last()
+        assertEquals("prompt.submit", submit.str("method"))
+        assertEquals(buildJsonObject {
+            put("session_id", "R2"); put("text", "B"); put("queued", true)
+            if (voice) put("profile", "default")
+        }, submit["params"])
+        assertEquals(listOf(first, submit), finalCalls()); assertEquals(Stage.Waiting, pendingStage())
+        fun ack() = reply(submit, """{"status":"queued"}""")
+        if (!late) ack()
+        val pending = if (late) Stage.Waiting else Stage.Ack
+        assertEquals(pending, item().delivery); assertNull(chats.currentTurn(historyRow))
+        emit("message.start", """{"turn_id":"A"}""", "R2")
+        val a = requireNotNull(chats.currentTurn(historyRow))
+        val borrowed = chats.indicators.ownsOutput(graph.profile, "S", a)
+        val start = item().delivery
+        emit("message.delta", """{"turn_id":"A","submission_id":"sa","text":"wer"}""", "R2")
+        assertSame(a, chats.currentTurn(historyRow)); assertTrue(chat.running); assertNull(item().received)
+        val delta = item(); val afterDelta = chat.messages.filter { it.role == Role.Assistant }.map { it.text }
+        emit("message.complete", rejoinEnd, "R2"); awaitTail()
+        val receipt = requireNotNull(item().received)
+        val afterA = pendingStage() to item().delivery
+        assertNull(chats.currentTurn(historyRow)); assertFalse(chat.running); assertEquals(Stage.Done, item().primary)
+        if (late) ack()
+        emit("message.complete", rejoinEnd, "R2"); assertEquals(receipt, item().received)
+        assertEquals("A borrowed B / start / streaming / after A / after ACK",
+            listOf(false, pending, pending, pending to pending, Stage.Ack),
+            listOf(borrowed, start, delta.delivery, afterA, pendingStage()))
+        assertEquals(Stage.Stream, delta.primary); assertEquals(Stage.Ack, item().delivery)
+        assertEquals(listOf("previous", "answer"), afterDelta); rejoinRow(key)
+        emit("message.start", """{"turn_id":"B"}""", "R2"); awaitTail()
+        emit("message.delta", """{"turn_id":"B","text":"ans"}""", "R2")
+        assertTrue(chats.indicators.ownsOutput(graph.profile, "S", requireNotNull(chats.currentTurn(historyRow))))
+        assertEquals(Stage.Stream, item().stage); assertTrue(chat.running); assertEquals(receipt, item().received)
+        emit("message.delta", """{"turn_id":"B","text":" B"}""", "R2")
+        emit("message.complete", """{"turn_id":"B","text":"ans B"}""", "R2"); awaitTail()
+        assertNull(pendingStage()); assertEquals(Stage.Done, item().primary); assertFalse(chat.running)
+        assertEquals(listOf("previous", "answer", "ans B"), chat.messages.filter { it.role == Role.Assistant }.map { it.text })
+        assertEquals(key, chat.messages.single { it.rowId == 6L }.key)
+        assertEquals(1, chat.messages.count { it.role == Role.User && it.text == "B" })
+        assertTrue(chat.dictationDelivery.recoveries.isEmpty()); assertEquals(listOf(first, submit), finalCalls())
+    }
+
+    @Test fun rejoin26ForeignConflictAndNewTurn() {
+        val key = rejoinPartial(true)
+        for (bad in listOf(""""submission_id":"wrong"""", """"profile":"helper"""", """"session_key":"T"""")) {
+            emit("message.delta", """{"turn_id":"A",$bad,"text":"foreign"}""", "R2")
+            assertNull(graph.chats.currentTurn(historyRow)); assertNull(item().received); rejoinRow(key)
+        }
+        emit("message.done", "{}", "R2"); assertNull(item().received); assertTrue(chat.running)
+        emit("message.delta", """{"turn_id":"B","submission_id":"sb","text":"ans"}""", "R2")
+        val next = chat.messages.last().key
+        assertNotEquals(key, next); assertEquals("ans", chat.messages.last().text)
+        refreshHistory(rejoinPage)
+        emit("message.delta", """{"turn_id":"B","text":" B"}""", "R2")
+        assertEquals("ans B", chat.messages.single { it.key == next }.text)
+        assertEquals("answer", chat.messages.single { it.key == key }.text); assertNull(item().received)
+    }
+
+    @Test fun rejoin26LegacyTextIsNotThePublishedRow() {
+        val key = rejoinPartial(true)
+        emit("message.delta", """{"text":"anonymous"}""", "R2")
+        assertNull(graph.chats.currentTurn(historyRow)); assertNull(item().received)
+        val other = chat.messages.last(); assertNotEquals(key, other.key); assertEquals("anonymous", other.text)
+        emit("message.complete", """{"turn_id":"B","text":"different"}""", "R2"); awaitTail()
+        assertEquals("answer", chat.messages.single { it.key == key }.text)
+        assertEquals(listOf("previous", "answer", "anonymous", "different"), chat.messages.filter { it.role == Role.Assistant }.map { it.text })
+    }
+
+    @Test fun rejoin26AnonymousBeforeAttestedFinalPreservesBoth() {
+        val key = rejoinPartial(false)
+        emit("message.delta", """{"text":"unattributed"}""", "R2")
+        assertNull(graph.chats.currentTurn(historyRow)); assertNull(item().received)
+        val other = chat.messages.single { it.text == "unattributed" }
+        assertNull(other.rowId); assertNotEquals(key, other.key)
+        refreshHistory(rejoinPage)
+        emit("message.complete", rejoinEnd, "R2"); awaitTail()
+        assertEquals(key, chat.messages.single { it.rowId == 6L }.key)
+        assertEquals(listOf("previous", "answer", "unattributed"), chat.messages.filter { it.role == Role.Assistant }.map { it.text })
+        assertEquals(other, chat.messages.single { it.key == other.key }); assertNotNull(item().received)
+    }
+
+    @Test fun rejoin26RepeatedPageBehindQueuedBubble() {
+        val key = rejoinPartial(true)
+        chat.draft = "B"; chat.send(BusyAction.Queue); looper.idle()
+        val b = finalCalls().last()
+        assertEquals(buildJsonObject { put("session_id", "R2"); put("text", "B"); put("queued", true) }, b["params"])
+        reply(b, """{"status":"queued"}""")
+        refreshHistory(rejoinPage); assertEquals(Stage.Ack, pendingStage()); assertNull(item().received)
+        emit("message.delta", """{"submission_id":"sa","text":"wer"}""", "R2")
+        rejoinRow(key); assertEquals("A", graph.chats.currentTurn(historyRow)?.id)
+        assertEquals(Stage.Ack, item().delivery); assertNull(item().received)
+        emit("message.complete", rejoinEnd, "R2"); awaitTail(); rejoinRow(key)
+        assertEquals(Stage.Ack, pendingStage()); assertNotNull(item().received); assertEquals(2, finalCalls().size)
+    }
+
+    @Test fun rejoin26ToolReplayKeepsActiveSegment() {
+        historyChat(); emit("message.start", """{"turn_id":"A"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","text":"intro"}""")
+        graph.client.connected.value = false; looper.idle(); connect(2)
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle(); awaitTail()
+        reply(calls("session.resume").last(), """{"session_id":"R2","resumed":"S","running":true}""")
+        val tool = """{"turn_id":"A","tool_id":"X","name":"lookup"}"""
+        emit("tool_call", tool, "R2"); emit("tool_result", """{"tool_id":"X","turn_id":"A","result":"ok"}""", "R2")
+        assertNull(graph.chats.currentTurn(historyRow)); assertNull(item().received)
+        emit("message.delta", """{"turn_id":"A","text":"ans"}""", "R2")
+        val active = chat.messages.last().key; val count = reads.get()
+        emit("tool_call", tool, "R2"); val signal = item().primary
+        emit("message.delta", """{"turn_id":"A","text":"wer"}""", "R2")
+        assertEquals(listOf(Stage.Stream, "answer", 1, count), listOf(signal, chat.messages.single { it.key == active }.text,
+            chat.messages.count { it.toolId == "X" }, reads.get()))
+        assertEquals("ok", chat.messages.single { it.toolId == "X" }.result); assertTrue(finalCalls().isEmpty())
+    }
+
+    @Test fun recheck26ReasoningBeforeText() = partial26(reasoningFirst = true, running = false)
+    @Test fun recheck26RunningSameTurn() = partial26(reasoningFirst = false, running = true)
+    @Test fun recheck26RunningSameTurnAfterReasoning() = partial26(reasoningFirst = true, running = true)
+    @Test fun recheck26RunningContinuation() = partial26(reasoningFirst = false, running = true, continuation = true)
+    @Test fun recheck26RunningOtherTurn() = partial26(reasoningFirst = false, running = true, other = true)
+
+    private fun partial26(reasoningFirst: Boolean, running: Boolean, other: Boolean = false, continuation: Boolean = false) {
+        historyChat(); historySend(lost = false)
+        emit("message.start", """{"turn_id":"A"}"""); awaitTail()
+        if (reasoningFirst) emit("reasoning.delta", """{"turn_id":"A","text":"trace"}""")
+        val traceKey = if (reasoningFirst) chat.messages.last().also { assertEquals("trace", it.reasoning) }.key else null
+        emit("message.delta", """{"turn_id":"A","text":"ans"}""")
+        val key = chat.messages.last().key
+        if (reasoningFirst) assertEquals(traceKey, key)
+        assertEquals("ans", chat.messages.last().text)
+        graph.client.connected.value = false; looper.idle(); connect(2)
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle(); awaitTail()
+        reply(calls("session.resume").last(), """{"session_id":"R2","resumed":"S","running":$running}""")
+        assertEquals("R2", chat.runtimeId); assertEquals(running, chat.running)
+        val id = if (other) "B" else "A"
+        if (running) {
+            emit("message.start", """{"turn_id":"$id"}""", "R2"); awaitTail()
+            assertEquals(id, graph.chats.currentTurn(historyRow)?.id)
+        }
+        if (other) emit("message.delta", """{"turn_id":"B","text":"ans"}""", "R2")
+        val live = chat.messages.last().key
+        if (other) assertNotEquals(key, live) else assertEquals(key, live)
+        if (continuation) {
+            emit("message.delta", """{"turn_id":"A","text":"w"}""", "R2")
+            assertEquals("answ", chat.messages.single { it.key == key }.text)
+        }
+        val page = "$prior,$ask,$answer"
+        refreshHistory(page)
+        assertNull(item().received); assertNull(pendingStage()); assertEquals(running, chat.running)
+        val before = chat.messages.filter { it.text == "answer" || it.text == "ans" }.map { Triple(it.key, it.text, it.rowId) }
+        if (other) {
+            emit("message.delta", """{"turn_id":"B","text":" B"}""", "R2")
+            assertEquals("ans B", chat.messages.single { it.key == live }.text)
+            emit("message.complete", """{"turn_id":"B","text":"ans B"}""", "R2")
+        } else if (running) {
+            if (continuation) {
+                emit("message.delta", """{"turn_id":"A","text":"er"}""", "R2")
+                assertEquals("answer", chat.messages.single { it.key == key }.text)
+            }
+            emit("message.complete", """{"turn_id":"A","text":"answer","persisted_turn":{"final_assistant_row_id":6}}""", "R2")
+        }
+        fun checkRows() {
+            assertEquals("assistant rows before terminal: $before", listOf(key), chat.messages.filter { it.rowId == 6L }.map { it.key })
+            assertEquals(listOf(key), chat.messages.filter { it.text == "answer" }.map { it.key })
+            assertFalse(chat.messages.any { it.text == "ans" })
+            if (other) assertEquals("ans B", chat.messages.single { it.key == live }.text)
+        }
+        checkRows()
+        if (running) { awaitTail(); assertNotNull(item().received); assertFalse(chat.running) }
+        refreshHistory(page); checkRows()
+        val expected = listOf(Triple(key, "answer", 6L))
+        assertEquals(if (other) expected + Triple(live, "ans", null) else expected, before)
+        assertEquals(1, finalCalls().size)
+    }
+
+    @Test fun recheck26QueuedAckDuringAmbiguousReply() {
+        historyChat()
+        val old = """{"text":"previous","status":"complete"}"""
+        emit("message.start", """{"turn_id":"prior"}"""); emit("message.complete", old); awaitTail()
+        val previous = requireNotNull(item().received)
+        emit("message.start", """{"turn_id":"A"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","text":"al"}""")
+        chat.draft = "B"; chat.send(BusyAction.Queue); looper.idle()
+        val submit = finalCalls().single()
+        assertEquals("prompt.submit", submit.str("method"))
+        assertEquals(buildJsonObject { put("session_id", "R"); put("text", "B"); put("queued", true) }, submit["params"])
+        reply(submit, """{"status":"queued"}"""); assertEquals(Stage.Ack, pendingStage())
+        emit("message.complete", old)
+        assertTrue(requireNotNull(graph.chats.currentTurn(historyRow)).uncertain.value)
+        assertEquals(previous, item().received); assertTrue(chat.running)
+        assertEquals(Stage.Stream, item().primary); assertEquals(Stage.Ack, item().delivery)
+        emit("message.complete", """{"turn_id":"A","text":"al"}"""); awaitTail()
+        assertNull(graph.chats.currentTurn(historyRow)); assertEquals(Stage.Ack, pendingStage())
+        assertEquals(Stage.Done, item().primary); assertEquals(Stage.Ack, item().delivery)
+        assertEquals(listOf(submit), finalCalls())
+    }
+
+    @Test fun review26VoiceForeignRef() = voiceReceipt26("/other", false)
+    @Test fun review26VoiceForeignRefDetached() = voiceReceipt26("/other", true)
+    @Test fun review26VoiceVerifiedRefDetached() = voiceReceipt26("/fixture", true)
+    @Test fun review26VoiceStoppedReceipt() = voiceReceipt26("/fixture", true, stopped = true)
+
+    private fun voiceReceipt26(profile: String, detached: Boolean, stopped: Boolean = false) {
+        historyChat(); sendDictation("repeat")
+        reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":false,"info":{"profile_id":"/fixture"}}""")
+        val submit = finalCalls().single()
+        assertEquals("repeat", submit.getValue("params").jsonObject.str("text"))
+        reply(submit, """{"status":"streaming","user_row_id":3,"ref":{"profile_id":"$profile"},"voice_stopped":$stopped}""")
+        val rejected = profile != "/fixture" || stopped
+        assertEquals(if (rejected) Stage.Lost else Stage.Ack, pendingStage())
+        val recovery = chat.dictationDelivery.recoveries.toList()
+        if (rejected) assertEquals(RecoveryReason.UnknownOutcome, recovery.single().reason)
+        if (detached) reconnectHistory()
+        refreshHistory(complete)
+        assertEquals("rejected receipt cannot authorize history", if (rejected) Stage.Lost else null, pendingStage())
+        assertEquals(recovery, chat.dictationDelivery.recoveries.toList())
+        assertNull(item().received); assertEquals(listOf(submit), finalCalls())
+    }
+
+    @Test fun review26TextForeignRef() = textReceipt26(""""profile_id":"/other"""")
+    @Test fun review26TextForeignAuthority() = textReceipt26(""""authority_epoch":5""")
+    @Test fun review26TextExplicitRejection() = textReceipt26(""""profile_id":"/fixture"""", "rejected")
+    @Test fun review26TextValidRef() = textReceipt26(""""profile_id":"/fixture","authority_epoch":4""", valid = true)
+
+    private fun textReceipt26(ref: String, status: String = "streaming", valid: Boolean = false) {
+        historyChat(); chat.close(); chat.open("S", "Global", "default"); looper.idle()
+        reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":false,"authority_epoch":4,"info":{"profile_id":"/fixture"}}""")
+        awaitPublication { !chat.offline && chat.messages.any { it.rowId == 2L } }
+        chat.draft = "repeat"; chat.send(); looper.idle()
+        val submit = finalCalls().single()
+        reply(submit, """{"status":"$status","user_row_id":3,"ref":{$ref}}""")
+        val first = pendingStage()
+        reconnectHistory(); refreshHistory(complete)
+        assertEquals(if (valid) listOf(Stage.Ack, null) else listOf(Stage.Lost, Stage.Lost), listOf(first, pendingStage()))
+        assertEquals(listOf(submit), finalCalls()); assertNull(item().received)
+    }
+
+    @Test fun review26HeldPreSendExchangeIsNotNewEvidence() {
+        historyChat(); history = complete
+        val gate = java.util.concurrent.CountDownLatch(1); holdHistory = gate
+        try {
+            emit("sessions.changed", "{}", ""); awaitPublication { reads.get() == 2 }
+            historySend()
+        } finally { holdHistory = null; gate.countDown() }
+        awaitTail(); assertEquals(Stage.Lost, pendingStage())
+        assertEquals("answer", chat.messages.single { it.rowId == 6L }.text)
+        refreshHistory(complete); assertEquals("pre-send rows", Stage.Lost, pendingStage())
+        refreshHistory("$complete,${ask.replace(":3", ":9")},${answer.replace(":6", ":10")}")
+        assertEquals("even a new exchange has no local correlation", Stage.Lost, pendingStage())
+        assertEquals(listOf(6L, 10L), chat.messages.filter { it.text == "answer" }.map { it.rowId })
+        assertNull(item().received); assertEquals(1, finalCalls().size)
+    }
+
+    @Test fun review26PartialBeforeIdleResume() = resumePartial26(tailFirst = true)
+    @Test fun review26PartialAfterIdleResume() = resumePartial26(tailFirst = false)
+    @Test fun review26DifferentStreamSurvivesRepeatedTail() = resumePartial26(tailFirst = false, different = true)
+
+    private fun resumePartial26(tailFirst: Boolean, different: Boolean = false) {
+        historyChat(); historySend(lost = false)
+        emit("message.start", """{"turn_id":"A"}"""); awaitTail()
+        emit("message.delta", """{"turn_id":"A","text":"ans"}""")
+        val key = chat.messages.last().key
+        assertEquals("ans", chat.messages.last().text)
+        graph.client.connected.value = false; looper.idle()
+        if (tailFirst) history = "$prior,$ask,$answer"
+        connect(2); androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+        awaitTail()
+        reply(calls("session.resume").last(), """{"session_id":"R2","resumed":"S","running":false}""")
+        assertEquals("R2", chat.runtimeId); assertFalse(chat.running)
+        if (different) {
+            emit("message.start", """{"turn_id":"B"}""", "R2"); awaitTail()
+            emit("message.delta", """{"turn_id":"B","text":"ans"}""", "R2")
+        }
+        val active = chat.messages.last().key
+        if (different) assertNotEquals(key, active)
+        if (!tailFirst) refreshHistory("$prior,$ask,$answer")
+        assertNull(pendingStage()); assertNull(item().received)
+        assertEquals("answer", chat.messages.single { it.key == key }.text)
+        assertEquals(key, chat.messages.single { it.rowId == 6L }.key)
+        refreshHistory("$prior,$ask,$answer")
+        assertEquals(if (different) 1 else 0, chat.messages.count { it.text == "ans" })
+        if (different) {
+            assertTrue(chat.running && graph.chats.isStreaming(historyRow))
+            emit("message.delta", """{"turn_id":"B","text":" B"}""", "R2")
+            assertEquals("ans B", chat.messages.single { it.key == active }.text)
+            emit("message.complete", """{"turn_id":"B","text":"ans B"}""", "R2"); awaitTail()
+            assertNotNull(item().received)
+        }
+        assertFalse(chat.running); assertEquals(1, finalCalls().size)
+    }
+
+    @Test @Config(qualifiers = "it") fun review26AnonymousProofOnExactTurn() = anonymous26(true)
+    @Test @Config(qualifiers = "it") fun review26AnonymousNoRowRemainsUncertain() = anonymous26(false)
+
+    private fun anonymous26(attested: Boolean) {
+        historyChat()
+        val replay = """{"text":"previous","status":"complete"}"""
+        emit("message.start", """{"turn_id":"prior"}"""); emit("message.complete", replay); awaitTail()
+        val receipt = requireNotNull(item().received)
+        chat.draft = "repeat"; chat.send(); looper.idle()
+        reply(finalCalls().single(), if (attested) """{"status":"streaming","user_row_id":3}""" else """{"status":"streaming"}""")
+        emit("message.start", "{}"); awaitTail(); emit("message.complete", replay)
+        val active = requireNotNull(graph.chats.currentTurn(historyRow))
+        assertTrue(active.uncertain.value); assertEquals("Esito non confermato", chat.statusText)
+        refreshHistory("$prior,$ask"); assertSame(active, graph.chats.currentTurn(historyRow))
+        refreshHistory(complete)
+        if (attested) {
+            assertNull(pendingStage()); assertNull(graph.chats.currentTurn(historyRow))
+            assertFalse("chat remained running after list retired", chat.running)
+            assertNotEquals("Esito non confermato", chat.statusText)
+        } else {
+            assertEquals(Stage.Ack, pendingStage()); assertSame(active, graph.chats.currentTurn(historyRow))
+            assertTrue(chat.running); assertEquals("Esito non confermato", chat.statusText)
+        }
+        assertEquals(receipt, item().received); assertEquals(1, finalCalls().size)
+    }
+
+    @Test fun review26LateConflictRetainsPublishedRows() = lateConflict26(true)
+    @Test fun review26LateConflictRemovesOnlyProvisional() = lateConflict26(false)
+
+    private fun lateConflict26(publish: Boolean) {
+        historyChat(); chat.draft = "repeat"; chat.send(); looper.idle()
+        val key = chat.messages.last().key
+        assertNull(chat.messages.last().rowId); assertEquals(Stage.Waiting, pendingStage())
+        if (publish) {
+            refreshHistory(complete)
+            assertEquals(3L, chat.messages.single { it.key == key }.rowId)
+        }
+        val persisted = chat.messages.filter { it.rowId != null }
+        reply(finalCalls().single(), """{"status":"streaming","user_row_id":9,"ref":{"user_row_id":3}}""")
+        assertEquals(Stage.Lost, pendingStage()); assertEquals("repeat", chat.draft)
+        assertEquals(persisted, chat.messages.filter { it.rowId != null })
+        assertFalse(chat.messages.any { it.key == key && it.rowId == null })
+        refreshHistory(complete); assertEquals(Stage.Lost, pendingStage()); assertEquals(1, finalCalls().size)
+    }
+
+    @Test fun historyProofLostAckAfterTools() {
+        historyChat(); historySend(); chat.draft = "next"
+        assertEquals(Stage.Lost, item().stage)
+        refreshHistory(complete)
+        assertEquals("answer", chat.messages.single { it.rowId == 6L }.text)
+        assertEquals("a persisted final is not a receipt", Stage.Lost, pendingStage())
+        assertEquals(Stage.Lost, item().stage); assertNull(item().received)
+        assertEquals("next", chat.draft); assertEquals(1, finalCalls().size)
+    }
+
+    @Test fun historyProofVoiceReopenKeepsRecovery() {
+        historyChat(); historySend(voice = true)
+        val recovery = chat.dictationDelivery.recoveries.single()
+        chat.close(); history = complete; attachShared("default")
+        awaitPublication { chat.messages.any { it.rowId == 6L } && !chat.offline }
+        assertEquals("reopening does not establish voice ownership", Stage.Lost, pendingStage())
+        assertEquals(Stage.Lost, item().stage); assertNull(item().received)
+        assertEquals("answer", chat.messages.single { it.rowId == 6L }.text)
+        assertEquals(recovery, chat.dictationDelivery.recoveries.single()); assertEquals(1, finalCalls().size)
+    }
+
+    private fun reconnectHistory() {
+        graph.client.connected.value = false; looper.idle(); connect(2)
+        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications(); looper.idle()
+        reply(calls("session.resume").last(), """{"session_id":"R2","resumed":"S","running":false}""")
+        assertEquals("R2", chat.runtimeId); awaitTail()
+        assertEquals(Stage.Lost, pendingStage())
+    }
+
+    @Test fun historyProofDetachedText() {
+        historyChat(); historySend(lost = false); reconnectHistory()
+        refreshHistory(complete)
+        assertNull("verified tail did not clear detached attempt", pendingStage())
+        assertNotEquals(Stage.Lost, item().stage); assertNull(item().received)
+        assertEquals(1, finalCalls().size)
+    }
+
+    @Test fun historyProofDetachedDuringDifferentStream() = duringDifferentStream("new")
+    @Test fun historyProofDetachedDuringSharedPrefix() = duringDifferentStream("ans")
+
+    private fun duringDifferentStream(prefix: String) {
+        historyChat(); historySend(lost = false); reconnectHistory()
+        emit("message.start", """{"turn_id":"B"}""", "R2"); awaitTail()
+        emit("message.delta", """{"turn_id":"B","text":"$prefix"}""", "R2")
+        val active = requireNotNull(graph.chats.currentTurn(historyRow))
+        val key = chat.messages.last().key
+        assertTrue(chat.running && graph.chats.isStreaming(historyRow)); assertEquals(Stage.Lost, pendingStage())
+        refreshHistory("$prior,$ask,$answer")
+        assertSame(active, graph.chats.currentTurn(historyRow)); assertTrue(chat.running && graph.chats.isStreaming(historyRow))
+        assertEquals(prefix, chat.messages.single { it.key == key }.text)
+        assertEquals("answer", chat.messages.single { it.rowId == 6L }.text)
+        assertNull("only the old attempt should settle", pendingStage())
+        assertEquals(Stage.Stream, item().stage); assertNull(item().received)
+        emit("message.delta", """{"turn_id":"B","text":" text"}""", "R2")
+        assertEquals("$prefix text", chat.messages.single { it.key == key }.text)
+        emit("message.complete", """{"turn_id":"B","text":"$prefix text"}""", "R2"); awaitTail()
+        assertFalse(chat.running); assertEquals(Stage.Done, item().stage); assertNotNull(item().received)
+        assertEquals(1, finalCalls().size)
+    }
+
+    @Test @Config(qualifiers = "it") fun historyProofAmbiguousLiveTurn() {
+        historyChat()
+        val legacy = """{"text":"previous","status":"complete"}"""
+        emit("message.start", """{"turn_id":"old"}"""); emit("message.complete", legacy); awaitTail()
+        val receipt = requireNotNull(item().received)
+        historySend(lost = false)
+        emit("message.start", """{"turn_id":"current"}"""); awaitTail()
+        emit("message.complete", legacy)
+        assertEquals(Stage.Lost, item().stage); assertEquals("Esito non confermato", chat.statusText)
+        refreshHistory("$prior,$ask,$tools")
+        assertTrue(chat.running); assertEquals(Stage.Ack, pendingStage()); assertEquals(Stage.Lost, item().stage)
+        refreshHistory(complete)
+        assertEquals(1, chat.messages.count { it.role == Role.Assistant && it.text == "answer" })
+        assertNotEquals("Esito non confermato", chat.statusText); assertFalse(chat.running)
+        assertNull(pendingStage()); assertNull(graph.chats.currentTurn(historyRow)); assertNotEquals(Stage.Lost, item().stage)
+        assertEquals(receipt, item().received)
+        val settled = chat.messages.toList()
+        emit("message.complete", """{"turn_id":"current","text":"answer"}"""); emit("message.complete", legacy)
+        assertEquals(settled, chat.messages.toList()); assertEquals(receipt, item().received)
+        assertEquals(1, finalCalls().size)
+    }
+
+    @Test fun historyProofRejectsInconclusiveOrForeignRows() {
+        historyChat(); historySend()
+        val scope = owner
+        for (invalid in listOf(""""session_id":"S"""", scope.replace("default", "helper"), scope.replace("S", "T"))) {
+            owner = invalid; refreshHistory(complete); assertEquals(Stage.Lost, pendingStage())
+        }
+        owner = scope
+        for (rows in listOf(prior, "$ask,$answer", "$prior,$answer", "$prior,$ask", "$prior,$ask,$tools",
+            complete.replace("\"active\":1", "\"active\":0"), "$prior,${ask.replace("S", "T")},$answer",
+            "$prior,${ask.replace("repeat", "different")},$answer", "$prior,$ask,${ask.replace(":3", ":4")},$answer",
+            "$prior,$ask,${answer.replace("answer", " ")}", "$prior,$ask,${answer.replace("stop", "length")}",
+            "$prior,$ask,${answer.replace("stop", "tool_calls")}", "$prior,$ask,${answer.replace("S", "T")}",
+            "$prior,$ask,${answer.replace("\"active\":1", "\"display_kind\":\"hidden\"")}",
+            "$prior,$ask,${answer.dropLast(1)},\"tool_calls\":[{}]}", "$prior,$ask,$answer,${ask.replace(":3", ":7")}")) {
+            refreshHistory(rows); assertEquals(Stage.Lost, pendingStage()); assertNull(item().received)
+        }
+        assertEquals(1, finalCalls().size)
+    }
+
+    @Test fun historyProofHeldForPreviousIdenticalAttempt() {
+        historyChat(); historySend(); history = complete
+        val gate = java.util.concurrent.CountDownLatch(1); holdHistory = gate
+        try {
+            emit("sessions.changed", "{}", ""); awaitPublication { reads.get() == 2 }
+            historySend()
+            assertEquals(2, finalCalls().size)
+        } finally { holdHistory = null; gate.countDown() }
+        awaitTail(); assertEquals(Stage.Lost, pendingStage())
+        refreshHistory(complete); assertEquals(Stage.Lost, pendingStage()); assertNull(item().received)
+    }
+
+    private fun ackRow(voice: Boolean, extra: String = "", compatible: Boolean = true) {
+        historyChat()
+        if (voice) {
+            sendDictation("repeat")
+            reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S","running":false}""")
+        } else { chat.draft = "repeat"; chat.send(); looper.idle() }
+        val submit = finalCalls().single()
+        assertEquals("repeat", submit.getValue("params").jsonObject.str("text"))
+        reply(submit, """{"status":"streaming","user_row_id":9$extra}""")
+        if (compatible) assertEquals(Stage.Ack, pendingStage())
+        reconnectHistory()
+        refreshHistory(complete)
+        assertEquals("row 3 must never confirm row 9", Stage.Lost, pendingStage())
+        refreshHistory("$prior,${ask.replace(":3", ":9")},${answer.replace(":6", ":10")}")
+        assertEquals(if (compatible) null else Stage.Lost, pendingStage())
+        assertEquals(listOf(submit), finalCalls()); assertNull(item().received)
+    }
+
+    @Test fun historyAckRowText() = ackRow(false, """, "session_id":"R","admission_id":"3","stored_session_id":"S"""")
+    @Test fun historyAckRowVoice() = ackRow(true)
+    @Test fun historyAckForeignProfile() = ackRow(false, """, "profile":"other"""", false)
+    @Test fun historyAckForeignRuntime() = ackRow(false, """, "session_id":"S"""", false)
+    @Test fun historyAckForeignStored() = ackRow(true, """, "stored_session_id":"T"""", false)
+    @Test fun historyAckRefConflict() = ackRow(false, """, "ref":{"user_row_id":3}""", false)
+
+    @Test @Config(qualifiers = "it") fun historyAckAmbiguous() {
+        historyChat()
+        val replay = """{"text":"previous","status":"complete"}"""
+        emit("message.start", """{"turn_id":"prior"}"""); emit("message.complete", replay); awaitTail()
+        chat.draft = "repeat"; chat.send(); looper.idle()
+        reply(finalCalls().single(), """{"status":"streaming","user_row_id":9}""")
+        emit("message.start", """{"turn_id":"3"}"""); awaitTail(); emit("message.complete", replay)
+        assertEquals(Stage.Lost, item().stage)
+        refreshHistory(complete)
+        assertEquals("Esito non confermato", chat.statusText); assertEquals(Stage.Ack, pendingStage())
+        assertEquals(Stage.Lost, item().stage); assertTrue(chat.running)
+        refreshHistory("$prior,${ask.replace(":3", ":9")},${answer.replace(":6", ":10")}")
+        assertNotEquals("Esito non confermato", chat.statusText); assertNull(pendingStage())
+        assertFalse(chat.running); assertEquals(1, finalCalls().size)
+    }
+
+    @Test fun historyAckDelayedPreviousSubmit() {
+        historyChat(); chat.draft = "first"; chat.send(); looper.idle()
+        val old = finalCalls().single()
+        emit("message.start", """{"turn_id":"old"}""")
+        emit("message.complete", """{"turn_id":"old","text":"done"}"""); awaitTail()
+        assertNull(pendingStage()); chat.close(); attachShared("default")
+        awaitPublication { !chat.offline && chat.messages.any { it.rowId == 2L } }
+        chat.draft = "repeat"; chat.send(); looper.idle()
+        assertEquals(2, finalCalls().size)
+        reply(finalCalls().last(), """{"status":"streaming","user_row_id":9}""")
+        reply(old, """{"status":"streaming","user_row_id":3}""")
+        reconnectHistory(); refreshHistory(complete); assertEquals(Stage.Lost, pendingStage())
+        refreshHistory("$prior,${ask.replace(":3", ":9")},${answer.replace(":6", ":10")}")
+        assertNull(pendingStage()); assertEquals(2, finalCalls().size)
     }
 
     private fun stubCatalog(failHistory: Boolean = false) {

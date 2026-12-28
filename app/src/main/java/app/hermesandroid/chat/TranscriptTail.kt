@@ -4,15 +4,16 @@ package app.hermesandroid.chat
  * join a refresh to the existing window. Legacy live rows have no durable identity: match
  * trimmed/in-flight/commentary-combined echoes and unstamped tool calls after the confirmed
  * boundary without collapsing distinct durable rows. */
-internal fun reconcileTail(old: List<ChatMsg>, page: List<ChatMsg>, cached: Set<Long>): List<ChatMsg> {
+internal fun reconcileTail(old: List<ChatMsg>, page: List<ChatMsg>, cached: Set<Long>,
+                           separateStream: Long? = null): List<ChatMsg> {
     fun identity(m: ChatMsg): Pair<Role, String>? = when {
-        m.role == Role.Tool && m.toolId.isNotBlank() -> Role.Tool to m.toolId
+        m.role == Role.Tool && m.toolId.isNotBlank() -> Role.Tool to "${m.toolRow}:${m.toolId}"
         m.rowId != null -> m.role to m.rowId.toString()
         else -> null
     }
     fun isUnpersistedLive(j: Int, reserved: Set<Int>): Boolean {
         val m = old[j]
-        return j !in reserved && m.key !in cached && identity(m) == null
+        return m.key != separateStream && j !in reserved && m.key !in cached && identity(m) == null
     }
     fun assistantTextMatches(liveText: String, serverText: String): Boolean {
         val mt = liveText.trim()
@@ -22,8 +23,20 @@ internal fun reconcileTail(old: List<ChatMsg>, page: List<ChatMsg>, cached: Set<
     }
 
     val byId = old.mapIndexedNotNull { i, m -> identity(m)?.let { it to i } }.toMap()
+    // Bind durable calls first. A newly persisted occurrence can consume
+    // just one as-yet-unpersisted call, in display order, never a sibling
+    // with the same ID from another physical assistant row.
+    val liveCalls = mutableMapOf<String, ArrayDeque<Int>>()
+    old.forEachIndexed { i, m ->
+        if (m.role == Role.Tool && m.toolRow == null && m.toolId.isNotBlank())
+            liveCalls.getOrPut(m.toolId) { ArrayDeque() }.addLast(i)
+    }
     val claimed = HashSet<Int>()
-    val links = page.map { identity(it)?.let(byId::get)?.takeIf(claimed::add) }.toMutableList()
+    val links = page.map { m ->
+        val exact = identity(m)?.let(byId::get)
+        val candidate = if (exact == null && m.toolRow != null) liveCalls[m.toolId]?.removeFirstOrNull() else exact
+        candidate?.takeIf(claimed::add)
+    }.toMutableList()
     val reserved = links.filterNotNull().toMutableSet()
     val absorbed = HashSet<Int>()
     var after = -1
@@ -144,6 +157,8 @@ internal fun reconcileTail(old: List<ChatMsg>, page: List<ChatMsg>, cached: Set<
             ) live.text else row.text
             add(if (live == null) row else row.copy(
                 key = live.key,
+                liveToolTurn = live.liveToolTurn,
+                earlyTool = live.earlyTool,
                 text = mergedText,
                 result = row.result.ifBlank { live.result },
                 done = row.done && (row.result.isNotBlank() || live.done),

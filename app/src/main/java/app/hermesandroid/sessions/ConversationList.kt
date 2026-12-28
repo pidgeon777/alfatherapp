@@ -108,8 +108,8 @@ import kotlinx.coroutines.launch
         Quick -> QuickFilters(counts)
         Lane -> if (controls.lane) ActivityLane(rows)
         Path -> Row(Modifier.fillMaxWidth().background(C.colors.surface).padding(horizontal = 12.dp, vertical = 7.dp)) {
-            listOf(stringResource(R.string.v3_send), "ACK", stringResource(R.string.v3_stream), stringResource(R.string.v3_end),
-                stringResource(R.string.v3_phase)).forEachIndexed { index, text -> Caption(text, Modifier.weight(if (index == 4) 1.9f else 1f), size = 12) }
+            listOf(R.string.v3_send, R.string.v3_accepted, R.string.v3_answer, R.string.v3_end, R.string.v3_phase)
+                .forEachIndexed { index, id -> Caption(stringResource(id), Modifier.weight(if (index == 4) 1.9f else 1f), size = 12, lines = 3) }
         }
         else -> Unit
     }
@@ -146,7 +146,7 @@ private fun LazyListScope.conversationSections(rows: List<ConversationItem>, con
     fun section(id: String, group: List<ConversationItem>, title: Int? = null) {
         if (group.isEmpty() || title != null && !header(id, title, group.size)) return
         if (view == Groups && controls.grouped) {
-            val labels = listOf(R.string.v3_alert, R.string.v3_sending, R.string.v3_progress, R.string.v3_prep, R.string.v3_quiet)
+            val labels = listOf(R.string.v3_alert, R.string.v3_delivery, R.string.v3_progress, R.string.v3_prep, R.string.v3_quiet)
             for ((priority, members) in group.groupBy { it.priority }.toSortedMap()) {
                 if (header("$id:$priority", labels[priority], members.size)) chats(members)
             }
@@ -177,7 +177,7 @@ private fun ChatsState.counts(profile: String, waiting: Set<String>, stars: Set<
         if (isStarred(row, stars)) add(Filter.Starred)
         if (isUnread(row)) add(Filter.Unread)
         if (awaiting(row, waiting)) add(Filter.Approval)
-        if (phase(row).isWorking()) add(Filter.Running)
+        if (phase(row).isGenerating()) add(Filter.Running)
         if (row.source.startsWith("voice")) add(Filter.Voice)
         if (row.source != "voice") add(Filter.Source(row.source))
     }
@@ -211,13 +211,14 @@ private fun ChatsState.counts(profile: String, waiting: Set<String>, stars: Set<
         val low = maxHeight <= 510.dp
         val narrow = maxWidth < 360.dp || LocalDensity.current.fontScale > 1.2f
         val bar = remember(graph, low, narrow, o.view) { ConversationBar(graph, low, narrow) }
-        val display = remember(clock, now, active, bar.panel) { ReceiptDisplay(clock, now, active && bar.panel == null) }
+        val display = remember(clock, now) { ReceiptDisplay(clock, now) }
         fun reset() {
             controls.changeMode(PinMode.First)
             if (searching) toggleSearch()
             bar.apply(Filter.All)
         }
-        CompositionLocalProvider(LocalReceiptDisplay provides display) {
+        CompositionLocalProvider(LocalReceiptDisplay provides display,
+            LocalActivityMotion provides (LocalActivityMotion.current && bar.panel == null)) {
             Column(Modifier.fillMaxSize().then(if (bar.panel != null) Modifier.semantics { hideFromAccessibility() } else Modifier)) {
                 bar.Header(searching, toggleSearch, create, profileAction)
                 if (searching) search()

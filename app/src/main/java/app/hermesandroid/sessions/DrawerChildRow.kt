@@ -20,6 +20,7 @@ import app.hermesandroid.ui.theme.*
 /** A verified tree edge supplied by the tree module. Null history = informative only, never normal chat/open. */
 @Composable internal fun DrawerChildRow(layout: DrawerLayout, title: String, depth: Int, ordinalPath: String,
                                        lastSibling: Boolean, openHistory: (() -> Unit)? = null,
+                                       item: ConversationItem? = null,
                                        branch: @Composable () -> Unit = {}) {
     val indent = (depth.coerceIn(1,3)*10).dp
     val bg = if (layout != DrawerLayout.Original) Modifier.background(C.colors.canvas) else Modifier
@@ -46,7 +47,7 @@ import app.hermesandroid.ui.theme.*
                 branch()
                 Column(Modifier.weight(1f).then(if(openHistory!=null) Modifier.clickable(role=Role.Button,onClick=openHistory) else Modifier)
                     .heightIn(min=48.dp).padding(vertical=4.dp),verticalArrangement=Arrangement.Center) {
-                    Text(title,style=CType.callout,color=C.colors.text,maxLines=2,overflow=TextOverflow.Ellipsis)
+                    DelegateTitle(title, item)
                     Text(androidx.compose.ui.res.stringResource(if(openHistory==null) app.hermesandroid.R.string.delegate_info else app.hermesandroid.R.string.delegate_level,depth),style=CType.footnote,color=C.colors.secondary)
                 }
             }

@@ -18,6 +18,7 @@ import app.hermesandroid.net.str
 import java.net.URLEncoder
 import java.util.UUID
 import app.hermesandroid.chat.ChatOwner
+import app.hermesandroid.chat.ReplyOffsets
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
@@ -129,27 +130,49 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         private set
 
     /** Live runtime state from session.active_list, keyed by stored id. */
-    private data class Attention(val outcome: String, val completion: String?, val unread: Boolean)
+    private data class Attention(val outcome: String?, val completion: String?, val unread: Boolean)
     private val attention = mutableStateMapOf<String, Attention>()
-    private val live = SessionListLive(::finishTurn) { id ->
+    private val live = SessionListLive(::finishTurn, ::clearOutcome)
+    // Supersession and a definitive contradiction both retire the stored outcome,
+    // not the independent unread mark or the socket's reception time.
+    private fun clearOutcome(id: String) {
         val key = readKey(owner.profile, id)
-        if (attention.remove(key) != null) saveAttention()
+        val old = attention[key]
+        if (old?.outcome != null) {
+            if (old.unread) attention[key] = old.copy(outcome = null) else attention.remove(key)
+            saveAttention()
+        }
+    }
+    private fun disputeCompletion(profile: String, id: String) {
+        if (profile == owner.profile && bound() && attention[readKey(profile, id)]?.outcome == "finished")
+            clearOutcome(id)
     }
     val running get() = live.phases
-    internal var indicators by mutableStateOf(ConversationIndex())
+    internal var indicators by mutableStateOf(ConversationIndex(::disputeCompletion))
         private set
     internal fun reception(row: SessionRow): Double? = listOfNotNull(row.lastReceived,
         live.receipts[row.id].takeIf { row.address().first == owner.profile }).maxOrNull()
     internal fun currentTurn(row: SessionRow) = live.turn(row.id)
+    internal fun drawerItem(row: SessionRow, approval: Boolean) = projectRow(row, owner.profile, approval, isStarred(row))
     private fun currentSocket(epoch: Int) = drawerOwner != null && bound() && client.connected.value &&
         epoch == graph.connectedEpoch && client.authenticatedOrigin?.let { client.matchesOrigin(it) } == true
 
+    internal fun confirmHistory(profile: String, stored: String, epoch: Int, requested: app.hermesandroid.chat.PromptProof,
+                                page: app.hermesandroid.chat.HistoryWindow.Page): ConversationIndex.Confirmation? {
+        if (!currentSocket(epoch) || owner.profile != profile) return null
+        val turn = live.turn(stored)?.takeIf { it.epoch == epoch && live.stored(it.runtime) == stored }
+        val result = indicators.confirm(profile, stored, requested, page, turn)
+        if (result == ConversationIndex.Confirmation.UncertainTurn && turn != null) live.confirmedByHistory(stored, turn)
+        return result
+    }
+
     /** Called only after validating the resume/create echoes and the requesting view or voice lane. */
     internal fun confirmedRuntime(profile: String, stored: String, runtime: String, epoch: Int, running: Boolean?,
-                                  interrupted: Pair<String?, String?>? = null) {
+                                  interrupted: Pair<String?, String?>? = null, offset: ReplyOffsets.Snapshot? = null) {
         if (!currentSocket(epoch)) return
+        graph.chat.runtimeRebound(profile, stored, runtime, epoch)
         // A foreign attachment revokes the active profile's route, never lends it the foreign SID.
-        live.confirm(runtime, stored.takeIf { profile == owner.profile }, running, interrupted)
+        live.confirm(runtime, stored.takeIf { profile == owner.profile }, running, interrupted, offset)
     }
 
     internal fun admitsReply(event: app.hermesandroid.net.HermesEvent, profile: String, stored: String?) =
@@ -289,7 +312,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 else -> {
                     if (owner.dashboard != graph.activeDashboard || owner.profile != graph.profile) return@listen
                     if (event.type !in TOKEN_EVENTS) ensureOwner()
-                    live.event(event, owner.profile, graph.foreignRuntime, graph.connectedEpoch)
+                    live.event(event, owner.profile, graph.foreignRuntime, graph.connectedEpoch, indicators)
                     when (event.type) {
                         "subagent.start", "subagent.complete", "background.complete" -> requestLive()
                         "message.complete" -> scheduleCatalog()
@@ -344,7 +367,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         resetLive(); live.resetOwner(); catalogChange = null; catalogDirty = false
         jobs = SupervisorJob(graph.scope.coroutineContext[Job])
         owner = activeOwner()
-        indicators.retire(); indicators = ConversationIndex()
+        indicators.retire(); indicators = ConversationIndex(::disputeCompletion)
         lookup.cancel(); selection = null; searchFailed = false
         drawerOwner = graph.drawerOwner()
         error = null
@@ -482,8 +505,8 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     /** Visible-only aggregate backstop for turns whose socket events went to another client. */
     internal suspend fun trackVisibleStatus() {
         while (currentCoroutineContext().isActive) {
-            delay(30_000)
             if (client.connected.value && graph.signedIn) { ensureOwner(); requestLive() }
+            delay(30_000)
         }
     }
 
@@ -494,10 +517,13 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         liveFetch = viewScope.launch {
             do {
                 livePending = false
-                val at = live.version
+                val at = live.beginFetch()
+                val epoch = graph.connectedEpoch
                 val active = runCatching { source.rpc("session.active_list") }.getOrNull()
                 if (!valid() || generation != live.generation || !client.connected.value) return@launch
-                if (at != live.version) livePending = true else live.active(active, at, owner.profile, graph.foreignRuntime)
+                if (at != live.version) livePending = true else live.active(active, at, owner.profile, graph.foreignRuntime) { runtime, stored ->
+                    if (currentSocket(epoch)) graph.chat.runtimeRebound(owner.profile, stored, runtime, epoch)
+                }
                 if (!rosterUnsupported) {
                     val result = runCatching { source.rpc("subagent.roster") }
                     if (!valid() || generation != live.generation || !client.connected.value) return@launch
@@ -542,8 +568,9 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         prefs.getString("turn-v1:$scope", null)?.let { raw -> runCatching {
             kotlinx.serialization.json.Json.parseToJsonElement(raw).obj()?.forEach { (key, v) ->
                 val o = v.obj() ?: return@forEach
-                val outcome = o.wireText("outcome") ?: return@forEach
-                attention[key] = Attention(outcome, o.wireText("completion"), o.bool("unread") == true)
+                val outcome = o.wireText("outcome")
+                val unread = o.bool("unread") == true
+                if (outcome != null || unread) attention[key] = Attention(outcome, o.wireText("completion"), unread)
             }
         } }
     }
@@ -557,11 +584,17 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     }.toString()).apply()
     private fun saveAttention() = prefs.edit().putString("turn-v1:${scopeKey()}", buildJsonObject {
         attention.forEach { (key, mark) -> put(key, buildJsonObject {
-            put("outcome", mark.outcome); put("unread", mark.unread); mark.completion?.let { put("completion", it) }
+            mark.outcome?.let { put("outcome", it) }
+            put("unread", mark.unread); mark.completion?.let { put("completion", it) }
         }) }
     }.toString()).apply()
 
     internal var chatSurfaceVisible = false
+    internal fun markVisibleChatSeen() {
+        val id = graph.chat.storedId ?: return
+        val profile = graph.chat.chatProfile ?: owner.profile
+        if (onScreen(profile, id)) markSeen(id, profile)
+    }
     private fun onScreen(profile: String, id: String) = chatSurfaceVisible && graph.chat.isOpen && graph.chat.storedId == id &&
         (graph.chat.chatProfile ?: owner.profile) == profile && graph.page == null && graph.bots.room == null && !graph.showCall && graph.route.page == app.hermesandroid.route.RootPage.Chat
 
@@ -569,7 +602,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
         val key = readKey(owner.profile, id)
         val previous = attention[key]
         if (completion != null && previous?.completion == completion) return
-        if (completion == null && previous != null) return
+        if (completion == null && previous?.outcome != null) return
         attention[key] = Attention(outcome, completion, !onScreen(owner.profile, id)); saveAttention()
     }
 
@@ -603,7 +636,10 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
     fun markSeen(id: String, profile: String = graph.chat.chatProfile ?: owner.profile) {
         if (!bound()) return
         val key = readKey(profile, id)
-        sessions.firstOrNull { it.address() == profile to id }?.let { seen[key] = it.watermark(); saveSeen() }
+        sessions.firstOrNull { it.address() == profile to id }?.let { row ->
+            val mark = row.watermark()
+            if (seen[key] != mark) { seen[key] = mark; saveSeen() }
+        }
         attention[key]?.takeIf { it.unread }?.let { attention[key] = it.copy(unread = false); saveAttention() }
     }
 
@@ -687,7 +723,7 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
                 Filter.Starred -> isStarred(row)
                 Filter.Unread -> isUnread(row)
                 Filter.Approval -> awaiting(row, waiting)
-                Filter.Running -> phase(row).isWorking()
+                Filter.Running -> phase(row).isGenerating()
                 Filter.Voice -> row.source.startsWith("voice")
                 is Filter.Source -> row.source == f.name
             }
@@ -1205,7 +1241,8 @@ class ChatsState internal constructor(private val graph: AppGraph, private val c
 
     companion object {
         const val PAGE = 200
-        private val TOKEN_EVENTS = setOf("message.delta", "message.token", "thinking.delta", "reasoning.delta")
+        private val TOKEN_EVENTS = setOf("message.delta", "message.token", "thinking.delta", "reasoning.delta",
+            "message.reasoning", "message.reasoning.delta", "reasoning.available")
 
         /** The watch, the assistant and phone control send their instructions before the user's words: name the source instead. */
         fun readablePreview(p: String): String = when {

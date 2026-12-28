@@ -33,7 +33,8 @@ internal val mint: Color @Composable get() = if (C.colors.dark) Color(0xff8be3c8
 private val sky: Color @Composable get() = if (C.colors.dark) Color(0xffb4d7fa) else Color(0xff205690)
 private val gold: Color @Composable get() = if (C.colors.dark) Color(0xffffcc86) else Color(0xff915900)
 
-internal class ReceiptDisplay(val clock: ReceiptClock, val now: State<Long>, val animate: Boolean)
+internal class ReceiptDisplay(val clock: ReceiptClock, val now: State<Long>)
+internal val LocalActivityMotion = compositionLocalOf { false }
 internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { error("No drawer clock") }
 
 @Composable internal fun Caption(value: String, modifier: Modifier = Modifier, color: Color = C.colors.secondary,
@@ -64,20 +65,30 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
 @Composable private fun Total(item: ConversationItem, options: ConversationOptions, modifier: Modifier = Modifier) {
     if (!options.messages) return
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-        Icon(AF.ChatBubbleOutline, stringResource(R.string.v3_count), Modifier.size(15.dp), tint = C.colors.text)
+        Icon(AF.ChatBubbleOutline, stringResource(R.string.v3_total), Modifier.size(15.dp), tint = C.colors.text)
         Caption(item.row.messageCount?.toString() ?: "–", color = C.colors.text, bold = true)
     }
 }
 
+@Composable internal fun UnreadDot() {
+    Icon(AF.Circle, stringResource(R.string.v3_unread_row), Modifier.size(11.dp), tint = sky)
+}
+
+@Composable internal fun RowMarks(item: ConversationItem) {
+    if (item.row.pinned) Icon(AF.PushPin, stringResource(R.string.v3_pinned_row), Modifier.size(14.dp), tint = mint)
+    if (item.star) Icon(AF.Star, stringResource(R.string.v3_star_row), Modifier.size(14.dp), tint = gold)
+    if (item.approval) Icon(AF.VerifiedUser, stringResource(R.string.v3_approve), Modifier.size(16.dp), tint = gold)
+    if (item.showUncertainty) Phase(Stage.Lost, size = 16, animate = false)
+    item.delivery?.let { Phase(it, size = 16, animate = false) }
+}
+
 @Composable private fun Name(item: ConversationItem, modifier: Modifier, bot: String? = null) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (item.row.pinned) Icon(AF.PushPin, stringResource(R.string.chatsscreen_pinned), Modifier.size(14.dp), tint = mint)
-        if (item.star) Icon(AF.Star, stringResource(R.string.v3_stars), Modifier.size(14.dp), tint = gold)
-        if (item.unread) Icon(AF.Circle, stringResource(R.string.v3_read), Modifier.size(8.dp), tint = sky)
-        if (item.approval) Icon(AF.VerifiedUser, stringResource(R.string.v3_approve), Modifier.size(15.dp), tint = gold)
+        if (item.unread) UnreadDot()
         Column(Modifier.weight(1f)) {
             Caption(item.row.title, color = C.colors.text, size = 15, lines = 2, bold = true)
             if (bot != null) Caption(bot, color = sky, size = 12)
+            if (item.hasMarks) Wrap { RowMarks(item) }
         }
     }
 }
@@ -116,7 +127,9 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
     else -> C.colors.secondary
 }
 
-@Composable private fun Phase(stage: Stage, verbose: Boolean = false, always: Boolean = false, size: Int = 17, animate: Boolean = true) {
+internal val ConversationItem.hasMarks get() = row.pinned || star || approval || showUncertainty || delivery != null
+
+@Composable internal fun Phase(stage: Stage, verbose: Boolean = false, always: Boolean = false, size: Int = 19, animate: Boolean = true) {
     if (!always && stage == Stage.Ready) return
     val tint = stageColor(stage)
     val icon = when (stage) {
@@ -125,26 +138,31 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
         Stage.Failed -> AF.Error
         Stage.Ack -> AF.Check
         Stage.Stream -> AF.Sync
-        Stage.Busy -> AF.Pending
+        Stage.Busy -> AF.MoreHoriz
         Stage.Done -> AF.CheckCircle
         Stage.Stopped -> AF.Stop
         Stage.Ready -> AF.ChatBubbleOutline
     }
-    val named = verbose && stage != Stage.Stream
     val label = stringResource(stage.label)
     var modifier = Modifier.size(size.dp)
-    if (animate && stage == Stage.Stream && LocalReceiptDisplay.current.animate && !reducedMotion()) {
+    val writing = stage == Stage.Stream
+    if (animate && (writing || stage == Stage.Busy) && LocalActivityMotion.current && !reducedMotion()) {
         var visible by remember { mutableStateOf(false) }
         modifier = modifier.onGloballyPositioned { visible = !it.boundsInWindow().isEmpty }
         if (visible) {
-            val progress = rememberInfiniteTransition(label = "reply").animateFloat(0f, 360f,
+            val progress = rememberInfiniteTransition(label = "activity").animateFloat(0f, 1f,
                 infiniteRepeatable(tween(1100, easing = LinearEasing)), label = "turn")
-            modifier = modifier.semantics { testTag = "reply-rotation" }.graphicsLayer { rotationZ = progress.value }
+            modifier = modifier.semantics { testTag = if (writing) "reply-rotation" else "work-pulse" }
+                .graphicsLayer {
+                    // Read animation state only in the layer, never while projecting rows.
+                    if (writing) rotationZ = 360f * progress.value
+                    else alpha = .5f + kotlin.math.abs(progress.value - .5f)
+                }
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Icon(icon, if (named) null else label, modifier, tint = tint)
-        if (named) Caption(label, color = tint)
+        Icon(icon, label, modifier, tint = tint)
+        if (verbose) Caption(label, Modifier.clearAndSetSemantics {}, color = tint, lines = 2)
     }
 }
 
@@ -189,7 +207,7 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
                 if (step == i) Phase(stage) else Box(Modifier.size(7.dp).background(if (i < step) mint else C.colors.tertiary, CircleShape))
             }
         }
-        Caption(stringResource(stage.label), Modifier.weight(1.9f), stageColor(stage), 12, 2)
+        Caption(stringResource(stage.label), Modifier.weight(1.9f).clearAndSetSemantics {}, stageColor(stage), 12, 3)
     }
 }
 
@@ -209,7 +227,7 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
                     field == Field.Files && local.draft != null -> Caption(local.files.toString(), color = sky)
                     field == Field.Voice && (local.recording || local.transcribing > 0) -> Wrap { Voice(local, false) }
                     field == Field.Context && local.compressions > 0 -> Mark(AF.CloseFullscreen, R.string.v3_zip, C.colors.voice, false)
-                    field == Field.Send -> Phase(item.stage, always = true)
+                    field == Field.Send -> Phase(item.primary, always = !item.approval)
                     else -> Caption("–")
                 }
             }
@@ -221,7 +239,7 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
     expanded: Boolean, toggle: () -> Unit, gestures: Modifier, branch: @Composable () -> Unit) {
     val view = o.view
     val local = item.local
-    val stage = item.stage
+    val stage = item.primary
     val c = C.colors
     val compact = view == ConversationView.Detail || view == ConversationView.Compact
     val shade = if (signals.selected) (if (c.dark) Color(0xff192c28) else Color(0xffdbf4eb)) else c.canvas
@@ -231,8 +249,8 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 when (view) {
                     ConversationView.Avatar -> Box(Modifier.size(44.dp).background(stageColor(stage).copy(alpha = .14f), CircleShape),
-                        contentAlignment = Alignment.Center) { Phase(stage, always = true, size = 24) }
-                    ConversationView.Groups -> Phase(stage, always = true, size = 21)
+                        contentAlignment = Alignment.Center) { Phase(stage, always = !item.approval, size = 24) }
+                    ConversationView.Groups -> Phase(stage, always = !item.approval, size = 21)
                     ConversationView.Lane -> if (o.time || o.messages) Column(Modifier.width(88.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Receipt(item, o); Total(item, o)
                     }
@@ -260,7 +278,7 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
                         ConversationView.Avatar -> {
                             Wrap { Model(item, o); Receipt(item, o) }
                             Wrap {
-                                if (stage != Stage.Ready && stage != Stage.Stream) Caption(stringResource(stage.label), color = stageColor(stage))
+                                if (stage != Stage.Ready) Caption(stringResource(stage.label), Modifier.clearAndSetSemantics {}, color = stageColor(stage))
                                 Preparation(local)
                             }
                         }
@@ -271,7 +289,7 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
                         ConversationView.Path -> {
                             Wrap { Receipt(item, o); Model(item, o) }
                             Wrap { Preparation(local) }
-                            Path(stage)
+                            if (!item.approval || stage != Stage.Ready) Path(stage)
                         }
                         ConversationView.Detail -> Wrap { Total(item, o); Receipt(item, o); Preparation(local); Phase(stage) }
                         ConversationView.Quick -> {
@@ -286,7 +304,7 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
                         ConversationView.Classic -> Unit
                     }
                 }
-                if (view == ConversationView.Lane) Phase(stage, always = true)
+                if (view == ConversationView.Lane) Phase(stage, always = !item.approval)
                 if (view == ConversationView.Detail) IconButton(onClick = toggle, modifier = Modifier.size(48.dp)) {
                     Icon(AF.ExpandMore, stringResource(if (expanded) R.string.drawer_close_detail else R.string.drawer_detail),
                         Modifier.rotate(if (expanded) 180f else 0f), tint = mint)
@@ -296,30 +314,58 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
         if (view == ConversationView.Detail && expanded) Column(Modifier.fillMaxWidth().background(c.raised).padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Preview(local, o.hideDraft)
-            Wrap { Preparation(local, true, draft = false); Phase(stage, verbose = true, always = true, animate = false) }
+            Wrap { Preparation(local, true, draft = false) }
+            if (stage != Stage.Ready) Caption(stringResource(stage.label), color = stageColor(stage), lines = 2)
         }
         HorizontalDivider(color = c.tertiary.copy(alpha = .2f))
     }
 }
 
-@Composable internal fun SignalLegend() {
-    Wrap {
-        for (stage in Stage.entries) Row(Modifier.padding(6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Phase(stage, always = true, animate = false)
-            Caption(stringResource(stage.label))
-        }
-        Mark(AF.Edit, R.string.v3_draft, gold, true)
-        Mark(AF.Description, R.string.v3_empty, gold, true)
-        Mark(AF.AttachFile, R.string.v3_files, sky, true)
-        Mark(AF.GraphicEq, R.string.v3_stt, sky, true)
-        Mark(AF.Mic, R.string.v3_mic, C.colors.red, true)
-        Mark(AF.CloseFullscreen, R.string.v3_zip, C.colors.voice, true)
+@Composable private fun LegendLine(description: Int, symbol: @Composable () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp).semantics(mergeDescendants = true) {},
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(Modifier.size(24.dp).clearAndSetSemantics {}, contentAlignment = Alignment.Center) { symbol() }
+        Caption(stringResource(description), Modifier.weight(1f), C.colors.text, 14, Int.MAX_VALUE)
     }
+}
+
+@Composable private fun LegendTitle(id: Int) {
+    Caption(stringResource(id), Modifier.padding(top = 12.dp, bottom = 4.dp).semantics { heading() }, mint, 16, 3, true)
+}
+
+@Composable internal fun SignalLegend() {
+    LegendTitle(R.string.v3_hot)
+    LegendLine(R.string.v3_guide_busy) { Phase(Stage.Busy, animate = false) }
+    LegendLine(R.string.v3_guide_stream) { Phase(Stage.Stream, animate = false) }
+    LegendLine(R.string.v3_guide_done) { Phase(Stage.Done) }
+    LegendLine(R.string.v3_stop) { Phase(Stage.Stopped) }
+    LegendLine(R.string.v3_guide_ready) { Phase(Stage.Ready, always = true) }
+    Caption(stringResource(R.string.v3_guide_live), lines = Int.MAX_VALUE)
+    LegendTitle(R.string.v3_delivery)
+    LegendLine(R.string.v3_guide_send) { Phase(Stage.Waiting) }
+    LegendLine(R.string.v3_guide_ack) { Phase(Stage.Ack) }
+    LegendLine(R.string.v3_guide_lost) { Phase(Stage.Lost) }
+    LegendLine(R.string.v3_guide_fail) { Phase(Stage.Failed) }
+    Caption(stringResource(R.string.v3_guide_path), lines = Int.MAX_VALUE)
+    LegendTitle(R.string.v3_reading)
+    LegendLine(R.string.v3_guide_read) { UnreadDot() }
+    LegendLine(R.string.v3_guide_total) { Icon(AF.ChatBubbleOutline, null, tint = C.colors.text) }
+    LegendLine(R.string.v3_pinned_row) { Icon(AF.PushPin, null, tint = mint) }
+    LegendLine(R.string.v3_star_row) { Icon(AF.Star, null, tint = gold) }
+    LegendLine(R.string.v3_approve) { Icon(AF.VerifiedUser, null, tint = gold) }
+    LegendLine(R.string.v3_draft) { Icon(AF.Edit, null, tint = gold) }
+    LegendLine(R.string.v3_guide_empty) { Icon(AF.Description, null, tint = gold) }
+    LegendLine(R.string.v3_guide_files) { Icon(AF.AttachFile, null, tint = sky) }
+    LegendLine(R.string.v3_mic) { Icon(AF.Mic, null, tint = C.colors.red) }
+    LegendLine(R.string.v3_guide_stt) { Icon(AF.GraphicEq, null, tint = sky) }
+    LegendLine(R.string.v3_guide_zip) { Icon(AF.CloseFullscreen, null, tint = C.colors.voice) }
+    Caption(stringResource(R.string.v3_guide_filter), Modifier.padding(vertical = 8.dp), lines = Int.MAX_VALUE)
+    Caption(stringResource(R.string.v3_help), lines = Int.MAX_VALUE)
 }
 
 @Composable internal fun ActivityCard(item: ConversationItem, o: ConversationOptions, modifier: Modifier) {
     Column(modifier.background(C.colors.raised, RoundedCornerShape(10.dp)).padding(9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) { Name(item, Modifier.weight(1f)); Phase(item.stage, animate = false) }
+        Row(verticalAlignment = Alignment.CenterVertically) { Name(item, Modifier.weight(1f)); Phase(item.primary, animate = false) }
         Wrap { Model(item, o); Total(item, o); Receipt(item, o); Preparation(item.local) }
     }
 }

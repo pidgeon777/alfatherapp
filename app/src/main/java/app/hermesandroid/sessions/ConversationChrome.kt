@@ -279,10 +279,7 @@ internal val categories = listOf(Filter.All, Filter.Starred, Filter.Unread, Filt
                                 if (graph.hostPlugin.reports("pulse")) Option("Pulse", AF.Pulse, graph.pulse.pending.size.toString()) { panel = null; go(Page.Pulse) }
                                 Option(stringResource(R.string.chatsscreen_settings), AF.Settings) { panel = null; go(Page.Settings) }
                             }
-                            Panel.Legend -> {
-                                SignalLegend()
-                                Caption(stringResource(R.string.v3_help), lines = 4)
-                            }
+                            Panel.Legend -> SignalLegend()
                         }
                     }
                 }

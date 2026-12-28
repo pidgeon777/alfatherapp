@@ -33,6 +33,12 @@ data class DashboardInfo(val id: String, val url: String, val username: String, 
 /** Non-secret identity asserted by the dashboard token endpoint. */
 data class OAuthIdentity(val provider: String, val userId: String)
 
+// All Store instances share the same vault. A jar may take this lock, never
+// the reverse. Login releases it before the client reloads its jar.
+private object ConnectionCommit {
+    @Volatile var generation = Any()
+}
+
 /**
  * Saved dashboards with their credentials and session state, encrypted with an Android Keystore key.
  * Every per-dashboard property reads and writes the *active* dashboard.
@@ -151,14 +157,19 @@ class Store(context: Context, private val encrypted: Boolean = true) {
         val fields = mapOf("url" to value.url, "user" to value.user, "pass" to value.pass,
             "headers" to value.headers, "cf" to value.cf, "cookies" to value.cookies, "oauth" to value.oauth,
             "principal" to account.orEmpty())
-        prefs.edit().apply {
+        val edit = prefs.edit().apply {
             if (target != id) putString("ids", (ids + target).joinToString(","))
             for ((key, text) in fields) {
                 if (text.isEmpty()) remove("$target:$key")
                 else putString("$target:$key", if (encrypted) encrypt(text) else text)
             }
             if (activate) putString("active", target)
-        }.apply()
+        }
+        synchronized(ConnectionCommit) {
+            // Even a byte-identical login retires outstanding speech responses.
+            if (activate || target == activeId) ConnectionCommit.generation = Any()
+            edit.apply()
+        }
         return target
     }
 
@@ -189,6 +200,17 @@ class Store(context: Context, private val encrypted: Boolean = true) {
     var cookies: String
         get() = read(k("cookies")).orEmpty()
         set(v) = write(k("cookies"), v)
+
+    // Never resolve the write through the mutable active slot, even if a switch
+    // races the vault operation. Recheck the grant after encryption as well.
+    internal fun saveSpeechCookies(id: String, value: String, valid: () -> Boolean, publish: () -> Unit) {
+        val edit = prefs.edit().putString("$id:cookies", if (encrypted) encrypt(value) else value)
+        synchronized(ConnectionCommit) {
+            if (!valid() || activeId != id) return
+            edit.apply()
+            publish()
+        }
+    }
     /** Cloudflare Access service token (id \n secret); only ever sent over HTTPS. */
     var cfAccess: String
         get() = read(k("cf")).orEmpty()
@@ -261,6 +283,7 @@ class Store(context: Context, private val encrypted: Boolean = true) {
         settings.getBoolean("drawer.v3.time", true),
         ReceiptFormat.entries.find { it.name == settings.getString("drawer.v3.format", null) } ?: ReceiptFormat.Relative,
         settings.getBoolean("drawer.v3.hideDraft", false),
+        settings.getBoolean("drawer.animateActivity", true),
     ))
     var conversations: ConversationOptions
         get() = conversationState.value
@@ -269,7 +292,8 @@ class Store(context: Context, private val encrypted: Boolean = true) {
             settings.edit().putString("drawer.view", value.view.id)
                 .putBoolean("drawer.v3.model", value.model).putBoolean("drawer.v3.messages", value.messages)
                 .putBoolean("drawer.v3.time", value.time).putString("drawer.v3.format", value.format.name)
-                .putBoolean("drawer.v3.hideDraft", value.hideDraft).apply()
+                .putBoolean("drawer.v3.hideDraft", value.hideDraft)
+                .putBoolean("drawer.animateActivity", value.animateActivity).apply()
         }
 
     private val observedDrawer = androidx.compose.runtime.mutableStateOf(app.hermesandroid.sessions.DrawerAppearance(
@@ -393,41 +417,85 @@ class PersistentCookieJar(private val store: Store) : CookieJar {
 
     // Creating the graph for the device home must not open the credential vault.
     private var loaded = false
+    private var dashboard: String? = null
+    private var generation = Any()
+    private var connection: Any? = null
     private var origin: HttpUrl? = null
     private fun owns(url: HttpUrl) = origin?.let { it.scheme == url.scheme && it.host == url.host && it.port == url.port } == true
 
 
     /** Re-reads the active dashboard's cookies (after switching dashboards). */
     @Synchronized
-    fun reload() {
+    fun reload() = synchronized(ConnectionCommit) {
         cookies.clear()
         loaded = true
+        generation = Any()
+        dashboard = store.activeId
         origin = store.baseUrl.toHttpUrlOrNull()
         origin?.let { url ->
             store.cookies.lineSequence().mapNotNull { Cookie.parse(url, it) }.forEach { cookies[keyOf(it)] = it }
         }
+        connection = ConnectionCommit.generation
+    }
+
+    private fun merge(target: MutableMap<String, Cookie>, received: List<Cookie>): String {
+        received.forEach { target[keyOf(it)] = it }
+        val now = System.currentTimeMillis()
+        target.values.removeAll { it.expiresAt < now }
+        return target.values.joinToString("\n")
     }
 
     @Synchronized
-    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) = synchronized(ConnectionCommit) {
         if (!loaded) reload()
-        if (!owns(url)) return
-        cookies.forEach { this.cookies[keyOf(it)] = it }
-        val now = System.currentTimeMillis()
-        this.cookies.values.removeAll { it.expiresAt < now }
-        store.cookies = this.cookies.values.joinToString("\n")
+        if (connection === ConnectionCommit.generation && owns(url)) store.cookies = merge(this.cookies, cookies)
+    }
+
+    // OkHttp handles Set-Cookie before handing the response to the caller.
+    // Bind both callbacks to this jar load, including across A -> B -> A.
+    @Synchronized
+    internal fun forSpeech(id: String, valid: () -> Boolean): CookieJar? {
+        if (!valid()) return null
+        if (!loaded) reload()
+        val issued = generation
+        fun current() = generation === issued && connection === ConnectionCommit.generation &&
+            dashboard == id && store.activeId == id && valid()
+        if (!current()) return null
+        return object : CookieJar {
+            override fun loadForRequest(url: HttpUrl): List<Cookie> = synchronized(this@PersistentCookieJar) {
+                // Never reload a newer connection on behalf of an old grant.
+                if (current()) matching(url) else emptyList()
+            }
+
+            override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+                synchronized(this@PersistentCookieJar) {
+                    if (!current() || !owns(url)) return
+                    val live = this@PersistentCookieJar.cookies
+                    val next = live.toMutableMap()
+                    store.saveSpeechCookies(id, merge(next, cookies), ::current) {
+                        live.clear()
+                        live.putAll(next)
+                    }
+                }
+            }
+        }
     }
 
     @Synchronized
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
+        if (!loaded || connection !== ConnectionCommit.generation) reload()
+        return matching(url)
+    }
+
+    private fun matching(url: HttpUrl): List<Cookie> {
         val now = System.currentTimeMillis()
-        if (!loaded) reload()
         if (!owns(url)) return emptyList()
         return cookies.values.filter { it.expiresAt >= now && it.matches(url) }
     }
 
     @Synchronized
     fun clear() {
+        generation = Any()
         cookies.clear()
         store.cookies = ""
     }
