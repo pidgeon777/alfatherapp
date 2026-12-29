@@ -261,8 +261,11 @@ internal data class ConversationItem(
     // `stage` describes the attempt. The socket may be producing a different answer.
     val activity: Stage? = null,
     val uncertainReply: Boolean = false,
+    // Refine the Busy icon only; never change delivery, grouping or the sort key.
+    val toolRunning: Boolean = false,
 ) {
     val primary = activity ?: stage.takeUnless { it == Stage.Busy || it == Stage.Stream } ?: Stage.Ready
+    val primaryLabel get() = if (toolRunning) R.string.v3_tool_running else primary.label
     // Stream as the attempt stage means this output owns the ACK. A different
     // turn changes only the primary activity, leaving the independent ACK visible.
     val delivery = local.send?.takeUnless {
@@ -319,7 +322,8 @@ internal fun ChatsState.projectRow(row: SessionRow, profile: String, approval: B
         else -> null
     }
     return ConversationItem(row, local, stage, liveModel(row), reception(row),
-        approval, isUnread(row), star, activity, uncertainReply = uncertain)
+        approval, isUnread(row), star, activity, uncertainReply = uncertain,
+        toolRunning = activity == Stage.Busy && turn?.toolRunning == true)
 }
 
 internal fun ordered(items: List<ConversationItem>, controls: ConversationControls, options: ConversationOptions): List<ConversationItem> {

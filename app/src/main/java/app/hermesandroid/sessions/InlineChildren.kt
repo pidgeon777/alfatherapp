@@ -179,7 +179,7 @@ internal fun LazyListScope.delegateChildren(row: SessionRow, drawer: DelegateDra
         if (item?.unread == true) UnreadDot()
         Text(label, Modifier.weight(1f), style = CType.callout, color = C.colors.text, maxLines = 2,
             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-        if (item != null) Phase(item.primary)
+        if (item != null) Phase(item)
     }
     if (item?.hasMarks == true) Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) { RowMarks(item) }
 }

@@ -62,6 +62,7 @@
     <string name="v3_ack">Received by server</string>
     <string name="v3_stream">Reply</string>
     <string name="v3_processing">Processing</string>
+    <string name="v3_tool_running">Tool running</string>
     <string name="v3_animate">Animate activity icons</string>
     <string name="v3_unread_row">Unread</string>
     <string name="v3_total">Total messages</string>
@@ -71,7 +72,8 @@
     <string name="v3_reading">Reading and other signals</string>
     <string name="v3_accepted">Receipt</string>
     <string name="v3_answer">Reply</string>
-    <string name="v3_guide_busy">Processing. A tool may be in use.</string>
+    <string name="v3_guide_busy">Processing. No more specific activity is reported.</string>
+    <string name="v3_guide_tool">Tool running. A call has started and has not yet finished.</string>
     <string name="v3_guide_stream">Writing. Reply text is arriving.</string>
     <string name="v3_guide_done">The reply is complete.</string>
     <string name="v3_guide_ready">No activity reported.</string>
@@ -82,7 +84,9 @@
     <string name="v3_guide_read">Unread. Look for the dot next to the title.</string>
     <string name="v3_guide_total">The number is the total message count, not the unread count.</string>
     <string name="v3_guide_path">Connected dots show stages, not messages. Delivery can refer to a later message than the current reply.</string>
-    <string name="v3_guide_filter">Filters only change the list. The envelope finds chats with an unread dot. Working includes processing and writing.</string>
+    <string name="v3_guide_filter">Filters only change the list. The envelope finds chats with an unread dot. Working includes processing, running tools and writing.</string>
+    <string name="v3_guide_search">Alternative views search titles and drafts locally, even when previews are hidden. Original also searches the server.</string>
+    <string name="v3_local_search">Local: titles and drafts</string>
     <string name="v3_guide_live">For other chats the server may only report activity, with a short delay.</string>
     <string name="v3_guide_empty">Draft with attachments but no text.</string>
     <string name="v3_guide_stt">Transcribing audio.</string>
@@ -97,8 +101,8 @@
     <string name="v3_by">By status</string>
     <string name="v3_tools">Tools</string>
     <string name="v3_profile">Profile</string>
-    <string name="v3_hide">Hide drafts</string>
-    <string name="v3_show">Show drafts</string>
+    <string name="v3_hide">Hide previews</string>
+    <string name="v3_show">Show previews</string>
     <string name="v3_lane">Lane</string>
     <string name="v3_hot">Activity</string>
     <string name="v3_prev">Previous activity</string>

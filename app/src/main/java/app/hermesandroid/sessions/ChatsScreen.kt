@@ -465,7 +465,7 @@ private fun SidebarRow(s: ChatsState, row: SessionRow, needsApproval: Boolean, o
                 signals.bot?.let { Text(it, style = CType.footnote.medium(), color = c.secondary, maxLines = 1) }
                 if (projected.hasMarks) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { RowMarks(projected) }
             }
-            Phase(projected.primary)
+            Phase(projected)
         }
         if(appearance.modelPhase || appearance.activityCount) Column(Modifier.padding(horizontal=22.dp)) { DrawerMetadata(row,appearance,signals) }
         }
@@ -597,9 +597,9 @@ private fun SearchField(s: ChatsState, profile: String, focusModifier: Modifier)
             Spacer(Modifier.width(8.dp))
         }
         Box(Modifier.weight(1f)) {
-            val hint = stringResource(R.string.chatsscreen_search_in, profile)
-            if (s.query.isEmpty()) Text(hint, style = CType.subheadline, color = c.secondary)
             val local = s.localSearch
+            val hint = if (local) stringResource(R.string.v3_local_search) else stringResource(R.string.chatsscreen_search_in, profile)
+            if (s.query.isEmpty()) Text(hint, style = CType.subheadline, color = c.secondary)
             BasicTextField(s.query, { if (local == s.localSearch) s.onQueryChange(it) }, singleLine = true, textStyle = CType.subheadline.copy(color = c.text), cursorBrush = SolidColor(c.accent), modifier = focusModifier.fillMaxWidth().semantics { contentDescription = hint })
         }
         if (s.query.isNotEmpty()) Box(Modifier.size(48.dp).pressable(label = stringResource(R.string.chatsscreen_clear)) { s.onQueryChange("") }, contentAlignment = Alignment.Center) {

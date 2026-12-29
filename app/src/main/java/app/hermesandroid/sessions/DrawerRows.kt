@@ -63,7 +63,7 @@ internal data class DrawerSignals(val approval: Boolean=false,val unread: Boolea
 @Composable private fun currentLabel(signals: DrawerSignals): String? = when {
     signals.phase == null -> null
     signals.item?.primary == Stage.Stream -> stringResource(R.string.v3_stream)
-    signals.item?.primary == Stage.Busy -> stringResource(R.string.v3_processing)
+    signals.item?.primary == Stage.Busy -> stringResource(signals.item.primaryLabel)
     else -> phaseLabel(signals.phase)
 }
 
@@ -71,7 +71,7 @@ internal data class DrawerSignals(val approval: Boolean=false,val unread: Boolea
     val c=C.colors
     val item = signals.item
     if (item != null) {
-        Phase(item.primary)
+        Phase(item)
         RowMarks(item)
     } else {
         if (signals.approval) Icon(AF.VerifiedUser,stringResource(R.string.v3_approve),Modifier.size(18.dp),tint=c.attention)
@@ -81,7 +81,7 @@ internal data class DrawerSignals(val approval: Boolean=false,val unread: Boolea
     if (layout == DrawerLayout.Radar) {
         Note(stringResource(if (signals.unread) R.string.drawer_unread else R.string.drawer_read),if(signals.unread) c.attention else c.secondary)
         if (showPhase) {
-            val label = if (item?.primary == Stage.Busy) stringResource(R.string.drawer_working) else currentLabel(signals)
+            val label = if (item?.primary == Stage.Busy && !item.toolRunning) stringResource(R.string.drawer_working) else currentLabel(signals)
             label?.let { Note(it, layout.tint) }
         }
     }

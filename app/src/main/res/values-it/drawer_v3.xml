@@ -62,6 +62,7 @@
     <string name="v3_ack">Ricevuto dal server</string>
     <string name="v3_stream">Sta scrivendo</string>
     <string name="v3_processing">Sta elaborando</string>
+    <string name="v3_tool_running">Strumento in esecuzione</string>
     <string name="v3_animate">Anima le icone di attività</string>
     <string name="v3_unread_row">Non letta</string>
     <string name="v3_total">Messaggi totali</string>
@@ -71,7 +72,8 @@
     <string name="v3_reading">Lettura e altri segnali</string>
     <string name="v3_accepted">Ricezione</string>
     <string name="v3_answer">Risposta</string>
-    <string name="v3_guide_busy">Sta elaborando. Può anche usare uno strumento.</string>
+    <string name="v3_guide_busy">Sta elaborando. Non ci sono indicazioni più precise sull’attività.</string>
+    <string name="v3_guide_tool">Strumento in esecuzione. Una chiamata è iniziata e non è ancora terminata.</string>
     <string name="v3_guide_stream">Sta scrivendo. Arriva il testo della risposta.</string>
     <string name="v3_guide_done">Risposta conclusa.</string>
     <string name="v3_guide_ready">Nessuna attività segnalata.</string>
@@ -82,7 +84,9 @@
     <string name="v3_guide_read">Non letta. Il pallino è accanto al titolo.</string>
     <string name="v3_guide_total">Il numero è il totale dei messaggi, non quelli da leggere.</string>
     <string name="v3_guide_path">I nodi collegati indicano le fasi, non i messaggi. L’invio può riguardare un messaggio successivo alla risposta in corso.</string>
-    <string name="v3_guide_filter">I filtri cambiano solo l’elenco. La busta trova le chat col pallino. «Al lavoro» include elaborazione e scrittura.</string>
+    <string name="v3_guide_filter">I filtri cambiano solo l’elenco. La busta trova le chat col pallino. «Al lavoro» include elaborazione, uso di strumenti e scrittura.</string>
+    <string name="v3_guide_search">Nelle viste alternative la ricerca è locale: trova titoli e bozze anche se nascondi le anteprime. In Originale cerca anche sul server.</string>
+    <string name="v3_local_search">Ricerca locale: titoli e bozze</string>
     <string name="v3_guide_live">Per le altre chat il server può segnalare solo che sono attive, con un breve ritardo.</string>
     <string name="v3_guide_empty">Bozza senza testo, con allegati.</string>
     <string name="v3_guide_stt">Audio in trascrizione.</string>
@@ -97,8 +101,8 @@
     <string name="v3_by">Per stato</string>
     <string name="v3_tools">Strumenti</string>
     <string name="v3_profile">Profilo</string>
-    <string name="v3_hide">Nascondi bozze</string>
-    <string name="v3_show">Mostra bozze</string>
+    <string name="v3_hide">Nascondi anteprime</string>
+    <string name="v3_show">Mostra anteprime</string>
     <string name="v3_lane">Corsia</string>
     <string name="v3_hot">Attività</string>
     <string name="v3_prev">Attività precedenti</string>

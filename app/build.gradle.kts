@@ -38,8 +38,8 @@ android {
         applicationId = "app.allfather"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.1.1"
+        versionCode = 4
+        versionName = "1.1.2"
         listOf("FCM_APP_ID", "FCM_API_KEY", "FCM_PROJECT_ID", "FCM_SENDER_ID").forEach { buildConfigField("String", it, "\"${firebase[it].orEmpty()}\"") }
     }
 

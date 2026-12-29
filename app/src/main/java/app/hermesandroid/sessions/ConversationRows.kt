@@ -129,7 +129,12 @@ internal val LocalReceiptDisplay = staticCompositionLocalOf<ReceiptDisplay> { er
 
 internal val ConversationItem.hasMarks get() = row.pinned || star || approval || showUncertainty || delivery != null
 
-@Composable internal fun Phase(stage: Stage, verbose: Boolean = false, always: Boolean = false, size: Int = 19, animate: Boolean = true) {
+@Composable internal fun Phase(item: ConversationItem, verbose: Boolean = false, always: Boolean = false, size: Int = 19, animate: Boolean = true) {
+    Phase(item.primary, verbose, always, size, animate, item.toolRunning)
+}
+
+@Composable internal fun Phase(stage: Stage, verbose: Boolean = false, always: Boolean = false, size: Int = 19,
+    animate: Boolean = true, toolRunning: Boolean = false) {
     if (!always && stage == Stage.Ready) return
     val tint = stageColor(stage)
     val icon = when (stage) {
@@ -138,12 +143,12 @@ internal val ConversationItem.hasMarks get() = row.pinned || star || approval ||
         Stage.Failed -> AF.Error
         Stage.Ack -> AF.Check
         Stage.Stream -> AF.Sync
-        Stage.Busy -> AF.MoreHoriz
+        Stage.Busy -> if (toolRunning) AF.Wrench else AF.MoreHoriz
         Stage.Done -> AF.CheckCircle
         Stage.Stopped -> AF.Stop
         Stage.Ready -> AF.ChatBubbleOutline
     }
-    val label = stringResource(stage.label)
+    val label = stringResource(if (toolRunning) R.string.v3_tool_running else stage.label)
     var modifier = Modifier.size(size.dp)
     val writing = stage == Stage.Stream
     if (animate && (writing || stage == Stage.Busy) && LocalActivityMotion.current && !reducedMotion()) {
@@ -183,7 +188,8 @@ internal val ConversationItem.hasMarks get() = row.pinned || star || approval ||
     }
 }
 
-@Composable private fun Path(stage: Stage) {
+@Composable private fun Path(item: ConversationItem) {
+    val stage = item.primary
     val step = when (stage) {
         Stage.Ready -> -1
         Stage.Waiting -> 0
@@ -204,10 +210,10 @@ internal val ConversationItem.hasMarks get() = row.pinned || star || approval ||
                         }))
                     }
                 }
-                if (step == i) Phase(stage) else Box(Modifier.size(7.dp).background(if (i < step) mint else C.colors.tertiary, CircleShape))
+                if (step == i) Phase(item) else Box(Modifier.size(7.dp).background(if (i < step) mint else C.colors.tertiary, CircleShape))
             }
         }
-        Caption(stringResource(stage.label), Modifier.weight(1.9f).clearAndSetSemantics {}, stageColor(stage), 12, 3)
+        Caption(stringResource(item.primaryLabel), Modifier.weight(1.9f).clearAndSetSemantics {}, stageColor(stage), 12, 3)
     }
 }
 
@@ -227,7 +233,7 @@ internal val ConversationItem.hasMarks get() = row.pinned || star || approval ||
                     field == Field.Files && local.draft != null -> Caption(local.files.toString(), color = sky)
                     field == Field.Voice && (local.recording || local.transcribing > 0) -> Wrap { Voice(local, false) }
                     field == Field.Context && local.compressions > 0 -> Mark(AF.CloseFullscreen, R.string.v3_zip, C.colors.voice, false)
-                    field == Field.Send -> Phase(item.primary, always = !item.approval)
+                    field == Field.Send -> Phase(item, always = !item.approval)
                     else -> Caption("–")
                 }
             }
@@ -249,8 +255,8 @@ internal val ConversationItem.hasMarks get() = row.pinned || star || approval ||
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                 when (view) {
                     ConversationView.Avatar -> Box(Modifier.size(44.dp).background(stageColor(stage).copy(alpha = .14f), CircleShape),
-                        contentAlignment = Alignment.Center) { Phase(stage, always = !item.approval, size = 24) }
-                    ConversationView.Groups -> Phase(stage, always = !item.approval, size = 21)
+                        contentAlignment = Alignment.Center) { Phase(item, always = !item.approval, size = 24) }
+                    ConversationView.Groups -> Phase(item, always = !item.approval, size = 21)
                     ConversationView.Lane -> if (o.time || o.messages) Column(Modifier.width(88.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Receipt(item, o); Total(item, o)
                     }
@@ -261,7 +267,7 @@ internal val ConversationItem.hasMarks get() = row.pinned || star || approval ||
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         Name(item, Modifier.weight(1f), signals.bot)
                         when (view) {
-                            ConversationView.Compact -> Box(Modifier.widthIn(max = 132.dp)) { Wrap { Preparation(local); Phase(stage) } }
+                            ConversationView.Compact -> Box(Modifier.widthIn(max = 132.dp)) { Wrap { Preparation(local); Phase(item) } }
                             ConversationView.DoubleRow, ConversationView.Draft, ConversationView.Groups -> Receipt(item, o, Modifier.widthIn(max = 128.dp))
                             ConversationView.Avatar, ConversationView.Path, ConversationView.Quick -> Total(item, o, Modifier.widthIn(max = 102.dp))
                             ConversationView.Detail -> Model(item, o, Modifier.widthIn(max = 114.dp))
@@ -271,14 +277,14 @@ internal val ConversationItem.hasMarks get() = row.pinned || star || approval ||
                     when (view) {
                         ConversationView.Compact -> Wrap { Model(item, o); Total(item, o); Receipt(item, o) }
                         ConversationView.DoubleRow -> {
-                            Wrap { Model(item, o); Total(item, o); Phase(stage, verbose = true) }
+                            Wrap { Model(item, o); Total(item, o); Phase(item, verbose = true) }
                             Wrap { Preparation(local, true) }
                         }
                         ConversationView.Register -> Register(item, o)
                         ConversationView.Avatar -> {
                             Wrap { Model(item, o); Receipt(item, o) }
                             Wrap {
-                                if (stage != Stage.Ready) Caption(stringResource(stage.label), Modifier.clearAndSetSemantics {}, color = stageColor(stage))
+                                if (stage != Stage.Ready) Caption(stringResource(item.primaryLabel), Modifier.clearAndSetSemantics {}, color = stageColor(stage))
                                 Preparation(local)
                             }
                         }
@@ -289,22 +295,22 @@ internal val ConversationItem.hasMarks get() = row.pinned || star || approval ||
                         ConversationView.Path -> {
                             Wrap { Receipt(item, o); Model(item, o) }
                             Wrap { Preparation(local) }
-                            if (!item.approval || stage != Stage.Ready) Path(stage)
+                            if (!item.approval || stage != Stage.Ready) Path(item)
                         }
-                        ConversationView.Detail -> Wrap { Total(item, o); Receipt(item, o); Preparation(local); Phase(stage) }
+                        ConversationView.Detail -> Wrap { Total(item, o); Receipt(item, o); Preparation(local); Phase(item) }
                         ConversationView.Quick -> {
-                            Wrap { Preparation(local, true); Phase(stage, verbose = true) }
+                            Wrap { Preparation(local, true); Phase(item, verbose = true) }
                             Wrap { Receipt(item, o); Model(item, o) }
                         }
                         ConversationView.Draft -> {
                             Preview(local, o.hideDraft)
-                            Wrap { Model(item, o); Total(item, o); Preparation(local, draft = false); Phase(stage, verbose = true) }
+                            Wrap { Model(item, o); Total(item, o); Preparation(local, draft = false); Phase(item, verbose = true) }
                         }
                         ConversationView.Lane -> Wrap { Model(item, o); Preparation(local) }
                         ConversationView.Classic -> Unit
                     }
                 }
-                if (view == ConversationView.Lane) Phase(stage, always = !item.approval)
+                if (view == ConversationView.Lane) Phase(item, always = !item.approval)
                 if (view == ConversationView.Detail) IconButton(onClick = toggle, modifier = Modifier.size(48.dp)) {
                     Icon(AF.ExpandMore, stringResource(if (expanded) R.string.drawer_close_detail else R.string.drawer_detail),
                         Modifier.rotate(if (expanded) 180f else 0f), tint = mint)
@@ -315,7 +321,7 @@ internal val ConversationItem.hasMarks get() = row.pinned || star || approval ||
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Preview(local, o.hideDraft)
             Wrap { Preparation(local, true, draft = false) }
-            if (stage != Stage.Ready) Caption(stringResource(stage.label), color = stageColor(stage), lines = 2)
+            if (stage != Stage.Ready) Caption(stringResource(item.primaryLabel), color = stageColor(stage), lines = 2)
         }
         HorizontalDivider(color = c.tertiary.copy(alpha = .2f))
     }
@@ -336,6 +342,7 @@ internal val ConversationItem.hasMarks get() = row.pinned || star || approval ||
 @Composable internal fun SignalLegend() {
     LegendTitle(R.string.v3_hot)
     LegendLine(R.string.v3_guide_busy) { Phase(Stage.Busy, animate = false) }
+    LegendLine(R.string.v3_guide_tool) { Phase(Stage.Busy, animate = false, toolRunning = true) }
     LegendLine(R.string.v3_guide_stream) { Phase(Stage.Stream, animate = false) }
     LegendLine(R.string.v3_guide_done) { Phase(Stage.Done) }
     LegendLine(R.string.v3_stop) { Phase(Stage.Stopped) }
@@ -360,12 +367,13 @@ internal val ConversationItem.hasMarks get() = row.pinned || star || approval ||
     LegendLine(R.string.v3_guide_stt) { Icon(AF.GraphicEq, null, tint = sky) }
     LegendLine(R.string.v3_guide_zip) { Icon(AF.CloseFullscreen, null, tint = C.colors.voice) }
     Caption(stringResource(R.string.v3_guide_filter), Modifier.padding(vertical = 8.dp), lines = Int.MAX_VALUE)
+    LegendLine(R.string.v3_guide_search) { Icon(AF.Search, null, tint = C.colors.text) }
     Caption(stringResource(R.string.v3_help), lines = Int.MAX_VALUE)
 }
 
 @Composable internal fun ActivityCard(item: ConversationItem, o: ConversationOptions, modifier: Modifier) {
     Column(modifier.background(C.colors.raised, RoundedCornerShape(10.dp)).padding(9.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) { Name(item, Modifier.weight(1f)); Phase(item.primary, animate = false) }
+        Row(verticalAlignment = Alignment.CenterVertically) { Name(item, Modifier.weight(1f)); Phase(item, animate = false) }
         Wrap { Model(item, o); Total(item, o); Receipt(item, o); Preparation(item.local) }
     }
 }

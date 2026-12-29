@@ -1051,7 +1051,7 @@ class ChatState(val graph: AppGraph, private val context: Context) {
                 replyCursor.reset(); publishedFinalKey = null; turnHadText = false; current = -1
             }
             if (confirmed) requestBinding()?.let { binding ->
-                graph.chats.confirmedRuntime(binding.profile, stored, resumedRuntime, epoch, running,
+                graph.chats.confirmedRuntime(binding.profile, stored, resumedRuntime, epoch, r.bool("running"),
                     replyCursor.interruptedIdentity, replyCursor.interruptedOffset)
                 if (running) graph.chats.attachedTurn(binding)?.let { turn ->
                     // A push on this socket can precede the resume response.

@@ -730,7 +730,12 @@ class DrawerSurfaceTest {
     }
 
     @Test @Config(qualifiers = "it-rIT-w360dp-h800dp-mdpi")
-    fun signal26EveryItalianLayoutShowsOneLiveSlotBesideIndependentMarks() {
+    fun signal26EveryItalianLayoutShowsOneLiveSlotBesideIndependentMarks() = italianRows(false)
+
+    @Test @Config(qualifiers = "it-rIT-w360dp-h800dp-mdpi")
+    fun live28EveryItalianLayoutDistinguishesToolFromWorkAndText() = italianRows(true)
+
+    private fun italianRows(legacyCall: Boolean) {
         show { Box(Modifier.width(320.dp)) { Sidebar(graph) {} } }
         val chats = graph.chats
         val row = stored.copy(pinned = true, messageCount = 37)
@@ -750,9 +755,9 @@ class DrawerSurfaceTest {
             for (layout in if (view == ConversationView.Classic) DrawerLayout.entries else listOf(DrawerLayout.Original)) {
                 graph.store.drawerAppearance = DrawerAppearance(layout, true, true)
                 val context = "$name/$layout"
-                fun checkRow(writing: Boolean) {
+                fun checkRow(writing: Boolean, tool: Boolean = false) {
                     settle(10)
-                    val expected = if (writing) "Sta scrivendo" else "Sta elaborando"
+                    val expected = if (writing) "Sta scrivendo" else if (tool) "Strumento in esecuzione" else "Sta elaborando"
                     val motion = if (writing) "reply-rotation" else "work-pulse"
                     val rows = text(row.title).filter { !it.boundsInWindow.isEmpty && it.config.getOrNull(SemanticsActions.OnClick) != null }
                     assertEquals(context, if (view == ConversationView.Lane) 2 else 1, rows.size)
@@ -760,8 +765,10 @@ class DrawerSurfaceTest {
                         val labels = n.labels()
                         val required = listOf(expected, "Non letta", "Fissata", "Preferita", "In attesa di approvazione", "Ricevuto dal server")
                         if (required.any { k -> labels.count { it == k } != 1 } ||
-                            labels.count { it == "Sta scrivendo" || it == "Sta elaborando" } != 1)
+                            labels.count { it == "Sta scrivendo" || it == "Sta elaborando" || it == "Strumento in esecuzione" } != 1)
                             defects += "$context $expected: $labels"
+                        if (tool && n.config[SemanticsProperties.Text].any { it.text.contains("Sta elaborando") })
+                            defects += "$context stale processing caption"
                         if (view != ConversationView.Classic && ("Messaggi totali" !in labels ||
                                 n.config[SemanticsProperties.Text].none { it.text == "37" })) defects += "$context total"
                     }
@@ -769,12 +776,15 @@ class DrawerSurfaceTest {
                     assertEquals(Stage.Ack, phase())
                     assertTrue(text(other.title).none { expected in it.labels() || "Non letta" in it.labels() })
                 }
-                push("tool.start", """{"turn_id":"A","tool_id":"call-${view.id}-${layout.id}"}""")
+                val call = """{"turn_id":"A","tool_id":"call-${view.id}-${layout.id}"}"""
+                push(if (legacyCall) "tool_call" else "tool.start", call)
+                checkRow(false, tool = true)
+                push(if (legacyCall) "tool_result" else "tool.complete", call)
                 checkRow(false)
                 delta("A"); checkRow(true)
                 if (view == ConversationView.Classic) classic += layout.id
                 visited += name
-                println("SIGNAL26 $context")
+                if (legacyCall) println("LIVE28 $view/$layout") else println("SIGNAL26 $context")
             }
         }
         assertEquals(setOf("Originale", "Indicatori compatti", "Doppia riga", "Registro a colonne", "Avatar di stato",
@@ -785,6 +795,1274 @@ class DrawerSurfaceTest {
         finish("A"); settle()
         assertEquals(Stage.Ack, phase()); assertTrue(motionTags().isEmpty())
         assertTrue(text(row.title).all { "Conclusa" in it.labels() && "Ricevuto dal server" in it.labels() })
+    }
+
+    private fun assertActivity28(expected: String?, motion: Boolean = true) {
+        settle(6)
+        val rows = text(stored.title).filter { !it.boundsInWindow.isEmpty && it.config.getOrNull(SemanticsActions.OnClick) != null }
+        assertEquals("visible owner row", 1, rows.size)
+        val labels = rows.single().labels()
+        assertEquals(labels.toString(), listOfNotNull(expected), labels.filter { it in listOf("Reply", "Processing", "Tool running") })
+        assertEquals(if (!motion || expected == null) emptyList() else listOf(if (expected == "Reply") "reply-rotation" else "work-pulse"), motionTags())
+        assertTrue(labels.none { "private28" in it }); assertTrue(text("private28").isEmpty())
+    }
+
+    @Test fun bridge28CloseStartTurnFirst() = closeBridge28("tool.start", "tool.complete", false)
+    @Test fun bridge28CloseStartSubmissionFirst() = closeBridge28("tool.start", "tool.complete", true)
+    @Test fun bridge28CloseCallTurnFirst() = closeBridge28("tool_call", "tool_result", false)
+    @Test fun bridge28CloseCallSubmissionFirst() = closeBridge28("tool_call", "tool_result", true)
+
+    private fun checkBridge28(turn: SessionListLive.Turn, id: String?, send: String?, label: String) {
+        assertActivity28(label)
+        val chats = graph.chats
+        assertSame(turn, chats.currentTurn(stored))
+        assertEquals(id to send, turn.id to turn.submission)
+        assertEquals(label == "Tool running", turn.toolRunning)
+        val item = chats.drawerItem(stored, false)
+        assertEquals(if (label == "Reply") Stage.Stream else Stage.Busy, item.primary)
+        assertEquals(Stage.Ack, item.delivery); assertEquals(Stage.Ack, phase())
+        assertNull(chats.reception(stored))
+    }
+
+    private fun closeBridge28(start: String, result: String, reverse: Boolean) {
+        bind(); choose(ConversationView.Compact)
+        val chats = graph.chats
+        val first = if (reverse) """"submission_id":"sa"""" else """"turn_id":"A""""
+        val other = if (reverse) """"turn_id":"A"""" else """"submission_id":"sa""""
+        val conflict = if (reverse) """"turn_id":"B"""" else """"submission_id":"sb""""
+        fun tool(type: String, call: String, stamp: String) = push(type, """{$stamp,"tool_id":"$call"}""")
+        push("message.start", "{$first}")
+        val turn = requireNotNull(chats.currentTurn(stored))
+        chats.indicators.pending(destination(), "R", "sb")(Stage.Ack)
+        fun check(label: String) = checkBridge28(turn, if (reverse) null else "A", if (reverse) "sa" else null, label)
+        tool(start, "X", "$first,$other"); check("Tool running")
+        tool(result, "X", other); check("Processing")
+        tool(start, "X", first); check("Processing")
+
+        tool(start, "Y", "$first,$other"); tool(start, "Z", first)
+        tool(result, "Z", other) // Y's pair cannot close Z.
+        tool(result, "Y", other); check("Tool running")
+        tool(result, "Z", first); check("Processing")
+        tool(start, "W", "$first,$other")
+        tool(result, "W", "$first,$conflict"); tool(result, "W", conflict)
+        tool(result, "W", """$other,"profile_name":"helper"""")
+        tool(result, "W", """$other,"stored_session_id":"T"""")
+        push(result, """{$other,"tool_id":"W"}""", "R2")
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        live.event(app.hermesandroid.net.HermesEvent(result, "R", Json.parseToJsonElement(
+            """{$other,"tool_id":"W"}""").jsonObject), graph.profile, epoch = turn.epoch + 1)
+        check("Tool running"); tool(result, "W", other); check("Processing")
+        tool(start, "lost", "$first,$other"); check("Tool running")
+        live.active(null, live.beginFetch(), graph.profile); assertActivity28(null)
+        push("session.info", """{"running":true}""")
+        tool(start, "lost", first); check("Processing")
+    }
+
+    @Test fun bridge28ResumeStartTurnFirst() = resumeBridge28("tool.start", "tool.complete", false)
+    @Test fun bridge28ResumeStartSubmissionFirst() = resumeBridge28("tool.start", "tool.complete", true)
+    @Test fun bridge28ResumeCallTurnFirst() = resumeBridge28("tool_call", "tool_result", false)
+    @Test fun bridge28ResumeCallSubmissionFirst() = resumeBridge28("tool_call", "tool_result", true)
+
+    private fun resumeBridge28(start: String, result: String, reverse: Boolean) {
+        bind(); choose(ConversationView.Compact)
+        val chats = graph.chats
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        val early = if (reverse) """"submission_id":"sa"""" else """"turn_id":"A""""
+        val first = if (reverse) """"turn_id":"A"""" else """"submission_id":"sa""""
+        val foreign = if (reverse) """"submission_id":"other"""" else """"turn_id":"other""""
+        fun tool(type: String, call: String, stamp: String) = push(type, """{$stamp,"tool_id":"$call"}""")
+        live.confirm("R", "S", true)
+        tool(result, "X", early); assertNull(live.turn("S")); assertActivity28("Processing")
+        push("message.start", "{$first}")
+        val turn = requireNotNull(live.turn("S"))
+        chats.indicators.pending(destination(), "R", "sb")(Stage.Ack)
+        tool(result, "Y", early); tool(result, "Z", foreign)
+        checkBridge28(turn, if (reverse) "A" else null, if (reverse) null else "sa", "Processing")
+        push("message.start", "{$first,$early}")
+        fun check(label: String) = checkBridge28(turn, "A", "sa", label)
+        tool(start, "X", early); check("Processing")
+        delta("A"); tool(start, "Y", first); tool(start, "X", first); check("Reply")
+        tool(start, "Z", "$first,$foreign"); check("Reply")
+        tool(start, "Z", first); check("Tool running")
+        tool(result, "Z", "$first,$foreign"); check("Tool running")
+        tool(result, "Z", early); check("Processing")
+        finish("A"); assertEquals(Stage.Ack, phase()); assertNotNull(chats.reception(stored))
+        push("message.start", """{"turn_id":"B","submission_id":"sb"}""")
+        tool(start, "X", """"turn_id":"B""""); tool(result, "X", early); assertActivity28("Tool running")
+        tool(result, "X", """"submission_id":"sb""""); assertActivity28("Processing")
+    }
+
+    @Test fun progress28EnrichStartTurnFirst() = toolProgress28(Progress28.Enrich, "tool.start", "tool.complete", false)
+    @Test fun progress28EnrichStartSubmissionFirst() = toolProgress28(Progress28.Enrich, "tool.start", "tool.complete", true)
+    @Test fun progress28EnrichCallTurnFirst() = toolProgress28(Progress28.Enrich, "tool_call", "tool_result", false)
+    @Test fun progress28EnrichCallSubmissionFirst() = toolProgress28(Progress28.Enrich, "tool_call", "tool_result", true)
+    @Test fun progress28ResumeStartTurnFirst() = toolProgress28(Progress28.Resume, "tool.start", "tool.complete", false)
+    @Test fun progress28ResumeStartSubmissionFirst() = toolProgress28(Progress28.Resume, "tool.start", "tool.complete", true)
+    @Test fun progress28ResumeCallTurnFirst() = toolProgress28(Progress28.Resume, "tool_call", "tool_result", false)
+    @Test fun progress28ResumeCallSubmissionFirst() = toolProgress28(Progress28.Resume, "tool_call", "tool_result", true)
+    @Test fun progress28DeferredStartTurnFirst() = toolProgress28(Progress28.Deferred, "tool.start", "tool.complete", false)
+    @Test fun progress28DeferredStartSubmissionFirst() = toolProgress28(Progress28.Deferred, "tool.start", "tool.complete", true)
+    @Test fun progress28DeferredCallTurnFirst() = toolProgress28(Progress28.Deferred, "tool_call", "tool_result", false)
+    @Test fun progress28DeferredCallSubmissionFirst() = toolProgress28(Progress28.Deferred, "tool_call", "tool_result", true)
+
+    private enum class Progress28 { Enrich, Resume, Deferred }
+
+    private fun toolProgress28(scenario: Progress28, start: String, result: String, reverse: Boolean) {
+        bind(); choose(ConversationView.Compact)
+        val chats = graph.chats
+        val first = if (reverse) """"submission_id":"sa"""" else """"turn_id":"A""""
+        val second = if (reverse) """"turn_id":"A"""" else """"submission_id":"sa""""
+        val pair = "$first,$second"
+        fun tool(kind: String, call: String, stamp: String) = push(kind, """{$stamp,"tool_id":"$call"}""")
+        val resume = scenario == Progress28.Resume
+        if (resume) {
+            val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+            live.confirm("R", "S", true)
+            tool(result, "X", first); tool(result, "X", pair)
+            assertNull(chats.currentTurn(stored)); assertNull(chats.reception(stored)); assertActivity28("Processing")
+        }
+        val known = if (resume) second else first
+        val missing = if (resume) first else second
+        push("message.start", "{$known}")
+        val turn = requireNotNull(chats.currentTurn(stored))
+        chats.indicators.pending(destination(), "R", "sb")(Stage.Ack)
+        fun check(label: String, full: Boolean = false) {
+            checkBridge28(turn, if (full || reverse == resume) "A" else null, if (full || reverse != resume) "sa" else null, label)
+            assertFalse(chats.indicators.ownsOutput(graph.profile, "S", turn))
+        }
+        check("Processing")
+        when (scenario) {
+            Progress28.Enrich -> {
+                tool(start, "X", first); check("Tool running")
+                tool(start, "X", pair); check("Tool running")
+                tool(result, "X", second); check("Processing")
+                // A contradictory duplicate must not replace the first attested pair.
+                val wrong = if (reverse) """"turn_id":"other"""" else """"submission_id":"other""""
+                tool(start, "Y", pair); tool(start, "Y", "$first,$wrong"); tool(result, "Y", wrong); check("Tool running")
+                tool(start, "Z", first); tool(result, "Z", second)
+                tool(result, "Y", second); check("Tool running")
+                tool(start, "Z", pair); check("Processing")
+            }
+            Progress28.Resume -> {
+                tool(start, "X", second); check("Processing")
+                // The same partial -> pair progression after reconstruction, in both event orders.
+                tool(result, "Y", first); tool(result, "Y", pair); tool(start, "Y", second); check("Processing")
+                tool(result, "Z", first); tool(start, "Z", pair); check("Processing")
+                tool(result, "W", first); tool(start, "W", second); check("Tool running")
+                tool(start, "W", pair); check("Processing")
+            }
+            Progress28.Deferred -> {
+                tool(start, "X", second); check("Processing")
+                tool(start, "X", first); check("Tool running")
+                push("message.start", "{$pair}"); check("Tool running", full = true)
+                tool(result, "X", second); check("Processing", full = true)
+            }
+        }
+        val full = scenario == Progress28.Deferred
+        tool(start, "text", known); check("Tool running", full)
+        push("message.delta", """{$known,"text":"reply"}"""); check("Reply", full)
+        tool(start, "text", pair); tool(result, "text", missing); tool(start, "X", known); check("Reply", full)
+        push("message.start", "{$pair}"); check("Reply", full = true)
+        tool(start, "X", missing); check("Reply", full = true)
+        finish("A"); assertEquals(Stage.Ack, phase()); assertActivity28(null)
+        val receipt = chats.reception(stored); assertNotNull(receipt)
+        push("message.start", """{"turn_id":"B","submission_id":"sb"}""")
+        tool(start, "X", """"turn_id":"B""""); tool(result, "X", pair); assertActivity28("Tool running")
+        tool(result, "X", """"submission_id":"sb""""); assertActivity28("Processing")
+        assertEquals(receipt, chats.reception(stored))
+    }
+
+    @Test fun state28AttachStartTurnFirst() = toolState28("tool.start", "tool.complete", reverse = false, late = false)
+    @Test fun state28AttachStartSubmissionFirst() = toolState28("tool.start", "tool.complete", reverse = true, late = false)
+    @Test fun state28AttachCallTurnFirst() = toolState28("tool_call", "tool_result", reverse = false, late = false)
+    @Test fun state28AttachCallSubmissionFirst() = toolState28("tool_call", "tool_result", reverse = true, late = false)
+    @Test fun state28LateStartTurnFirst() = toolState28("tool.start", "tool.complete", reverse = false, late = true)
+    @Test fun state28LateStartSubmissionFirst() = toolState28("tool.start", "tool.complete", reverse = true, late = true)
+    @Test fun state28LateCallTurnFirst() = toolState28("tool_call", "tool_result", reverse = false, late = true)
+    @Test fun state28LateCallSubmissionFirst() = toolState28("tool_call", "tool_result", reverse = true, late = true)
+
+    private fun toolState28(start: String, result: String, reverse: Boolean, late: Boolean) {
+        bind(); choose(ConversationView.Compact)
+        val chats = graph.chats
+        fun known(id: String) = if (reverse) """"submission_id":"s${id.lowercase()}"""" else """"turn_id":"$id""""
+        fun local(id: String) = if (reverse) """"turn_id":"$id"""" else """"submission_id":"s${id.lowercase()}""""
+        fun tool(type: String, call: String, stamp: String) = push(type, """{$stamp,"tool_id":"$call"}""")
+        push("message.start", "{${known("A")}}")
+        if (late) {
+            tool(start, "X", "${known("A")},${local("A")}")
+            assertActivity28("Tool running"); assertNull(chats.reception(stored))
+            val first = requireNotNull(chats.currentTurn(stored))
+            assertEquals(if (reverse) null to "sa" else "A" to null, first.id to first.submission)
+            push("message.complete", """{${known("A")},"completion_id":"cA"}""")
+            assertActivity28(null); assertNotNull(chats.reception(stored))
+            push("message.start", "{${known("B")}}")
+        }
+        val receipt = chats.reception(stored)
+        val turn = requireNotNull(chats.currentTurn(stored))
+        chats.indicators.pending(destination(), "R", "queued")(Stage.Ack)
+        val id = if (late) "B" else "A"
+        val call = if (late) "Y" else "X"
+        val pair = "${known(id)},${local(id)}"
+        fun check(label: String) {
+            assertActivity28(label)
+            assertSame(turn, chats.currentTurn(stored))
+            assertEquals(if (reverse) null to "s${id.lowercase()}" else id to null, turn.id to turn.submission)
+            assertEquals(label == "Tool running", turn.toolRunning)
+            assertFalse(chats.indicators.ownsOutput(graph.profile, "S", turn))
+            assertEquals(Stage.Ack, chats.drawerItem(stored, false).delivery); assertEquals(Stage.Ack, phase())
+            assertEquals(receipt, chats.reception(stored))
+        }
+        if (!late) {
+            assertNull(receipt)
+            tool(start, call, local(id)); check("Processing")
+        }
+        tool(start, call, pair); check("Tool running")
+        if (late) {
+            push("reasoning.delta", "{${local("A")}}"); check("Tool running")
+            push("thinking.delta", "{${known(id)},${local("A")}}")
+            push("message.reasoning", "{${local("A")}}")
+            push("reasoning.available", "{${local("A")}}"); check("Tool running")
+        }
+        tool(result, call, local(id)); check("Processing")
+        tool(start, call, pair); check("Processing")
+
+        if (late) {
+            // Only the paired call can recognize this local ID, not its sibling.
+            tool(start, "paired", pair); tool(start, "sibling", known(id))
+            push("message.reasoning.delta", "{${local(id)}}"); check("Tool running")
+            tool(result, "sibling", known(id)); check("Processing")
+        } else {
+            tool(start, "early", local(id)); tool(result, "early", local(id))
+            tool(start, "early", pair); check("Processing")
+            tool(start, "before", local(id))
+            push("message.delta", """{${known(id)},"text":"reply"}""")
+            tool(start, "before", pair); check("Reply")
+        }
+        // A newly attributable start interrupts even live text. A replay cannot.
+        push("message.delta", """{${known(id)},"text":"more"}""")
+        tool(start, "fresh", local(id)); check("Reply")
+        tool(start, "fresh", pair); check("Tool running")
+        push("reasoning.delta", "{${known(id)}}"); check("Processing")
+        tool(start, "fresh", pair); check("Processing")
+    }
+
+    @Test fun owner28AttestStartTurnFirst() = toolOwner28(Owner28.Attest, "tool.start", "tool.complete", false)
+    @Test fun owner28AttestStartSubmissionFirst() = toolOwner28(Owner28.Attest, "tool.start", "tool.complete", true)
+    @Test fun owner28AttestCallTurnFirst() = toolOwner28(Owner28.Attest, "tool_call", "tool_result", false)
+    @Test fun owner28AttestCallSubmissionFirst() = toolOwner28(Owner28.Attest, "tool_call", "tool_result", true)
+    @Test fun owner28EarlyStartTurnFirst() = toolOwner28(Owner28.Early, "tool.start", "tool.complete", false)
+    @Test fun owner28EarlyStartSubmissionFirst() = toolOwner28(Owner28.Early, "tool.start", "tool.complete", true)
+    @Test fun owner28EarlyCallTurnFirst() = toolOwner28(Owner28.Early, "tool_call", "tool_result", false)
+    @Test fun owner28EarlyCallSubmissionFirst() = toolOwner28(Owner28.Early, "tool_call", "tool_result", true)
+    @Test fun owner28RosterStartTurnFirst() = toolOwner28(Owner28.Roster, "tool.start", "tool.complete", false)
+    @Test fun owner28RosterStartSubmissionFirst() = toolOwner28(Owner28.Roster, "tool.start", "tool.complete", true)
+    @Test fun owner28RosterCallTurnFirst() = toolOwner28(Owner28.Roster, "tool_call", "tool_result", false)
+    @Test fun owner28RosterCallSubmissionFirst() = toolOwner28(Owner28.Roster, "tool_call", "tool_result", true)
+
+    private enum class Owner28 { Attest, Early, Roster }
+
+    private fun toolOwner28(scenario: Owner28, start: String, result: String, reverse: Boolean) {
+        // The ordinary active list is the only initial binding. No resume, even an empty one.
+        show { Sidebar(graph) {} }
+        val chats = graph.chats
+        chats.sessions += stored; choose(ConversationView.Compact)
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        fun row(runtime: String, status: String, sid: String = "S") =
+            """{"id":"$runtime","session_key":"$sid","status":"$status"}"""
+        fun snapshot(vararg rows: String) = live.active(Json.parseToJsonElement(
+            """{"sessions":[${rows.joinToString()}]}"""), live.beginFetch(), graph.profile)
+        val owner = row("R", "working")
+        val waiting = row("R2", "waiting")
+        fun known(id: String) = if (reverse) """"submission_id":"s$id"""" else """"turn_id":"$id""""
+        val first = if (reverse) """"submission_id":"sa"""" else """"turn_id":"A""""
+        val other = if (reverse) """"turn_id":"A"""" else """"submission_id":"sa""""
+        val pair = "$first,$other"
+        fun tool(type: String, call: String, stamp: String = first, runtime: String = "R") =
+            push(type, """{$stamp,"tool_id":"$call"}""", runtime)
+        snapshot(owner)
+        assertEquals("S", live.stored("R")); assertNull(live.turn("S"))
+        if (scenario == Owner28.Early) {
+            tool(result, "rebound"); snapshot(row("R", "working", "T")); snapshot(owner, waiting)
+            tool(result, "sibling", runtime = "R2")
+            tool(result, "scope", """$first,"profile_name":"helper"""")
+            tool(result, "sid", """$first,"session_key":"T"""")
+            tool(result, "different", known("D"))
+            live.event(app.hermesandroid.net.HermesEvent(result, "R", Json.parseToJsonElement(
+                """{$first,"tool_id":"epoch"}""").jsonObject), graph.profile, epoch = graph.connectedEpoch + 1)
+            tool(result, "partial", other)
+            snapshot(owner); tool(result, "across"); snapshot(owner)
+            tool(result, "X")
+            assertNull(chats.currentTurn(stored)); assertNull(chats.reception(stored))
+            assertActivity28("Processing"); assertEquals(Stage.Busy, phase())
+        }
+        push("message.start", "{$first}")
+        val turn = requireNotNull(chats.currentTurn(stored))
+        chats.indicators.pending(destination(), "R", "queued")(Stage.Ack)
+        fun check(label: String, full: Boolean = false) {
+            checkBridge28(turn, if (full || !reverse) "A" else null, if (full || reverse) "sa" else null, label)
+            assertEquals("R", turn.runtime); assertFalse(chats.indicators.ownsOutput(graph.profile, "S", turn))
+        }
+        check("Processing")
+        when (scenario) {
+            Owner28.Attest -> {
+                tool(start, "X", other); check("Processing")
+                push("message.start", "{$pair}"); check("Tool running", true) // No second tool start.
+                tool(result, "X", first); check("Processing", true)
+            }
+            Owner28.Early -> {
+                tool(start, "X"); check("Processing")
+                tool(start, "across"); check("Processing")
+                push("message.start", "{$pair}"); tool(start, "partial"); check("Processing", true)
+                for (id in listOf("different", "scope", "sid", "sibling", "epoch", "rebound")) {
+                    tool(start, id); check("Tool running", true)
+                    tool(result, id, other); check("Processing", true)
+                }
+            }
+            Owner28.Roster -> {
+                tool(start, "X"); check("Tool running")
+                snapshot(waiting, owner); snapshot(owner); check("Tool running")
+                snapshot(owner, waiting); check("Tool running")
+                snapshot(waiting, owner); check("Tool running")
+                tool(result, "X", runtime = "R2"); check("Tool running")
+                tool(result, "X"); check("Processing")
+                val sibling = row("R2", "running")
+                tool(start, "absent"); check("Tool running")
+                snapshot(sibling); check("Processing")
+                snapshot(owner); tool(start, "absent"); check("Processing")
+                tool(start, "paused"); check("Tool running")
+                snapshot(sibling, row("R", "waiting")); assertFalse(turn.toolRunning)
+                snapshot(waiting); assertEquals("waiting", chats.phase(stored)); assertActivity28(null)
+                snapshot(owner); tool(start, "paused"); check("Processing")
+                push("message.start", "{$pair}")
+            }
+        }
+        tool(start, "X", pair); check("Processing", true)
+        tool(start, "new", other); check("Tool running", true)
+        tool(result, "new"); check("Processing", true)
+        delta("A"); tool(start, "new", pair); check("Reply", true)
+        if (scenario == Owner28.Attest) {
+            // Only a still-live deferred start can interrupt older text upon attestation.
+            val k = known("C")
+            val missing = if (reverse) """"turn_id":"C"""" else """"submission_id":"sC""""
+            push("message.start", "{$k}")
+            val next = requireNotNull(chats.currentTurn(stored))
+            tool(start, "lost", missing); snapshot(row("R", "idle")); snapshot(owner)
+            tool(start, "reason", missing); push("reasoning.delta", "{$k}")
+            tool(start, "text", missing); push("message.delta", """{$k,"text":"reply"}""")
+            tool(start, "done", missing); tool(result, "done", k)
+            tool(start, "fresh", missing); assertActivity28("Reply")
+            val at = live.beginFetch()
+            push("message.start", "{$k,$missing}"); live.active(null, at, graph.profile)
+            checkBridge28(next, "C", "sC", "Tool running")
+            tool(result, "fresh", k); checkBridge28(next, "C", "sC", "Processing")
+            for (id in listOf("lost", "reason", "text", "done")) tool(start, id, k)
+            checkBridge28(next, "C", "sC", "Processing")
+            finish("C")
+        } else finish("A")
+        assertNull(chats.currentTurn(stored)); assertActivity28(null); assertEquals(Stage.Ack, phase())
+        val receipt = chats.reception(stored); assertNotNull(receipt)
+        push("message.start", """{"turn_id":"B","submission_id":"sb"}""")
+        tool(start, "X", """"turn_id":"B""""); tool(result, "X", pair); assertActivity28("Tool running")
+        tool(result, "X", """"submission_id":"sb""""); assertActivity28("Processing")
+        assertEquals(Stage.Ack, phase()); assertEquals(receipt, chats.reception(stored))
+    }
+
+    @Test fun flow28WakeStartTurnFirst() = beforeFlow28("tool.start", "tool.complete", reverse = false, wake = true)
+    @Test fun flow28WakeStartSubmissionFirst() = beforeFlow28("tool.start", "tool.complete", reverse = true, wake = true)
+    @Test fun flow28WakeCallTurnFirst() = beforeFlow28("tool_call", "tool_result", reverse = false, wake = true)
+    @Test fun flow28WakeCallSubmissionFirst() = beforeFlow28("tool_call", "tool_result", reverse = true, wake = true)
+    @Test fun flow28PairStartTurnFirst() = beforeFlow28("tool.start", "tool.complete", reverse = false, wake = false)
+    @Test fun flow28PairStartSubmissionFirst() = beforeFlow28("tool.start", "tool.complete", reverse = true, wake = false)
+    @Test fun flow28PairCallTurnFirst() = beforeFlow28("tool_call", "tool_result", reverse = false, wake = false)
+    @Test fun flow28PairCallSubmissionFirst() = beforeFlow28("tool_call", "tool_result", reverse = true, wake = false)
+    @Test fun flow28ReplayStartDelta() = replayFlow28("tool.start", "tool.complete", "message.delta")
+    @Test fun flow28ReplayStartToken() = replayFlow28("tool.start", "tool.complete", "message.token")
+    @Test fun flow28ReplayCallDelta() = replayFlow28("tool_call", "tool_result", "message.delta")
+    @Test fun flow28ReplayCallToken() = replayFlow28("tool_call", "tool_result", "message.token")
+
+    private fun flowSnapshot28(live: SessionListLive, status: String, sid: String = "S") {
+        live.active(Json.parseToJsonElement("""{"sessions":[{"id":"R","session_key":"$sid","status":"$status"}]}"""),
+            live.beginFetch(), graph.profile)
+    }
+
+    private fun flowList28(status: String): SessionListLive {
+        show { Sidebar(graph) {} }
+        graph.chats.sessions += stored; choose(ConversationView.Compact)
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(graph.chats) as SessionListLive
+        flowSnapshot28(live, status) // No session.info or confirmed resume.
+        assertActivity28(if (status == "waiting") null else "Processing")
+        assertEquals("S", live.stored("R")); assertNull(live.turn("S")); assertNull(graph.chats.reception(stored))
+        return live
+    }
+
+    private fun beforeFlow28(start: String, result: String, reverse: Boolean, wake: Boolean) {
+        val live = flowList28(if (wake) "waiting" else "working")
+        val chats = graph.chats
+        fun first(id: String) = if (reverse) """"submission_id":"s${id.lowercase()}"""" else """"turn_id":"$id""""
+        fun other(id: String) = if (reverse) """"turn_id":"$id"""" else """"submission_id":"s${id.lowercase()}""""
+        fun pair(id: String) = "${first(id)},${other(id)}"
+        fun tool(type: String, call: String, stamp: String) = push(type, """{$stamp,"tool_id":"$call"}""")
+        val known = if (wake) first("A") else other("A")
+        tool(start, "X", if (wake) first("A") else pair("A"))
+        assertActivity28("Processing"); assertEquals("working", chats.phase(stored)); assertNull(live.turn("S"))
+        tool(result, "X", first("A"))
+        assertActivity28("Processing"); assertNull(live.turn("S")); assertNull(chats.reception(stored))
+        push("message.start", "{$known}")
+        val turn = requireNotNull(live.turn("S"))
+        chats.indicators.pending(destination(), "R", "queued")(Stage.Ack)
+        fun check(label: String) {
+            checkBridge28(turn, if (wake != reverse) "A" else null, if (wake == reverse) "sa" else null, label)
+            assertFalse(chats.indicators.ownsOutput(graph.profile, "S", turn))
+        }
+        check("Processing")
+        tool(start, "X", known); check("Processing")
+        tool(start, "Y", known); check("Tool running")
+        tool(result, "X", pair("A")); check("Tool running")
+        tool(result, "Y", known); check("Processing")
+        push("message.start", "{${pair("A")}}")
+        tool(start, "X", other("A")); checkBridge28(turn, "A", "sa", "Processing")
+        finish("A"); assertActivity28(null); assertEquals(Stage.Ack, phase())
+        val receipt = chats.reception(stored); assertNotNull(receipt)
+
+        // Reverse the evidence order. Neither a former binding nor another epoch can close a call.
+        flowSnapshot28(live, "working")
+        tool(result, "rebound", pair("B"))
+        flowSnapshot28(live, "working", "T"); flowSnapshot28(live, "working")
+        live.event(app.hermesandroid.net.HermesEvent(result, "R", Json.parseToJsonElement(
+            """{${pair("B")},"tool_id":"epoch"}""").jsonObject), graph.profile, epoch = graph.connectedEpoch + 1)
+        tool(result, "early", first("B")); tool(start, "early", pair("B"))
+        tool(start, "X", pair("B")) // An ordinary observation alone isn't a resume fence.
+        tool(result, "sibling", first("B")) // No right to borrow X's pair.
+        assertActivity28("Processing"); assertNull(live.turn("S")); assertEquals(receipt, chats.reception(stored))
+        push("message.start", "{${other("B")}}")
+        val next = requireNotNull(live.turn("S"))
+        fun nextCheck(label: String) {
+            assertActivity28(label); assertSame(next, live.turn("S"))
+            assertEquals(if (reverse) "B" to null else null to "sb", next.id to next.submission)
+            assertEquals(Stage.Ack, chats.drawerItem(stored, false).delivery); assertEquals(receipt, chats.reception(stored))
+        }
+        nextCheck("Processing")
+        tool(start, "early", other("B")); nextCheck("Processing")
+        for (call in listOf("X", "sibling", "epoch", "rebound")) {
+            tool(start, call, other("B")); nextCheck("Tool running")
+            tool(result, call, other("B")); nextCheck("Processing")
+        }
+    }
+
+    private fun replayFlow28(start: String, result: String, output: String) {
+        val live = flowList28("working")
+        val chats = graph.chats
+        fun chunk(id: String, offset: Int, text: String, paired: Boolean) {
+            val extra = if (paired) ""","submission_id":"s${id.lowercase()}"""" else ""
+            push(output, """{"turn_id":"$id"$extra,"segment":0,"offset":$offset,"text":"$text"}""")
+        }
+        fun tool(kind: String, send: String) = push(kind, """{"submission_id":"$send","tool_id":"X"}""")
+        startTurn("A")
+        val turn = requireNotNull(live.turn("S"))
+        chats.indicators.pending(destination(), "R", "queued")(Stage.Ack)
+        fun check(label: String, send: String?, end: Long) {
+            checkBridge28(turn, "A", send, label)
+            assertEquals(label == "Reply", chats.isStreaming(stored)); assertEquals(end, turn.offsets.end)
+            assertFalse(chats.indicators.ownsOutput(graph.profile, "S", turn))
+        }
+        chunk("A", 0, "abc", false); check("Reply", null, 3L)
+        tool(start, "sa"); check("Reply", null, 3L)
+        val at = live.beginFetch()
+        chunk("A", 0, "abc", true); check("Tool running", "sa", 3L)
+        live.active(null, at, graph.profile); check("Tool running", "sa", 3L)
+        push("message.start", """{"turn_id":"A","submission_id":"sa"}""")
+        chunk("A", 0, "abc", true); check("Tool running", "sa", 3L)
+        chunk("A", 1, "bcd", true); check("Reply", "sa", 4L)
+        tool(start, "sa"); tool(result, "sa"); check("Reply", "sa", 4L)
+
+        // Same enrichment, this time with a fresh suffix on the very first paired frame.
+        startTurn("B")
+        val next = requireNotNull(live.turn("S"))
+        chunk("B", 0, "abc", false); tool(start, "sb")
+        chunk("B", 1, "bcd", true); checkBridge28(next, "B", "sb", "Reply")
+        assertEquals(4L, next.offsets.end)
+        tool(start, "sb"); checkBridge28(next, "B", "sb", "Reply")
+        push(start, """{"turn_id":"B","tool_id":"new"}"""); checkBridge28(next, "B", "sb", "Tool running")
+        push(result, """{"submission_id":"sb","tool_id":"new"}"""); checkBridge28(next, "B", "sb", "Processing")
+    }
+
+    @Test fun domain28RetainedStartTurnFirst() = retainedDomain28("tool.start", "tool.complete", false)
+    @Test fun domain28RetainedStartSubmissionFirst() = retainedDomain28("tool.start", "tool.complete", true)
+    @Test fun domain28RetainedCallTurnFirst() = retainedDomain28("tool_call", "tool_result", false)
+    @Test fun domain28RetainedCallSubmissionFirst() = retainedDomain28("tool_call", "tool_result", true)
+    @Test fun domain28InterimStartTurnFirst() = interimDomain28("tool.start", "tool.complete", false)
+    @Test fun domain28InterimStartSubmissionFirst() = interimDomain28("tool.start", "tool.complete", true)
+    @Test fun domain28InterimCallTurnFirst() = interimDomain28("tool_call", "tool_result", false)
+    @Test fun domain28InterimCallSubmissionFirst() = interimDomain28("tool_call", "tool_result", true)
+    @Test fun domain28StreamDeltaOwnerFirst() = streamDomain28("message.delta", false)
+    @Test fun domain28StreamDeltaSiblingFirst() = streamDomain28("message.delta", true)
+    @Test fun domain28StreamTokenOwnerFirst() = streamDomain28("message.token", false)
+    @Test fun domain28StreamTokenSiblingFirst() = streamDomain28("message.token", true)
+
+    // Keep an independently identified send and a real unread marker throughout the activity transitions.
+    private fun queueDomain28(runtime: String = "R") {
+        val chats = graph.chats
+        chats.markUnread(stored)
+        val admission = app.hermesandroid.chat.PromptAdmission(null)
+        val resolve = chats.indicators.pending(destination(), runtime, "sq", admission)
+        val ack = Json.parseToJsonElement("""{"status":"queued","turn_id":"Q","submission_id":"sq"}""").jsonObject
+        assertTrue(admission.acknowledge(runtime, "S", graph.profile, ack, "sq", null))
+        resolve(Stage.Ack)
+    }
+
+    private fun checkDomain28(label: String?, turn: SessionListLive.Turn, id: String?, send: String?) {
+        assertActivity28(label)
+        val chats = graph.chats
+        assertSame(turn, chats.currentTurn(stored)); assertEquals(id to send, turn.id to turn.submission)
+        assertEquals(label == "Reply", chats.isStreaming(stored)); assertEquals(label == "Tool running", turn.toolRunning)
+        assertEquals(Stage.Ack, phase()); assertTrue(chats.isUnread(stored)); assertNull(chats.reception(stored))
+        if (label != null) assertEquals(Stage.Ack, chats.drawerItem(stored, false).delivery)
+        assertFalse(chats.indicators.ownsOutput(graph.profile, "S", turn))
+        assertTrue(chats.indicators.admitsDirectTerminal(graph.profile, "S", SessionListLive.Turn(turn.runtime, "Q", "sq")))
+        assertFalse(chats.indicators.admitsDirectTerminal(graph.profile, "S", SessionListLive.Turn(turn.runtime, "Q", "other")))
+    }
+
+    private fun retainedDomain28(start: String, result: String, reverse: Boolean) {
+        val live = flowList28("working")
+        fun stamp(id: String) = if (reverse) """"submission_id":"s${id.lowercase()}"""" else """"turn_id":"$id""""
+        fun tool(kind: String, call: String, id: String = "B") = push(kind, """{${stamp(id)},"tool_id":"$call"}""")
+        push("message.start", "{${stamp("A")}}")
+        val a = requireNotNull(live.turn("S")); queueDomain28()
+        fun retained(label: String?) = checkDomain28(label, a, if (reverse) null else "A", if (reverse) "sa" else null)
+        flowSnapshot28(live, "idle"); retained(null)
+        flowSnapshot28(live, "working"); retained("Processing")
+        tool(result, "X"); retained("Processing")
+        push("message.start", "{${stamp("B")}}")
+        val b = requireNotNull(live.turn("S"))
+        fun check(label: String) = checkDomain28(label, b, if (reverse) null else "B", if (reverse) "sb" else null)
+        tool(start, "X"); check("Processing")
+        assertNotSame(a, b)
+        tool(start, "Y"); check("Tool running")
+        tool(result, "Y", "A"); push("message.complete", "{${stamp("A")}}")
+        tool(start, "X"); check("Tool running")
+        tool(result, "Y"); check("Processing")
+        push("message.delta", """{${stamp("B")},"text":"abc"}"""); check("Reply")
+        tool(start, "X"); tool(start, "Y"); check("Reply")
+        flowSnapshot28(live, "idle"); checkDomain28(null, b, b.id, b.submission)
+        push("message.complete", "{${stamp("B")}}")
+        assertActivity28(null); assertNull(live.turn("S")); assertNotNull(graph.chats.reception(stored))
+        assertEquals(Stage.Ack, phase()); assertTrue(graph.chats.isUnread(stored))
+        push("message.start", "{${stamp("C")}}")
+        tool(start, "X", "C"); assertActivity28("Tool running")
+        tool(result, "X", "C"); assertActivity28("Processing")
+    }
+
+    private fun interimDomain28(start: String, result: String, reverse: Boolean) {
+        val live = flowList28("working")
+        val first = if (reverse) """"submission_id":"sa"""" else """"turn_id":"A""""
+        val other = if (reverse) """"turn_id":"A"""" else """"submission_id":"sa""""
+        fun tool(kind: String, call: String, stamp: String) = push(kind, """{$stamp,"tool_id":"$call"}""")
+        push("message.start", "{$first}")
+        val turn = requireNotNull(live.turn("S")); queueDomain28()
+        push("message.interim", """{$first,$other,"segment":0}""")
+        assertActivity28("Processing")
+        tool(start, "X", first); assertActivity28("Tool running")
+        tool(result, "X", other); checkDomain28("Processing", turn, "A", "sa")
+        assertEquals(1, turn.offsets.segment); assertEquals(0L, turn.offsets.end)
+        tool(start, "X", other); checkDomain28("Processing", turn, "A", "sa")
+        tool(start, "Y", other); checkDomain28("Tool running", turn, "A", "sa")
+        push("message.interim", """{"turn_id":"A","submission_id":"wrong","segment":1}""")
+        push("message.delta", """{$first,$other,"segment":0,"offset":0,"text":"old"}""")
+        checkDomain28("Tool running", turn, "A", "sa"); assertEquals(1, turn.offsets.segment)
+        tool(result, "Y", first); checkDomain28("Processing", turn, "A", "sa")
+        push("message.delta", """{$first,$other,"segment":1,"offset":0,"text":"abc"}""")
+        checkDomain28("Reply", turn, "A", "sa"); assertEquals(3L, turn.offsets.end)
+
+        // A refused seal must not supply a pair, even indirectly to the open call.
+        val known = if (reverse) """"submission_id":"sb"""" else """"turn_id":"B""""
+        val missing = if (reverse) """"turn_id":"B"""" else """"submission_id":"sb""""
+        push("message.start", "{$known}")
+        val b = requireNotNull(live.turn("S"))
+        tool(start, "Z", known)
+        push("message.interim", """{$known,$missing,"segment":-1}""")
+        push("message.interim", """{$known,$missing,"segment":0,"session_key":"T"}""")
+        tool(result, "Z", missing)
+        checkDomain28("Tool running", b, if (reverse) null else "B", if (reverse) "sb" else null)
+        assertEquals(-1, b.offsets.segment)
+        push("message.interim", """{$known,$missing,"segment":0}""")
+        checkDomain28("Processing", b, "B", "sb")
+        tool(start, "Z", missing); checkDomain28("Processing", b, "B", "sb")
+        finish("B"); assertActivity28(null); assertNotNull(graph.chats.reception(stored)); assertEquals(Stage.Ack, phase())
+    }
+
+    private fun streamDomain28(output: String, siblingFirst: Boolean) {
+        show { Sidebar(graph) {} }
+        val chats = graph.chats
+        chats.sessions += stored; choose(ConversationView.Compact)
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        fun snapshot(owner: String?, sibling: String?, at: Long = live.beginFetch()) {
+            fun row(runtime: String, status: String) = """{"id":"$runtime","session_key":"S","status":"$status"}"""
+            val rows = listOfNotNull(owner?.let { row("R1", it) }, sibling?.let { row("R2", it) })
+            val ordered = if (siblingFirst) rows.reversed() else rows
+            live.active(Json.parseToJsonElement("""{"sessions":[${ordered.joinToString()}]}"""), at, graph.profile)
+        }
+        fun chunk(offset: Int, text: String) = push(output,
+            """{"turn_id":"A","text":"$text","segment":0,"offset":$offset}""", "R1")
+        snapshot("working", null)
+        push("message.start", """{"turn_id":"A"}""", "R1")
+        val a = requireNotNull(live.turn("S")); queueDomain28("R1")
+        fun check(label: String) = checkDomain28(label, a, "A", null)
+        chunk(0, "abc"); check("Reply")
+        snapshot("idle", "working"); check("Processing")
+        assertEquals("R1", a.runtime); assertEquals(3L, a.offsets.end)
+        push("tool.start", """{"turn_id":"A","tool_id":"late"}""", "R1"); check("Processing")
+        snapshot("working", "working"); chunk(0, "abc"); check("Processing")
+        chunk(1, "bcd"); check("Reply"); assertEquals(4L, a.offsets.end)
+        snapshot("working", "waiting"); check("Reply")
+        val at = live.beginFetch()
+        chunk(4, "e"); snapshot("idle", "working", at); check("Reply")
+        snapshot(null, "working"); check("Processing")
+        snapshot("working", null); check("Processing")
+        push(output, """{"text":"legacy"}""", "R1"); check("Reply")
+        snapshot("idle", "working"); check("Processing")
+        snapshot(null, null); checkDomain28(null, a, "A", null)
+        push("message.complete", """{"turn_id":"A","completion_id":"end-A"}""", "R1")
+        assertActivity28(null); assertNull(live.turn("S")); assertEquals(Stage.Ack, phase())
+        val receipt = chats.reception(stored); assertNotNull(receipt); assertTrue(chats.isUnread(stored))
+        chunk(5, "late"); assertActivity28(null); assertEquals(receipt, chats.reception(stored))
+        push("message.start", """{"turn_id":"Q","submission_id":"sq"}""", "R1")
+        assertActivity28("Processing"); assertTrue(chats.indicators.ownsOutput(graph.profile, "S", live.turn("S")))
+        push("message.complete", """{"turn_id":"Q","submission_id":"sq"}""", "R1")
+        assertActivity28(null); assertNull(chats.indicators.summary(graph.profile, "S").send)
+    }
+
+    @Test fun edge29BarrierStartTurnFirst() = barrier29("tool.start", "tool.complete", false)
+    @Test fun edge29BarrierStartSubmissionFirst() = barrier29("tool.start", "tool.complete", true)
+    @Test fun edge29BarrierCallTurnFirst() = barrier29("tool_call", "tool_result", false)
+    @Test fun edge29BarrierCallSubmissionFirst() = barrier29("tool_call", "tool_result", true)
+
+    private fun independent29(turn: SessionListLive.Turn?, receipt: Double?) {
+        val chats = graph.chats
+        assertSame(turn, chats.currentTurn(stored))
+        assertEquals(receipt, chats.reception(stored))
+        assertTrue(chats.isUnread(stored))
+        assertEquals(Stage.Ack, chats.indicators.summary(graph.profile, "S").send)
+        assertFalse(chats.indicators.ownsOutput(graph.profile, "S", turn))
+        assertTrue(text(stored.title).any { !it.boundsInWindow.isEmpty && "Unread" in it.labels() && "Received by server" in it.labels() })
+    }
+
+    private fun barrier29(start: String, result: String, bySend: Boolean) {
+        val live = flowList28("working")
+        val chats = graph.chats
+        fun stamp(id: String) = if (bySend) """"submission_id":"s${id.lowercase()}"""" else """"turn_id":"$id""""
+        fun tool(type: String, call: String, id: String = "B") = push(type, """{${stamp(id)},"tool_id":"$call"}""")
+        push("message.start", "{${stamp("A")}}")
+        val a = requireNotNull(live.turn("S")); queueDomain28()
+        flowSnapshot28(live, "idle"); assertActivity28(null); independent29(a, null)
+        flowSnapshot28(live, "working"); assertActivity28("Processing")
+        tool(result, "X"); assertActivity28("Processing"); independent29(a, null)
+        val terminal = "{${stamp("A")}}"
+        push("message.complete", terminal); assertActivity28(null)
+        val received = requireNotNull(chats.reception(stored))
+        independent29(null, received); assertEquals(Stage.Done, chats.drawerItem(stored, false).primary)
+        push("message.start", "{${stamp("B")}}")
+        val b = requireNotNull(live.turn("S")); assertNotSame(a, b)
+        assertEquals(if (bySend) null to "sb" else "B" to null, b.id to b.submission)
+        assertActivity28("Processing"); independent29(b, received)
+        tool(start, "X"); assertActivity28("Processing"); assertFalse(b.toolRunning)
+        push("message.complete", terminal); assertActivity28("Processing"); independent29(b, received)
+        tool(start, "Y"); assertActivity28("Tool running"); assertTrue(b.toolRunning)
+        tool(result, "Y"); assertActivity28("Processing"); independent29(b, received)
+        push("message.complete", "{${stamp("B")}}")
+        val second = requireNotNull(chats.reception(stored))
+        assertActivity28(null); independent29(null, second)
+        push("message.start", "{${stamp("C")}}")
+        tool(start, "X", "C"); assertActivity28("Tool running")
+        tool(result, "X", "C"); assertActivity28("Processing"); independent29(requireNotNull(live.turn("S")), second)
+    }
+
+    // Replace only the wire. Let ChatState prepare, correlate and dispatch each request.
+    private inner class Dashboard29 {
+        private val frames = mutableListOf<kotlinx.serialization.json.JsonObject>()
+        fun calls(method: String) = frames.filter { it["method"] == JsonPrimitive(method) }
+        private val socket = object : okhttp3.WebSocket {
+            override fun request() = okhttp3.Request.Builder().url("http://localhost/").build()
+            override fun queueSize() = 0L
+            override fun send(text: String): Boolean {
+                frames += Json.parseToJsonElement(text).jsonObject
+                return true
+            }
+            override fun send(bytes: okio.ByteString) = false
+            override fun close(code: Int, reason: String?) = true
+            override fun cancel() {}
+        }
+
+        init {
+            show(signed = true) { Sidebar(graph) {} }
+            intercept { if (it.url.encodedPath.endsWith("/messages"))
+                """{"session_id":"S","profile":"default","messages":[]}"""
+            else """{"sessions":[{"id":"S","title":"Shared","source":"chat","last_active":1}]}""" }
+            val client = graph.client
+            client.javaClass.getDeclaredField("ws").apply { isAccessible = true }.set(client, socket)
+            client.bindFixtureTicket(graph.store)
+            graph.javaClass.getDeclaredMethod("setConnectedEpoch", Int::class.javaPrimitiveType).apply { isAccessible = true }.invoke(graph, 1)
+            client.connected.value = true; settle(3)
+            open(); resume(false)
+            choose(ConversationView.Compact); awaitUi { graph.chats.sessions.any { it.id == "S" } }
+            assertFalse(graph.chat.running); assertActivity28(null)
+        }
+
+        fun open() {
+            val before = calls("session.resume").size
+            graph.chat.open("S", stored.title); settle(4)
+            assertEquals(before + 1, calls("session.resume").size)
+            assertEquals(JsonPrimitive("S"), calls("session.resume").last().getValue("params").jsonObject["session_id"])
+            assertNull(graph.chat.runtimeId)
+        }
+
+        fun reply(frame: kotlinx.serialization.json.JsonObject, result: String) {
+            graph.client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
+                .invoke(graph.client, """{"id":${frame.getValue("id")},"result":$result}""")
+            settle(4)
+        }
+
+        fun resume(running: Boolean?) {
+            val field = running?.let { """, "running":$it""" }.orEmpty()
+            reply(calls("session.resume").last(), """{"session_id":"R","resumed":"S"$field}""")
+            assertEquals("R", graph.chat.runtimeId); assertEquals(1, graph.connectedEpoch)
+        }
+    }
+
+    @Test fun cursor29LostDelta() = lostCursor29("message.delta")
+    @Test fun cursor29LostToken() = lostCursor29("message.token")
+    @Test fun cursor29CarryStartTurn() = carryCursor29("tool.start", "tool.complete", false)
+    @Test fun cursor29CarryStartSubmission() = carryCursor29("tool.start", "tool.complete", true)
+    @Test fun cursor29CarryCallTurn() = carryCursor29("tool_call", "tool_result", false)
+    @Test fun cursor29CarryCallSubmission() = carryCursor29("tool_call", "tool_result", true)
+    @Test fun cursor29OffsetStartDelta() = offsetCursor29("tool.start", "message.delta")
+    @Test fun cursor29OffsetStartToken() = offsetCursor29("tool.start", "message.token")
+    @Test fun cursor29OffsetCallDelta() = offsetCursor29("tool_call", "message.delta")
+    @Test fun cursor29OffsetCallToken() = offsetCursor29("tool_call", "message.token")
+    @Test fun cursor29MarkerStart() = markerCursor29("tool.start")
+    @Test fun cursor29MarkerCall() = markerCursor29("tool_call")
+
+    private val cursorStamp29 = """"turn_id":"A","submission_id":"sa""""
+
+    private fun workingCursor29() {
+        push("session.info", """{"session_id":"R","stored_session_id":"S","profile":"default","running":true}""")
+        assertTrue(graph.chat.running); assertActivity28("Processing"); assertNull(graph.chats.currentTurn(stored))
+    }
+
+    private fun interimCursor29(activity: String?) {
+        push("message.interim", """{$cursorStamp29,"segment":0,"text":"note"}""")
+        assertActivity28(activity); assertNull(graph.chats.currentTurn(stored))
+        val item = graph.chats.drawerItem(stored, false)
+        assertNull(item.local.send); assertNull(item.received); assertFalse(item.unread)
+    }
+
+    private fun lostCursor29(output: String) {
+        val dashboard = Dashboard29()
+        val chat = graph.chat; val chats = graph.chats
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        fun item() = chats.drawerItem(stored, false)
+        workingCursor29()
+        // The opening poll predates the attachment. Drain it and its roster so the
+        // failure belongs to a fresh request, not one discarded by the version check.
+        val opening = dashboard.calls("session.active_list")
+        assertEquals(1, opening.size)
+        push("subagent.complete", "{}")
+        dashboard.reply(opening.single(), """{"sessions":[{"id":"R","session_key":"S","status":"working"}]}""")
+        dashboard.reply(dashboard.calls("subagent.roster").last(), """{"sessions":[]}""")
+        val polls = dashboard.calls("session.active_list")
+        assertEquals(2, polls.size); assertActivity28("Processing")
+        val request = polls.last().getValue("id")
+        graph.client.javaClass.getDeclaredMethod("handle", String::class.java).apply { isAccessible = true }
+            .invoke(graph.client, """{"id":$request,"error":{"code":-32000,"message":"aggregate unavailable"}}""")
+        assertActivity28(null); assertNull(chats.phase(stored)); assertTrue(chat.running)
+        assertEquals(1, graph.connectedEpoch); assertEquals("R", chat.runtimeId); assertEquals("S", live.stored("R"))
+        interimCursor29(null)
+        assertEquals("note", chat.messages.lastOrNull()?.text); assertNull(chats.phase(stored))
+        chat.busyAction = app.hermesandroid.chat.BusyAction.Queue; chat.draft = "B"; chat.send(); settle(4)
+        val submits = dashboard.calls("prompt.submit")
+        assertEquals(1, submits.size)
+        val params = submits.single().getValue("params").jsonObject
+        assertEquals(JsonPrimitive("R"), params["session_id"]); assertEquals(JsonPrimitive("B"), params["text"])
+        assertEquals(JsonPrimitive(true), params["queued"]); assertFalse("submission_id" in params || "turn_id" in params)
+        dashboard.reply(submits.single(), """{"status":"queued"}""")
+        assertActivity28(null); assertEquals(Stage.Ack, item().local.send); assertEquals(Stage.Ack, item().primary)
+        push(output, """{$cursorStamp29,"segment":1,"offset":0,"text":"first"}""")
+        assertActivity28("Reply"); assertEquals("first", chat.messages.last().text)
+        val a = requireNotNull(live.turn("S")); val active = item()
+        val badge = text(stored.title).any { !it.boundsInWindow.isEmpty && "Received by server" in it.labels() }
+        val owns = chats.indicators.ownsOutput(graph.profile, "S", a)
+        assertEquals(Stage.Stream, active.primary); assertNull(active.received); assertFalse(active.unread)
+        push("message.complete", """{$cursorStamp29,"text":"first"}""")
+        assertEquals("cursor29 queued receipt", listOf(Stage.Ack, Stage.Ack), listOf(active.delivery, item().local.send))
+        assertFalse(owns); assertTrue(badge); assertEquals("A" to "sa", a.id to a.submission)
+        assertEquals(app.hermesandroid.chat.ReplyOffsets.Snapshot(1, 5L, 0, false), a.offsets.snapshot())
+        assertActivity28(null); assertFalse(chat.running); assertEquals(Stage.Done, item().primary)
+        val received = requireNotNull(item().received); independent29(null, received)
+        startTurn("B"); push(output, """{"turn_id":"B","segment":0,"offset":0,"text":"second"}""")
+        assertActivity28("Reply"); assertEquals(Stage.Ack, item().local.send); assertNull(item().delivery)
+        assertTrue(chats.indicators.ownsOutput(graph.profile, "S", requireNotNull(live.turn("S"))))
+        assertEquals(received, item().received); assertTrue(item().unread)
+        push("message.complete", """{"turn_id":"B","text":"second"}""")
+        assertActivity28(null); assertNull(item().local.send); assertEquals(Stage.Done, item().primary)
+        assertNotNull(item().received); assertTrue(item().unread); assertFalse(chat.running)
+        assertEquals(submits, dashboard.calls("prompt.submit")); assertEquals(1, graph.connectedEpoch)
+        assertEquals(listOf("note", "first", "second"), chat.transcript.filter { it.role == app.hermesandroid.chat.Role.Assistant }.map { it.text })
+    }
+
+    private fun carryCursor29(start: String, result: String, bySend: Boolean) {
+        val live = flowList28("working"); val chats = graph.chats
+        fun stamp(id: String) = if (bySend) """"submission_id":"s${id.lowercase()}"""" else """"turn_id":"$id""""
+        fun tool(type: String, call: String, id: String = "B") = push(type, """{${stamp(id)},"tool_id":"$call"}""")
+        interimCursor29("Processing"); queueDomain28()
+        tool(result, "X"); assertActivity28("Processing"); independent29(null, null)
+        push("message.complete", "{$cursorStamp29}"); assertActivity28(null)
+        val received = requireNotNull(chats.reception(stored))
+        independent29(null, received); assertEquals(Stage.Done, chats.drawerItem(stored, false).primary)
+        push("message.start", "{${stamp("B")}}")
+        val b = requireNotNull(live.turn("S"))
+        fun check(label: String) {
+            assertActivity28(label); independent29(b, received)
+            assertEquals(if (bySend) null to "sb" else "B" to null, b.id to b.submission)
+            assertEquals(label == "Tool running", b.toolRunning); assertEquals(Stage.Busy, chats.drawerItem(stored, false).primary)
+            assertEquals(app.hermesandroid.chat.ReplyOffsets.Snapshot(-1, 0L, -1, false), b.offsets.snapshot())
+        }
+        check("Processing"); tool(start, "X"); check("Processing")
+        tool(start, "Y"); check("Tool running")
+        tool(result, "X"); check("Tool running")
+        tool(result, "Y"); check("Processing")
+        push("message.complete", "{${stamp("B")}}")
+        val second = requireNotNull(chats.reception(stored))
+        assertActivity28(null); independent29(null, second)
+        push("message.start", "{${stamp("C")}}")
+        tool(start, "X", "C"); assertActivity28("Tool running")
+        tool(result, "X", "C"); assertActivity28("Processing"); independent29(requireNotNull(live.turn("S")), second)
+    }
+
+    private fun offsetCursor29(start: String, output: String) {
+        Dashboard29(); workingCursor29(); interimCursor29("Processing")
+        val chats = graph.chats; val chat = graph.chat
+        fun answers() = chat.transcript.filter { it.role == app.hermesandroid.chat.Role.Assistant }
+        assertEquals(listOf("note"), answers().map { it.text })
+        push(output, """{"text":"abc"}""")
+        assertActivity28("Reply"); assertNull(chats.currentTurn(stored))
+        val original = answers().map { it.key to it.text }
+        assertEquals(listOf("note", "abc"), original.map { it.second })
+        chats.markUnread(chats.sessions.single { it.id == "S" }); queueDomain28()
+        push("message.start", "{$cursorStamp29}")
+        val a = requireNotNull(chats.currentTurn(stored))
+        push(start, """{$cursorStamp29,"tool_id":"X","name":"lookup"}""")
+        checkDomain28("Tool running", a, "A", "sa"); independent29(a, null)
+        push(output, """{$cursorStamp29,"segment":1,"offset":0,"text":"abc"}""")
+        checkDomain28("Tool running", a, "A", "sa"); independent29(a, null)
+        assertEquals(app.hermesandroid.chat.ReplyOffsets.Snapshot(1, 3L, 0, false), a.offsets.snapshot())
+        assertEquals(original, answers().map { it.key to it.text })
+        push(output, """{$cursorStamp29,"segment":1,"offset":1,"text":"bcd"}""")
+        checkDomain28("Reply", a, "A", "sa"); independent29(a, null)
+        assertEquals(4L, a.offsets.end); assertEquals(listOf("note", "abc", "d"), answers().map { it.text })
+        push("message.complete", "{$cursorStamp29}"); assertActivity28(null)
+        independent29(null, requireNotNull(chats.reception(stored))); assertEquals(Stage.Done, chats.drawerItem(stored, false).primary)
+        assertFalse(chat.running)
+    }
+
+    private fun markerCursor29(start: String) {
+        Dashboard29()
+        val chat = graph.chat; val chats = graph.chats
+        val admission = app.hermesandroid.chat.PromptAdmission(null)
+        val resolve = chats.indicators.pending(destination(), "R", "sa", admission)
+        val ack = Json.parseToJsonElement("""{"status":"started","submission_id":"sa"}""").jsonObject
+        assertTrue(admission.acknowledge("R", "S", graph.profile, ack, "sa", null)); resolve(Stage.Ack)
+        assertEquals(Stage.Ack, phase()); assertNull(admission.turnId)
+        push("message.start", """{"submission_id":"sa"}""")
+        val a = requireNotNull(chats.currentTurn(stored)); val offsets = a.offsets.snapshot()
+        push(start, """{"submission_id":"sa","tool_id":"X","name":"lookup"}""")
+        fun open() {
+            assertActivity28("Tool running")
+            assertSame(a, chats.currentTurn(stored)); assertNull(a.id); assertEquals("sa", a.submission)
+            assertTrue(a.toolRunning); assertFalse(a.uncertain.value); assertEquals(offsets, a.offsets.snapshot())
+            val item = chats.drawerItem(stored, false)
+            assertEquals(Stage.Busy, item.primary); assertEquals(Stage.Ack, item.delivery); assertEquals(Stage.Ack, item.local.send)
+            assertTrue(chats.indicators.ownsOutput(graph.profile, "S", a)); assertTrue(chat.running)
+            assertNull(item.received); assertFalse(item.unread); assertEquals("working", chats.phase(stored))
+            assertTrue(text(stored.title).any { !it.boundsInWindow.isEmpty && "Received by server" in it.labels() })
+        }
+        open(); push("message.done", "{}"); open()
+        val terminal = """{"submission_id":"sa","text":"answer"}"""
+        push("message.complete", terminal); assertActivity28(null)
+        assertFalse(chat.running); assertNull(chats.currentTurn(stored)); assertNull(chats.indicators.summary(graph.profile, "S").send)
+        assertEquals(Stage.Done, phase()); assertTrue(chats.isUnread(stored))
+        val received = requireNotNull(chats.reception(stored))
+        chats.markSeen("S"); push("message.complete", terminal); assertActivity28(null)
+        assertEquals(received, chats.reception(stored)); assertFalse(chats.isUnread(stored)); assertEquals(Stage.Done, phase())
+        assertEquals(listOf("answer"), chat.transcript.filter { it.role == app.hermesandroid.chat.Role.Assistant }.map { it.text })
+    }
+
+    private fun Dashboard29.queueFast29() {
+        val chat = graph.chat
+        assertTrue(chat.running)
+        chat.busyAction = app.hermesandroid.chat.BusyAction.Queue; chat.draft = "B"; chat.send(); settle(4)
+        val submits = calls("prompt.submit")
+        assertEquals(1, submits.size)
+        assertEquals(Json.parseToJsonElement("""{"session_id":"R","text":"B","queued":true}"""), submits.single()["params"])
+        reply(submits.single(), """{"status":"queued"}""")
+        assertEquals(Stage.Ack, graph.chats.drawerItem(stored, false).local.send)
+        assertTrue(text(stored.title).any { !it.boundsInWindow.isEmpty && "Received by server" in it.labels() })
+    }
+
+    private fun Dashboard29.finishFast29(received: Double) {
+        val chats = graph.chats
+        startTurn("B"); push("message.delta", """{"turn_id":"B","segment":0,"offset":0,"text":"second"}""")
+        assertActivity28("Reply"); assertEquals(received, chats.reception(stored))
+        assertTrue(chats.indicators.ownsOutput(graph.profile, "S", requireNotNull(chats.currentTurn(stored))))
+        val active = chats.drawerItem(stored, false)
+        assertEquals(Stage.Ack, active.local.send); assertNull(active.delivery)
+        push("message.complete", """{"turn_id":"B","text":"second"}""")
+        assertActivity28(null); assertNull(chats.drawerItem(stored, false).local.send)
+        assertEquals(Stage.Done, phase()); assertTrue(chats.isUnread(stored)); assertFalse(graph.chat.running)
+        assertEquals(1, calls("prompt.submit").size)
+    }
+
+    @Test fun fast29ResumeOmitted() = pendingFast29(reconnect = true)
+    @Test fun fast29SubmissionInterim() = pendingFast29(reconnect = false)
+
+    private fun pendingFast29(reconnect: Boolean) {
+        val dashboard = Dashboard29()
+        val chat = graph.chat; val chats = graph.chats
+        fun answers() = chat.transcript.filter { it.role == app.hermesandroid.chat.Role.Assistant }
+        workingCursor29()
+        if (reconnect) {
+            startTurn("A")
+            push("message.delta", """{"turn_id":"A","segment":0,"offset":0,"text":"fi"}""")
+            assertActivity28("Reply"); assertEquals("fi", answers().last().text)
+            val client = graph.client
+            val ws = client.javaClass.getDeclaredField("ws").apply { isAccessible = true }
+            val transport = ws.get(client)
+            client.connected.value = false; settle(3)
+            assertNull(chats.currentTurn(stored)); assertFalse(chats.isStreaming(stored))
+            ws.set(client, transport); client.bindFixtureTicket(graph.store)
+            graph.javaClass.getDeclaredMethod("setConnectedEpoch", Int::class.javaPrimitiveType).apply { isAccessible = true }.invoke(graph, 2)
+            client.connected.value = true; settle(4)
+            val resumes = dashboard.calls("session.resume")
+            assertEquals(2, resumes.size)
+            dashboard.reply(resumes.last(), """{"session_id":"R","resumed":"S"}""")
+            assertEquals(2, graph.connectedEpoch); assertEquals("R", chat.runtimeId)
+            assertActivity28(null); assertEquals("fi", answers().last().text)
+            workingCursor29()
+        } else {
+            // A segment number without a turn stamp is not an offset witness.
+            push("message.interim", """{"submission_id":"sa","segment":0,"text":"note"}""")
+            assertEquals("note", answers().last().text); assertActivity28("Processing")
+        }
+        val original = answers().last().key
+        assertNull(chats.currentTurn(stored)); assertNull(chats.reception(stored)); assertFalse(chats.isUnread(stored))
+        dashboard.queueFast29(); assertActivity28("Processing")
+        val suffix = if (reconnect) "rst" else "first"
+        push("message.delta", """{$cursorStamp29,"segment":0,"offset":${if (reconnect) 2 else 0},"text":"$suffix"}""")
+        assertActivity28("Reply")
+        val a = requireNotNull(chats.currentTurn(stored)); val active = chats.drawerItem(stored, false)
+        val owns = chats.indicators.ownsOutput(graph.profile, "S", a)
+        val badge = text(stored.title).any { !it.boundsInWindow.isEmpty && "Received by server" in it.labels() }
+        assertEquals("A" to "sa", a.id to a.submission); assertEquals(Stage.Stream, active.primary)
+        assertNull(active.received); assertFalse(active.unread)
+        push("message.complete", """{$cursorStamp29,"text":"first"}""")
+        assertEquals("older A cannot take queued B (reconnect=$reconnect)", listOf(false, true, Stage.Ack, Stage.Ack),
+            listOf(owns, badge, active.delivery, chats.drawerItem(stored, false).local.send))
+        assertEquals(app.hermesandroid.chat.ReplyOffsets.Snapshot(0, 5L, -1, false), a.offsets.snapshot())
+        assertEquals(original, answers().first().key)
+        assertEquals(if (reconnect) listOf("first") else listOf("note", "first"), answers().map { it.text })
+        assertActivity28(null); assertFalse(chat.running)
+        val received = requireNotNull(chats.reception(stored)); independent29(null, received)
+        dashboard.finishFast29(received)
+    }
+
+    @Test fun fast29IdleError() {
+        Dashboard29(); workingCursor29(); interimCursor29("Processing")
+        val chats = graph.chats
+        push("session.info", """{"running":false}"""); assertActivity28(null)
+        val idle = chats.phase(stored); assertNull(chats.reception(stored))
+        push("message.complete", """{$cursorStamp29,"status":"error"}"""); assertActivity28(null)
+        val observed = phase()
+        ChatsState::class.java.getDeclaredMethod("loadLocal").apply { isAccessible = true }.invoke(chats)
+        assertActivity28(null)
+        assertEquals("pending interim: idle, terminal and reload", listOf("idle", Stage.Failed, Stage.Failed),
+            listOf(idle, observed, phase()))
+        assertTrue(text(stored.title).any { !it.boundsInWindow.isEmpty && "Error" in it.labels() && "Unread" in it.labels() })
+        assertNull(chats.reception(stored)); assertNull(chats.currentTurn(stored)); assertTrue(chats.isUnread(stored))
+        startTurn("B"); finish("B"); assertEquals(Stage.Done, phase()); assertNotNull(chats.reception(stored))
+    }
+
+    @Test fun fast29AnonymousCompleteReplay() {
+        val dashboard = Dashboard29(); workingCursor29(); interimCursor29("Processing")
+        val chats = graph.chats; val chat = graph.chat
+        push("message.complete", """{"text":"first"}"""); assertActivity28(null)
+        val received = requireNotNull(chats.reception(stored))
+        assertEquals(Stage.Done, phase()); assertTrue(chats.isUnread(stored)); assertFalse(chat.running)
+        workingCursor29(); dashboard.queueFast29(); assertActivity28("Processing")
+        val original = chat.transcript.map { it.key to it.text }
+        push("message.delta", """{$cursorStamp29,"segment":1,"offset":0,"text":"first"}""")
+        val replay = chats.currentTurn(stored); val writing = chats.isStreaming(stored)
+        val motion = motionTags(); val delivery = chats.drawerItem(stored, false).delivery
+        push("message.complete", """{$cursorStamp29,"text":"first"}""")
+        assertEquals("anonymous terminal retires both A stamps", listOf(null, false, listOf("work-pulse"), Stage.Ack, Stage.Ack, received),
+            listOf(replay?.id, writing, motion, delivery, chats.drawerItem(stored, false).local.send, chats.reception(stored)))
+        assertActivity28("Processing"); independent29(null, received)
+        assertEquals(original, chat.transcript.map { it.key to it.text })
+        dashboard.finishFast29(received)
+    }
+
+    @Test fun fast29RepeatedStartWriting() {
+        Dashboard29(); workingCursor29(); interimCursor29("Processing")
+        val chats = graph.chats
+        push("message.delta", """{"text":"abc"}"""); assertActivity28("Reply"); assertNull(chats.currentTurn(stored))
+        val original = graph.chat.transcript.map { it.key to it.text }
+        chats.markUnread(chats.sessions.single { it.id == "S" }); queueDomain28()
+        push("message.start", "{$cursorStamp29}")
+        val a = requireNotNull(chats.currentTurn(stored))
+        checkDomain28("Reply", a, "A", "sa"); independent29(a, null)
+        assertEquals(app.hermesandroid.chat.ReplyOffsets.Snapshot(1, 3L, 0, false), a.offsets.snapshot())
+        assertEquals(original, graph.chat.transcript.map { it.key to it.text })
+        val tool = """{$cursorStamp29,"tool_id":"X","name":"lookup"}"""
+        push("tool.start", tool); checkDomain28("Tool running", a, "A", "sa")
+        push("tool.complete", tool); checkDomain28("Processing", a, "A", "sa"); independent29(a, null)
+    }
+
+    @Test fun edge29QueueDelta() = queued29("message.delta")
+    @Test fun edge29QueueToken() = queued29("message.token")
+
+    private fun queued29(output: String) {
+        val dashboard = Dashboard29()
+        val chat = graph.chat; val chats = graph.chats
+        fun sendStage() = chats.indicators.summary(graph.profile, "S").send
+        fun item() = chats.drawerItem(stored, false)
+        push("session.info", """{"session_id":"R","stored_session_id":"S","profile":"default","running":true}""")
+        assertTrue(chat.running); assertActivity28("Processing")
+        val a = """"turn_id":"A","submission_id":"sa""""
+        push("message.interim", """{$a,"segment":0,"text":"note"}""")
+        assertEquals("note", chat.messages.lastOrNull()?.text); assertNull(chats.currentTurn(stored))
+        assertActivity28("Processing"); assertNull(sendStage()); assertNull(item().received); assertFalse(item().unread)
+        chat.busyAction = app.hermesandroid.chat.BusyAction.Queue; chat.draft = "B"; chat.send(); settle(4)
+        val call = dashboard.calls("prompt.submit").single()
+        val params = call.getValue("params").jsonObject
+        assertEquals(JsonPrimitive("R"), params["session_id"]); assertEquals(JsonPrimitive("B"), params["text"])
+        assertEquals(JsonPrimitive(true), params["queued"]); assertFalse("submission_id" in params)
+        dashboard.reply(call, """{"status":"queued"}"""); assertEquals(Stage.Ack, sendStage())
+        assertActivity28("Processing"); assertEquals(Stage.Ack, item().delivery)
+        push(output, """{$a,"segment":1,"offset":0,"text":"first"}""")
+        assertActivity28("Reply"); assertEquals("first", chat.messages.last().text)
+        val turn = requireNotNull(chats.currentTurn(stored))
+        val active = item(); val owns = chats.indicators.ownsOutput(graph.profile, "S", turn)
+        val badge = text(stored.title).any { "Received by server" in it.labels() }
+        assertEquals(Stage.Stream, active.primary); assertNull(active.received); assertFalse(active.unread)
+        push("message.complete", """{$a,"text":"first"}""")
+        val pendingAfterA = sendStage()
+        assertEquals("edge29 queued receipt", listOf(Stage.Ack, Stage.Ack), listOf(active.delivery, pendingAfterA))
+        assertFalse(owns); assertTrue(badge); assertEquals("A" to "sa", turn.id to turn.submission)
+        assertEquals(app.hermesandroid.chat.ReplyOffsets.Snapshot(1, 5L, 0, false), turn.offsets.snapshot())
+        assertActivity28(null); assertFalse(chat.running); assertNull(chats.currentTurn(stored))
+        val received = requireNotNull(item().received); independent29(null, received)
+        startTurn("B"); push(output, """{"turn_id":"B","segment":0,"offset":0,"text":"second"}""")
+        assertActivity28("Reply"); assertEquals(Stage.Ack, sendStage()); assertNull(item().delivery)
+        assertTrue(chats.indicators.ownsOutput(graph.profile, "S", requireNotNull(chats.currentTurn(stored))))
+        assertEquals(received, item().received); assertTrue(item().unread)
+        push("message.complete", """{"turn_id":"B","text":"second"}""")
+        assertActivity28(null); assertNull(sendStage()); assertEquals(Stage.Done, item().primary)
+        assertNotNull(item().received); assertTrue(item().unread); assertFalse(chat.running)
+        assertEquals(listOf(call), dashboard.calls("prompt.submit"))
+        assertEquals(listOf("note", "first", "second"), chat.transcript.filter { it.role == app.hermesandroid.chat.Role.Assistant }.map { it.text })
+    }
+
+    @Test fun edge29ReopenStart() = reopen29("tool.start", true, false)
+    @Test fun edge29ReopenCall() = reopen29("tool_call", true, true)
+    @Test fun edge29ReopenDelta() = reopen29("message.delta", false, false)
+    @Test fun edge29ReopenToken() = reopen29("message.token", false, true)
+
+    private fun reopen29(type: String, tool: Boolean, duringResume: Boolean) {
+        val dashboard = Dashboard29()
+        val chats = graph.chats
+        val label = if (tool) "Tool running" else "Reply"
+        startTurn("A")
+        val turn = requireNotNull(chats.currentTurn(stored))
+        fun publish() {
+            push(type, if (tool) """{"turn_id":"A","tool_id":"X","name":"lookup"}"""
+                else """{"turn_id":"A","segment":0,"offset":0,"text":"abc"}""")
+            assertActivity28(label)
+        }
+        // Explicit open marks the row seen. Only the current catalog instance can mark it unread.
+        fun reopen() {
+            dashboard.open()
+            val row = chats.sessions.single { it.id == "S" }
+            chats.markUnread(row); assertTrue(chats.isUnread(row))
+        }
+        if (!duringResume) publish()
+        reopen(); queueDomain28()
+        if (duringResume) publish()
+        assertActivity28(label); independent29(turn, null)
+        val cursor = turn.offsets.snapshot()
+        dashboard.resume(null)
+        assertActivity28(label); independent29(turn, null)
+        assertEquals(tool, turn.toolRunning); assertEquals(!tool, chats.isStreaming(stored))
+        reopen(); dashboard.resume(true)
+        assertActivity28(label); independent29(turn, null); assertTrue(graph.chat.running)
+        assertEquals(cursor, turn.offsets.snapshot())
+        reopen(); dashboard.resume(false)
+        assertActivity28(null); independent29(turn, null); assertFalse(graph.chat.running)
+        assertFalse(chats.isStreaming(stored)); assertFalse(turn.toolRunning)
+        finish("A"); assertActivity28(null); independent29(null, requireNotNull(chats.reception(stored)))
+    }
+
+    @Test fun edge29FinishOwnerFirstOldFirst() = finish29(false, true)
+    @Test fun edge29FinishOwnerFirstNewFirst() = finish29(false, false)
+    @Test fun edge29FinishSiblingFirstOldFirst() = finish29(true, true)
+    @Test fun edge29FinishSiblingFirstNewFirst() = finish29(true, false)
+
+    private fun finish29(siblingFirst: Boolean, oldFirst: Boolean) {
+        show { Sidebar(graph) {} }
+        val chats = graph.chats
+        chats.sessions += stored; choose(ConversationView.Compact)
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(chats) as SessionListLive
+        fun snapshot(first: String, second: String) {
+            fun row(r: String, state: String) = """{"id":"$r","session_key":"S","status":"$state"}"""
+            val rows = listOf(row("R1", first), row("R2", second))
+            val ordered = if (siblingFirst) rows.reversed() else rows
+            live.active(Json.parseToJsonElement("""{"sessions":[${ordered.joinToString()}]}"""), live.beginFetch(), graph.profile)
+        }
+        fun start(id: String, runtime: String) = push("message.start", """{"turn_id":"$id"}""", runtime)
+        fun complete(id: String, runtime: String) = push("message.complete", """{"turn_id":"$id","completion_id":"end-$id"}""", runtime)
+        snapshot("idle", "idle")
+        assertEquals("S", live.stored("R1")); assertEquals("S", live.stored("R2"))
+        start("A", "R1"); queueDomain28("R1"); assertActivity28("Processing")
+        val a = requireNotNull(live.turn("S")); independent29(a, null)
+        start("B", "R2"); assertActivity28("Processing")
+        val b = requireNotNull(live.turn("S")); assertNotSame(a, b); assertEquals("R2", b.runtime)
+        independent29(b, null)
+        if (oldFirst) {
+            complete("A", "R1"); assertActivity28("Processing"); independent29(b, null)
+        }
+        complete("B", "R2")
+        val received = requireNotNull(chats.reception(stored))
+        if (!oldFirst) complete("A", "R1")
+        assertActivity28(null); independent29(null, received)
+        assertEquals(Stage.Done, chats.drawerItem(stored, false).primary)
+        assertTrue(text(stored.title).any { "Done" in it.labels() })
+
+        // A fresh worker on R1 survives a replay of A and an independent completion on R2.
+        start("C", "R1"); push("message.delta", """{"turn_id":"C","text":"abc"}""", "R1")
+        val c = requireNotNull(live.turn("S"))
+        complete("A", "R1"); assertActivity28("Reply"); independent29(c, received)
+        start("D", "R2"); snapshot("working", "working")
+        complete("D", "R2"); assertActivity28("Processing")
+        val last = requireNotNull(chats.reception(stored)); independent29(null, last)
+        complete("A", "R1"); assertActivity28("Processing"); independent29(null, last)
+        snapshot("idle", "idle"); assertActivity28(null); independent29(null, last)
+    }
+
+    @Test fun live28OverlappingStarts() = toolSequence28("tool.start", "tool.complete")
+    @Test fun live28OverlappingCalls() = toolSequence28("tool_call", "tool_result")
+
+    private fun toolSequence28(start: String, result: String) {
+        bind(); choose(ConversationView.Compact)
+        val chats = graph.chats
+        push("message.start", """{"turn_id":"A","submission_id":"sa"}""")
+        chats.indicators.pending(destination(), "R", "sb")(Stage.Ack)
+        fun event(type: String, call: String, stamp: String = """"turn_id":"A"""") =
+            push(type, """{$stamp,"tool_id":"$call","name":"private28","arguments":"private28"}""")
+        delta("A"); event(result, "early"); event(start, "early"); assertActivity28("Reply")
+        event(start, "x", """"turn_id":"A","submission_id":"sb"""")
+        event(start, "x", """"turn_id":"A","stored_session_id":"T"""")
+        event(start, "x", """"turn_id":"A","profile_name":"helper""""); assertActivity28("Reply")
+        event(start, "x"); assertActivity28("Tool running")
+        event(start, "x"); event(start, "y", """"submission_id":"sa"""")
+        event(result, "x"); event(result, "x"); event(result, "unrelated")
+        event(result, "y", """"turn_id":"B""""); event(result, "y", """"turn_id":"A","profile":"helper"""")
+        assertActivity28("Tool running"); event(result, "y"); assertActivity28("Processing")
+        event(start, "x"); event(start, "y"); assertActivity28("Processing")
+        event(start, "z"); assertActivity28("Tool running"); delta("A"); assertActivity28("Reply")
+        event(start, "z"); event(result, "z"); assertActivity28("Reply")
+        assertNull(chats.reception(stored)); assertEquals(Stage.Ack, phase())
+        event(start, "open"); finish("A"); event(start, "late"); assertActivity28(null)
+        val receipt = chats.reception(stored); assertNotNull(receipt); assertEquals(Stage.Ack, phase())
+        push("message.start", """{"turn_id":"B","submission_id":"sb"}"""); assertActivity28("Processing")
+        event(start, "x", """"turn_id":"B""""); event(result, "x"); assertActivity28("Tool running")
+        push("message.complete", """{"turn_id":"B","status":"interrupted"}""")
+        assertActivity28(null); assertEquals(receipt, chats.reception(stored)); assertEquals(Stage.Stopped, phase())
+    }
+
+    @Test fun live28OnlyAttestedStartsSurviveUntilLossOfLiveEvidence() {
+        bind(); choose(ConversationView.Compact)
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(graph.chats) as SessionListLive
+        fun snapshot(status: String) = live.active(Json.parseToJsonElement(
+            """{"sessions":[{"id":"R","session_key":"S","status":"$status"}]}"""), live.beginFetch(), graph.profile)
+        fun call(id: String) = push("tool.start", """{"turn_id":"A","tool_id":"$id"}""")
+        snapshot("running"); call("no-turn"); assertActivity28("Processing"); assertNull(live.turn("S"))
+        startTurn("A"); push("tool_call", """{"tool_id":"anonymous"}"""); call(" ")
+        push("tool.start", """{"turn_id":"A","tool_id":null}"""); assertActivity28("Processing")
+        call("first"); assertActivity28("Tool running"); snapshot("idle"); assertActivity28(null)
+        snapshot("running"); call("first"); assertActivity28("Processing")
+        call("second"); assertActivity28("Tool running"); live.active(null, live.beginFetch(), graph.profile)
+        assertActivity28(null); snapshot("working"); assertActivity28("Processing")
+        call("third"); assertActivity28("Tool running"); push("session.info", """{"running":false}""")
+        push("session.info", """{"running":true}"""); assertActivity28("Processing")
+        call("fourth"); assertActivity28("Tool running"); live.confirm("R", "T", true); assertActivity28(null)
+        live.confirm("R", "S", true); assertActivity28("Processing")
+        startTurn("B"); push("tool.start", """{"turn_id":"B","tool_id":"first"}"""); assertActivity28("Tool running")
+        live.disconnect(); assertActivity28(null); live.confirm("R", "S", true, "B" to null)
+        assertActivity28("Processing"); assertNull(live.turn("S")); assertNull(graph.chats.reception(stored))
+    }
+
+    @Test fun live28ReplayCannotReplaceFreshTextOrToolDuringSnapshot() {
+        bind(); choose(ConversationView.Compact); startTurn("A")
+        val live = ChatsState::class.java.getDeclaredField("live").apply { isAccessible = true }.get(graph.chats) as SessionListLive
+        val call = """{"turn_id":"A","tool_id":"x"}"""
+        val chunk = """{"turn_id":"A","text":"abc","segment":0,"offset":0}"""
+        push("message.delta", chunk)
+        val at = live.beginFetch()
+        push("tool.start", call); live.active(null, at, graph.profile); assertActivity28("Tool running")
+        push("message.delta", chunk); assertActivity28("Tool running")
+        push("message.delta", """{"turn_id":"A","text":"bcd","segment":0,"offset":1}""")
+        push("tool.start", call); assertActivity28("Reply")
+        push("tool.complete", call); assertActivity28("Reply")
+        push("reasoning.delta", """{"turn_id":"A"}"""); assertActivity28("Processing")
+    }
+
+    @Test fun live28ReducedMotionAndLegendStayStatic() {
+        val reduced = mutableStateOf(true)
+        show { androidx.compose.runtime.CompositionLocalProvider(app.hermesandroid.ui.theme.LocalReducedMotion provides reduced.value) {
+            Sidebar(graph) {}
+        } }
+        graph.chats.sessions += stored
+        push("session.info", """{"stored_session_id":"S"}"""); startTurn("A")
+        push("tool_call", """{"turn_id":"A","tool_id":"one"}""")
+        assertActivity28("Tool running", motion = false)
+        reduced.value = false; assertActivity28("Tool running")
+        click(label("Signal key").single()); assertTrue(motionTags().isEmpty())
+        assertTrue(windowsWithText("Tool running. A call has started and has not yet finished.").isNotEmpty())
+    }
+
+    @Test @Config(qualifiers = "it-rIT-w360dp-h800dp-mdpi")
+    fun live28ItalianLegendExplainsSearchAndTool() {
+        bind(); click(label("Legenda dei segnali").single())
+        assertTrue("tool legend", windowsWithText("Strumento in esecuzione. Una chiamata è iniziata e non è ancora terminata.").isNotEmpty())
+        assertTrue("draft legend", windowsWithText("Nelle viste alternative la ricerca è locale: trova titoli e bozze anche se nascondi le anteprime. In Originale cerca anche sul server.").isNotEmpty())
+        assertTrue(motionTags().isEmpty())
+    }
+
+    @Test fun live28LocalSearchStillMatchesHiddenPreviews() {
+        show { Sidebar(graph) {} }
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        intercept { calls.add(it.url.toString()); """{"results":[]}""" }
+        val chats = graph.chats
+        chats.sessions.addAll(listOf(stored, other))
+        chats.indicators.composer(destination(), app.hermesandroid.chat.LocalComposer("private28 needle"))
+        choose(ConversationView.Draft); assertEquals(1, text("private28 needle").size)
+        val hide = text("Hide previews"); assertEquals("preview toggle", 1, hide.size); click(hide.single())
+        click(label("Search").single())
+        val field = nodes().single { it.config.getOrNull(SemanticsActions.SetText) != null }
+        assertTrue("Local: titles and drafts" in field.labels())
+        assertTrue(field.config[SemanticsActions.SetText].action!!(androidx.compose.ui.text.AnnotatedString("needle")))
+        settle(); assertEquals(1, text(stored.title).size); assertTrue(text(other.title).isEmpty())
+        assertTrue(text("private28 needle").isEmpty()); assertEquals("private28 needle", chats.indicators.get(graph.profile, "S").draft)
+        choose(ConversationView.Quick); assertEquals("needle", chats.query); assertEquals(1, text(stored.title).size)
+        choose(ConversationView.Classic); settle(); assertEquals("", chats.query); assertTrue(calls.toString(), calls.isEmpty())
+        chats.onQueryChange("public28"); repeat(100) { settle(1); if (chats.searching) Thread.sleep(2) }
+        assertEquals(1, calls.size); assertTrue(calls.single().contains("public28")); assertFalse(calls.single().contains("needle"))
     }
 
     @Test fun review26NullAggregateAfterToken() = failedAggregate26(null)
@@ -825,12 +2103,13 @@ class DrawerSurfaceTest {
         chats.indicators.pending(destination(), "R")(Stage.Ack)
         fun tool(type: String, call: String, stamp: String = """"turn_id":"A"""") =
             push(type, """{$stamp,"tool_id":"$call"}""")
-        fun visible(writing: Boolean) {
+        fun visible(writing: Boolean, tool: Boolean = false) {
             settle(6)
             val row = text(stored.title).single { !it.boundsInWindow.isEmpty && it.config.getOrNull(SemanticsActions.OnClick) != null }
             val labels = row.labels()
             assertEquals(labels.toString(), if (writing) 1 else 0, labels.count { it == "Sta scrivendo" })
-            assertEquals(labels.toString(), if (writing) 0 else 1, labels.count { it == "Sta elaborando" })
+            assertEquals(labels.toString(), if (writing || tool) 0 else 1, labels.count { it == "Sta elaborando" })
+            assertEquals(labels.toString(), if (tool) 1 else 0, labels.count { it == "Strumento in esecuzione" })
             assertEquals(1, labels.count { it == "Ricevuto dal server" }); assertEquals(Stage.Ack, phase())
             assertEquals(listOf(if (writing) "reply-rotation" else "work-pulse"), motionTags())
         }
@@ -852,7 +2131,7 @@ class DrawerSurfaceTest {
         }
         tool(result, "overlap"); visible(true)
         for (call in listOf("foreign", "wrongSid", "conflict", "different", "new")) {
-            tool(start, call); visible(false); delta("A"); visible(true)
+            tool(start, call); visible(false, tool = true); delta("A"); visible(true)
         }
         repeat(2) { push(start, """{"turn_id":"A"}"""); visible(false); delta("A"); visible(true) }
         assertNull(chats.reception(stored)); finish("A"); assertEquals(Stage.Ack, chats.indicators.get(graph.profile, "S").send)
@@ -3211,7 +4490,7 @@ class DrawerSurfaceTest {
         chats.query = "phrase"
         settle()
         assertTrue(text("Other profile").isEmpty())
-        click(text("Hide drafts").single())
+        assertEquals(1, text("Hide previews").size); click(text("Hide previews").single())
         assertTrue(text("search phrase").isEmpty())
         assertEquals("search phrase", chats.indicators.get(graph.profile, "id").draft)
         click(label("Search").single())
@@ -3307,7 +4586,7 @@ class DrawerSurfaceTest {
                 ConversationView.Groups -> { click(text("By status").single()); assertTrue(text("Other").isNotEmpty()) }
                 ConversationView.Path -> { click(label("Tools").single()); assertTrue(text("Bots").isNotEmpty()) }
                 ConversationView.Avatar -> { assertTrue(text("Bots").isNotEmpty()); click(label("Tools").single()); assertTrue(text("Bots").isEmpty()) }
-                ConversationView.Draft -> { click(text("Hide drafts").single()); assertTrue(Store(host.get(),false).conversations.hideDraft) }
+                ConversationView.Draft -> { assertEquals(1, text("Hide previews").size); click(text("Hide previews").single()); assertTrue(Store(host.get(),false).conversations.hideDraft) }
                 ConversationView.Register -> click(text("Model").single())
                 ConversationView.Lane -> { graph.chats.running["qa"]="working"; settle(); assertTrue(text("Fixture").size==2)
                     click(text("Lane").single()); assertEquals(1,text("Fixture").size) }
